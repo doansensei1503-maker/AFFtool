@@ -73,9 +73,8 @@ Manifest V3, unpacked. Đã code: popup, side panel, options, background, captur
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → **48 passed** (v0.3.0). Smoke: dashboard 200, `/api/ai/status` (ai_active=false khi
-chưa có key), activate rỗng → 400. DPAPI roundtrip thật trên Windows (file mã hóa không chứa plaintext).
-Chi tiết: `docs/TEST_REPORT.md`.
+`py -m pytest tests -q` → **58 passed** (v0.3.1). Live: `gemini-4-carbon` + Anthropic Messages + Bearer → VERIFIED;
+`gemini-4-argon`/`gemini-3.8-flash` → 403 `model_not_allowed` với key hiện tại. Xem `docs/GEMINI_CONNECTION_DIAGNOSTICS.md`.
 
 ## 12b. Kích hoạt Gemini một bấm (Directive 005)
 - Settings → "Cài đặt AI": dán key → "Kiểm tra kết nối & Kích hoạt AI".

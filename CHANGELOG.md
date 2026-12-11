@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## [0.3.1] – 2026-12-12 (Directive 008)
+### Fixed
+- `GenzShopProvider`: authentication mode tách khỏi protocol; chỉ gửi một header xác thực
+  (Bearer hoặc x-api-key); `User-Agent` để vượt Cloudflare WAF; không theo redirect.
+- Lỗi HTTP giờ trả chi tiết có cấu trúc (type/code/message đã redact/request-id/retry-after/latency).
+- Phát hiện: JSON lỗi trong HTTP 200, JSON không hợp lệ, nội dung rỗng → đều là thất bại.
+- Activation: allowlist gateway (`1gw.gwai.cloud`, `gwai.cloud`, localhost) + bắt buộc HTTPS.
+- State machine kết nối: NOT_CONFIGURED/CONFIGURED/VERIFIED/AUTH_ERROR/MODEL_ERROR/RATE_LIMITED/GATEWAY_ERROR.
+- Endpoint `GET /api/ai/models` + nút Refresh Models (chỉ truy vấn, không suy đoán model).
+### Verified (live)
+- `gemini-4-carbon` + Anthropic Messages + Bearer: VERIFIED. `gemini-4-argon`/`gemini-3.8-flash`: 403 model_not_allowed với key hiện tại.
+
 ## [0.3.0] – 2026-12-12 (Directive 005)
 ### Added
 - Kích hoạt Gemini một bấm: `POST /api/ai/activate` – validate đầu vào → gọi thử tối thiểu (ping, 16 tokens)

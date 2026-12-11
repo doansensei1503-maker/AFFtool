@@ -1,6 +1,28 @@
 # TEST REPORT
 
-**Date:** 2026-12-12 (Directive 005) · **Command:** `py -m pytest tests -q` · **Result:** **48 passed**
+**Date:** 2026-12-12 (Directive 008) · **Command:** `py -m pytest tests -q` · **Result:** **58 passed**
+
+## Live verification (với key của chủ dự án, không in key)
+| Tổ hợp | Kết quả |
+|---|---|
+| gemini-4-carbon + Anthropic + Bearer | ✅ 200, text `AFFTOOL_CONNECTED`, usage ghi nhận |
+| gemini-4-carbon + Anthropic + x-api-key | ✅ 200 |
+| gemini-4-argon + Anthropic + Bearer | ❌ 403 `model_not_allowed` |
+| gemini-3.8-flash + Anthropic + Bearer | ❌ 403 `model_not_allowed` |
+| Product Analysis (sản phẩm thật) | ✅ trả lời theo dữ liệu, không mock |
+
+## Nhóm test mới (Directive 008)
+host allowlist, HTTPS bắt buộc, no-redirect, parse lỗi + redact secret, empty content, HTTP 200 chứa error object,
+invalid JSON, valid Anthropic response, auth headers (Bearer vs x-api-key, có User-Agent).
+
+## Nhóm test trước đó
+scoring, profit (chống trùng hoa hồng), importer (dedupe + formula injection), local API (Host/Origin/CSRF),
+DPAPI (roundtrip, từ chối plaintext), AI manager (cache TTL/LRU, circuit breaker, phân loại lỗi),
+activation (thiếu key, thất bại không ghi đè, không báo mock), disconnect, default provider.
+
+## Chưa test
+- Chrome Extension trong trình duyệt thật.
+- gemini-4-argon / gemini-3.8-flash (chưa được cấp quyền cho key hiện tại).
 
 ## Nhóm test mới (Directive 005)
 | Test | Kết quả |

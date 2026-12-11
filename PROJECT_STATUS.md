@@ -1,7 +1,15 @@
 # PROJECT STATUS
 
 Legend: NOT STARTED · IN PROGRESS · IMPLEMENTED · TESTED · BLOCKED
-**Version: 0.3.0 (Directive 005)** · Tests: **48 passed** (`py -m pytest tests -q`)
+**Version: 0.3.1 (Directive 008)** · Tests: **58 passed** (`py -m pytest tests -q`)
+
+| Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
+|---|---|---|---|---|---|---|
+| Gemini live connection | VERIFIED | `app/ai/manager.py` | 100% | 58 tests + live probe | gemini-4-argon/3.8-flash chưa được cấp quyền | Dùng model được cấp |
+| Auth mode (Bearer / x-api-key) | TESTED | `app/ai/manager.py` | 100% | unit tests + live | – | – |
+| Error diagnostics | TESTED | `app/ai/manager.py` | 100% | unit tests | – | – |
+| Gateway allowlist / no redirect | TESTED | `app/__init__.py` | 100% | unit tests | – | – |
+| Connection state machine | IMPLEMENTED | `app/__init__.py` | 100% | status API | – | – |
 
 | Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
 |---|---|---|---|---|---|---|

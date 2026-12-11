@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import json
 from datetime import datetime, timezone
 
 from flask import Flask, g, has_app_context, jsonify, request, send_from_directory
@@ -17,17 +18,20 @@ from app.scoring import classify, compliance_gate, score_product
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "public")
 
 AI_SETTING_KEYS = ("base_url", "model", "protocol", "max_tokens", "daily_cost_budget",
-                   "daily_request_limit", "timeout", "default_provider")
+                   "daily_request_limit", "timeout", "default_provider", "auth_mode")
 AI_SETTING_DEFAULTS = {
     "base_url": "https://1gw.gwai.cloud",
-    "model": "gemini-3.8-flash",
+    "model": "gemini-4-carbon",
     "protocol": "anthropic",
     "max_tokens": "1024",
     "daily_cost_budget": "1.0",
     "daily_request_limit": "200",
     "timeout": "90",
     "default_provider": "",
+    "auth_mode": "auth_token",
 }
+KNOWN_MODELS = ("gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash")
+AI_ALLOWED_HOSTS = {"1gw.gwai.cloud", "gwai.cloud", "127.0.0.1", "localhost"}
 
 
 def _now() -> str:
@@ -324,6 +328,25 @@ def create_app(config: dict | None = None) -> Flask:
                                    and status["settings"].get("default_provider") == "genzshop")
         status["last_check"] = get_setting("ai_last_check", "")
         status["last_check_ok"] = get_setting("ai_last_check_ok", "") == "1"
+        # Explicit connection state machine (Directive 008).
+        if not status["key_configured"]:
+            state = "NOT_CONFIGURED"
+        elif status["ai_active"] and status["last_check_ok"]:
+            state = "VERIFIED"
+        elif status["ai_active"]:
+            state = "CONFIGURED"
+        elif get_setting("ai_last_check_error_class", "") == "auth":
+            state = "AUTH_ERROR"
+        elif get_setting("ai_last_check_error_class", "") == "rate_limit":
+            state = "RATE_LIMITED"
+        elif get_setting("ai_last_check_error_class", "") == "not_found":
+            state = "MODEL_ERROR"
+        elif get_setting("ai_last_check_error_class", "") == "server":
+            state = "GATEWAY_ERROR"
+        else:
+            state = "CONFIGURED"
+        status["state"] = state
+        status["last_error"] = get_setting("ai_last_check_error", "")
         return jsonify(status)
 
     @app.post("/api/ai/activate")
@@ -337,8 +360,20 @@ def create_app(config: dict | None = None) -> Flask:
         base_url = str(data.get("base_url") or ai_settings()["base_url"]).strip().rstrip("/")
         model = str(data.get("model") or ai_settings()["model"]).strip()
         protocol = str(data.get("protocol") or ai_settings()["protocol"]).strip()
+        auth_mode = str(data.get("auth_mode") or ai_settings()["auth_mode"]).strip()
         if protocol not in ("anthropic", "openai"):
             return jsonify(ok=False, error="Protocol không hợp lệ", error_class="config"), 400
+        if auth_mode not in ("auth_token", "api_key"):
+            return jsonify(ok=False, error="Auth mode không hợp lệ", error_class="config"), 400
+        # Gateway allowlist: never send a credential to an unapproved host.
+        from urllib.parse import urlparse
+        parsed = urlparse(base_url)
+        if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost"):
+            return jsonify(ok=False, error="Base URL phải dùng HTTPS",
+                           error_class="config"), 400
+        if parsed.hostname not in AI_ALLOWED_HOSTS:
+            return jsonify(ok=False, error=f"Gateway chưa được phê duyệt: {parsed.hostname}",
+                           error_class="config"), 400
         if not base_url.startswith(("https://", "http://")):
             return jsonify(ok=False, error="Base URL không hợp lệ", error_class="config"), 400
         if not model or len(model) > 100:
@@ -352,8 +387,9 @@ def create_app(config: dict | None = None) -> Flask:
         # Minimal real request with the candidate config (never mock).
         from app.ai.manager import GenzShopProvider
         probe = GenzShopProvider(base_url=base_url, model=model, api_key=key,
-                                 protocol=protocol, timeout=float(ai_settings()["timeout"]))
-        result = probe.complete("ping", max_tokens=16)
+                                 protocol=protocol, auth_mode=auth_mode,
+                                 timeout=float(ai_settings()["timeout"]))
+        result = probe.complete("Reply exactly: AFFTOOL_GEMINI_CONNECTED", max_tokens=16)
 
         if not result.ok or result.mock:
             try:
@@ -366,6 +402,8 @@ def create_app(config: dict | None = None) -> Flask:
                 pass
             set_setting("ai_last_check", _now())
             set_setting("ai_last_check_ok", "0")
+            set_setting("ai_last_check_error_class", result.error_class or "")
+            set_setting("ai_last_check_error", (result.error or "")[:300])
             return jsonify(ok=False, error=result.error or "Kết nối thất bại",
                            error_class=result.error_class, status=result.status), 400
 
@@ -379,13 +417,41 @@ def create_app(config: dict | None = None) -> Flask:
         set_setting("ai_base_url", base_url)
         set_setting("ai_model", model)
         set_setting("ai_protocol", protocol)
+        set_setting("ai_auth_mode", auth_mode)
         set_setting("ai_default_provider", "genzshop")
         set_setting("ai_last_check", _now())
         set_setting("ai_last_check_ok", "1")
+        set_setting("ai_last_check_error_class", "")
+        set_setting("ai_last_check_error", "")
         rebuild_ai()
         app.logger.info("Gemini AI activated (key storage: %s)", backend)
         return jsonify(ok=True, provider="genzshop", model=model, latency_ms=result.latency_ms,
                        message="Gemini AI đã được kích hoạt thành công")
+
+    @app.get("/api/ai/models")
+    def ai_models():
+        """Query the gateway's /v1/models when supported. Read-only, no key echoed."""
+        key = ai_secrets.load_api_key(secret_path())
+        if not key:
+            return jsonify(ok=False, error="Chưa có API key", models=[]), 400
+        from app.ai.manager import _opener
+        import urllib.error
+        import urllib.request
+        settings = ai_settings()
+        url = settings["base_url"].rstrip("/") + "/v1/models"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01",
+            "User-Agent": "afftool/0.3"})
+        try:
+            with _opener.open(req, timeout=15) as resp:
+                data = json.loads(resp.read(64_000).decode(errors="replace"))
+            items = data.get("data") if isinstance(data, dict) else None
+            models = [m.get("id") for m in items or [] if isinstance(m, dict) and m.get("id")]
+            return jsonify(ok=True, models=models)
+        except urllib.error.HTTPError as exc:
+            return jsonify(ok=False, error=f"HTTP {exc.code}", models=[]), 200
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error=str(exc)[:150], models=[]), 200
 
     @app.post("/api/ai/disconnect")
     def ai_disconnect():

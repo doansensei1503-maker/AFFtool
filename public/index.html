@@ -229,11 +229,18 @@ const views = {
             <button class="btn ghost" type="button" onclick="toggleKey()">Hiện</button>
           </span></label>
         <label class="muted">Base URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
-        <label class="muted">Model ID<input id="cfg-model" value="${esc(s.settings.model)}"></label>
+        <label class="muted">Model ID
+          <input id="cfg-model" list="cfg-models" value="${esc(s.settings.model)}">
+          <datalist id="cfg-models">${["gemini-4-carbon","gemini-4-argon","gemini-3.8-flash"].map(m => `<option value="${m}">`).join("")}</datalist></label>
         <label class="muted">API Protocol
           <select id="cfg-protocol">
             <option value="anthropic" ${s.settings.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/v1/messages)</option>
             <option value="openai" ${s.settings.protocol === "openai" ? "selected" : ""}>OpenAI-compatible (/v1/chat/completions)</option>
+          </select></label>
+        <label class="muted">Authentication
+          <select id="cfg-authmode">
+            <option value="auth_token" ${s.settings.auth_mode === "auth_token" ? "selected" : ""}>ANTHROPIC_AUTH_TOKEN (Authorization: Bearer)</option>
+            <option value="api_key" ${s.settings.auth_mode === "api_key" ? "selected" : ""}>ANTHROPIC_API_KEY (x-api-key)</option>
           </select></label>
         <label class="muted">Maximum Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
         <label class="muted">Daily Cost Limit<input id="cfg-budget" type="number" step="0.1" value="${esc(s.settings.daily_cost_budget)}"></label>
@@ -243,6 +250,7 @@ const views = {
       <div class="toolbar" style="margin-top:10px">
         <button class="btn" onclick="activateAi()">Kiểm tra kết nối &amp; Kích hoạt AI</button>
         <button class="btn ghost" onclick="testAi()">Test Connection</button>
+        <button class="btn ghost" onclick="refreshModels()">Làm mới danh sách Model</button>
         <button class="btn ghost" onclick="disconnectAi()">Ngắt kết nối</button>
         <span class="muted" id="cfg-out"></span>
       </div>
@@ -417,6 +425,7 @@ async function activateAi(){
   out.textContent = "Đang kiểm tra kết nối tới gateway…";
   const body = {api_key: key || undefined, base_url: $("#cfg-base").value,
     model: $("#cfg-model").value, protocol: $("#cfg-protocol").value,
+    auth_mode: $("#cfg-authmode").value,
     max_tokens: $("#cfg-maxtok").value, daily_cost_budget: $("#cfg-budget").value,
     daily_request_limit: $("#cfg-reqlimit").value, timeout: $("#cfg-timeout").value};
   const r = await api("/api/ai/activate", {method:"POST", body: JSON.stringify(body)});
@@ -426,6 +435,17 @@ async function activateAi(){
     setTimeout(() => go("settings"), 900);
   } else {
     out.textContent = `Kích hoạt thất bại: ${r.error_class || ""} ${r.error || ""}`;
+  }
+}
+
+async function refreshModels(){
+  const r = await api("/api/ai/models");
+  const out = $("#cfg-out");
+  if (r.ok && r.models.length){
+    $("#cfg-models").innerHTML = r.models.map(m => `<option value="${esc(m)}">`).join("");
+    out.textContent = `Gateway báo ${r.models.length} model khả dụng.`;
+  } else {
+    out.textContent = `Không lấy được danh sách model (${r.error || "không hỗ trợ"}). Nhập Model ID thủ công.`;
   }
 }
 

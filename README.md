@@ -22,8 +22,9 @@ Mở http://127.0.0.1:5000
 ## Cấu hình AI (kích hoạt một bấm)
 - Mở app → **Cài đặt AI** trên sidebar → dán API Key GenzShop → bấm **"Kiểm tra kết nối & Kích hoạt AI"**.
 - Key được mã hóa bằng **Windows DPAPI**, không cần sửa `.env` hay source code.
-- Base URL / Model / Protocol điền sẵn cấu hình GenzShop (`https://1gw.gwai.cloud`, `gemini-3.8-flash`,
-  Anthropic Messages) và có thể chỉnh nếu nhà cung cấp thay đổi.
+- Base URL / Model / Protocol / Authentication điền sẵn cấu hình GenzShop và có thể chỉnh nếu nhà cung cấp thay đổi.
+- Nếu gateway từ chối model (403 `model_not_allowed`), chọn model khác được cấp quyền hoặc bấm **"Làm mới danh sách Model"**.
+- Trạng thái kết nối hiển thị rõ: chưa cấu hình / đã cấu hình / đã xác minh (VERIFIED) / lỗi xác thực / lỗi model...
 - Không có key thì app vẫn chạy đầy đủ chức năng không cần AI (mock AI).
 - Ollama local là tùy chọn. `.env` vẫn được hỗ trợ nhưng không bắt buộc; không commit `.env`.
 

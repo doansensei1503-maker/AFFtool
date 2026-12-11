@@ -375,6 +375,98 @@ def test_activate_requires_key(client):
     assert r.status_code == 400 and r.get_json()["error_class"] == "config"
 
 
+def test_activate_rejects_unapproved_host(client):
+    r = client.post("/api/ai/activate", json={"api_key": "sk-x", "base_url": "https://evil.example.com"})
+    assert r.status_code == 400 and "chưa được phê duyệt" in r.get_json()["error"]
+
+
+def test_activate_rejects_http_for_remote(client):
+    r = client.post("/api/ai/activate", json={"api_key": "sk-x", "base_url": "http://1gw.gwai.cloud"})
+    assert r.status_code == 400
+
+
+def test_no_redirect_followed():
+    from app.ai.manager import _NoRedirect
+    assert _NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil") is None
+
+
+def test_error_detail_redacts_and_parses():
+    import io
+    import urllib.error
+    from app.ai.manager import _error_detail
+    body = io.BytesIO(b'{"error":{"type":"invalid_request","code":"model_not_allowed","message":"bad sk-secret"}}')
+    headers = {"Retry-After": "30", "x-request-id": "req-123"}
+    exc = urllib.error.HTTPError("https://x/v1/messages", 403, "Forbidden", headers, body)
+    detail = _error_detail(exc, secret="sk-secret")
+    assert "HTTP 403" in detail and "code=model_not_allowed" in detail
+    assert "sk-secret" not in detail and "<REDACTED>" in detail
+    assert "request_id=req-123" in detail and "retry-after=30s" in detail
+
+
+def test_provider_empty_content_is_failure(monkeypatch):
+    import json as _json
+    from app.ai import manager as m
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1):
+            return _json.dumps({"content": [], "usage": {}}).encode()
+    class FakeOpener:
+        def open(self, req, timeout=None): return FakeResp()
+    monkeypatch.setattr(m, "_opener", FakeOpener())
+    p = m.GenzShopProvider("https://1gw.gwai.cloud", "m", api_key="k")
+    r = p.complete("hi", max_tokens=8)
+    assert r.ok is False and "empty content" in r.error
+
+
+def test_provider_200_with_error_object(monkeypatch):
+    import json as _json
+    from app.ai import manager as m
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1):
+            return _json.dumps({"error": {"code": "rate_limit", "message": "slow down"}}).encode()
+    class FakeOpener:
+        def open(self, req, timeout=None): return FakeResp()
+    monkeypatch.setattr(m, "_opener", FakeOpener())
+    p = m.GenzShopProvider("https://1gw.gwai.cloud", "m", api_key="k")
+    r = p.complete("hi", max_tokens=8)
+    assert r.ok is False and "error object" in r.error
+
+
+def test_provider_invalid_json(monkeypatch):
+    from app.ai import manager as m
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return b"<html>oops</html>"
+    class FakeOpener:
+        def open(self, req, timeout=None): return FakeResp()
+    monkeypatch.setattr(m, "_opener", FakeOpener())
+    p = m.GenzShopProvider("https://1gw.gwai.cloud", "m", api_key="k")
+    r = p.complete("hi", max_tokens=8)
+    assert r.ok is False and r.error_class == "server"
+
+
+def test_provider_valid_anthropic_response(monkeypatch):
+    import json as _json
+    from app.ai import manager as m
+    payload = {"id": "x", "model": "gemini-4-carbon", "type": "message",
+               "content": [{"type": "text", "text": "AFFTOOL_CONNECTED"}],
+               "usage": {"input_tokens": 12, "output_tokens": 3}}
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return _json.dumps(payload).encode()
+    class FakeOpener:
+        def open(self, req, timeout=None): return FakeResp()
+    monkeypatch.setattr(m, "_opener", FakeOpener())
+    p = m.GenzShopProvider("https://1gw.gwai.cloud", "m", api_key="k")
+    r = p.complete("hi", max_tokens=8)
+    assert r.ok and r.text == "AFFTOOL_CONNECTED" and r.output_tokens == 3
+
+
 def test_activate_failure_keeps_config(client):
     # unreachable gateway -> activation fails, nothing is overwritten
     r = client.post("/api/ai/activate", json={"api_key": "sk-x", "base_url": "http://127.0.0.1:9",
@@ -393,6 +485,23 @@ def test_activate_never_reports_mock_success(client):
                                              "base_url": "http://127.0.0.1:9",
                                              "model": "m", "protocol": "anthropic"})
     assert r.get_json()["ok"] is False
+
+
+def test_activate_rejects_bad_auth_mode(client):
+    r = client.post("/api/ai/activate", json={"api_key": "sk-x", "auth_mode": "bogus"})
+    assert r.status_code == 400
+
+
+def test_genzshop_auth_headers():
+    from app.ai.manager import GenzShopProvider
+    p = GenzShopProvider("https://x", "m", api_key="k", auth_mode="auth_token")
+    h = p._headers()
+    assert h["Authorization"] == "Bearer k" and "x-api-key" not in h
+    assert h["anthropic-version"] == "2023-06-01"
+    assert "User-Agent" in h  # gateway is behind Cloudflare WAF
+    p2 = GenzShopProvider("https://x", "m", api_key="k", auth_mode="api_key")
+    h2 = p2._headers()
+    assert h2["x-api-key"] == "k" and "Authorization" not in h2
 
 
 def test_disconnect(client):

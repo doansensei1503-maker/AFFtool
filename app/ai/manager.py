@@ -25,10 +25,57 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 COST_UNKNOWN = None
+_MAX_BODY = 64_000  # cap response body reads
 
 
 def _today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _error_detail(exc: urllib.error.HTTPError, secret: str = "") -> str:
+    """Extract a safe, structured error summary from an HTTP error.
+
+    Includes status, error type/code/message (secret redacted), request id and
+    Retry-After. Never returns headers or the credential.
+    """
+    parts = [f"HTTP {exc.code}"]
+    try:
+        retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+    except Exception:  # noqa: BLE001
+        retry_after = ""
+    request_id = ""
+    try:
+        request_id = (exc.headers.get("x-request-id", "") or exc.headers.get("request-id", "")) if exc.headers else ""
+    except Exception:  # noqa: BLE001
+        request_id = ""
+    try:
+        body = exc.read(_MAX_BODY).decode(errors="replace")
+    except Exception:  # noqa: BLE001
+        body = ""
+    if secret:
+        body = body.replace(secret, "<REDACTED>")
+    try:
+        data = json.loads(body)
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict):
+            if err.get("type"):
+                parts.append(f"type={err['type']}")
+            if err.get("code"):
+                parts.append(f"code={err['code']}")
+            if err.get("message"):
+                parts.append(str(err["message"])[:200])
+        elif isinstance(err, str):
+            parts.append(err[:200])
+        elif isinstance(data, dict) and data.get("message"):
+            parts.append(str(data["message"])[:200])
+    except ValueError:
+        if body.strip():
+            parts.append(body.strip()[:200])
+    if request_id:
+        parts.append(f"request_id={request_id}")
+    if retry_after:
+        parts.append(f"retry-after={retry_after}s")
+    return " | ".join(parts)
 
 
 # ---------------- error classification ----------------
@@ -125,7 +172,8 @@ class OllamaProvider(BaseProvider):
         }).encode()
         req = urllib.request.Request(
             self.base_url + "/api/chat", data=body,
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "afftool/0.3"}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode())
@@ -136,17 +184,34 @@ class OllamaProvider(BaseProvider):
                             error=str(exc)[:200], error_class=classify_error(None, str(exc)))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a credential must not be forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
 class GenzShopProvider(BaseProvider):
-    """Anthropic Messages protocol. Key is passed per call, never stored."""
+    """Anthropic Messages protocol. Key is passed per call, never stored.
+
+    auth_mode:
+      - "auth_token": Authorization: Bearer <key>  (ANTHROPIC_AUTH_TOKEN, Claude Code)
+      - "api_key":    x-api-key: <key>             (ANTHROPIC_API_KEY)
+    """
     name = "genzshop"
     paid = True
 
     def __init__(self, base_url: str, model: str, api_key: str = "",
-                 protocol: str = "anthropic", timeout: float = 90):
+                 protocol: str = "anthropic", timeout: float = 90,
+                 auth_mode: str = "auth_token"):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self._api_key = api_key
         self.protocol = protocol
+        self.auth_mode = auth_mode
         self.timeout = timeout
 
     def available(self) -> bool:
@@ -156,10 +221,20 @@ class GenzShopProvider(BaseProvider):
         self._api_key = key
 
     def _headers(self) -> dict:
+        # User-Agent matters: the gateway sits behind Cloudflare and blocks
+        # default Python clients (error 1010). Use a plain SDK-style UA.
+        ua = "afftool/0.3 (+https://github.com/doansensei1503-maker/AFFtool)"
         if self.protocol == "openai":
-            return {"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"}
-        return {"Content-Type": "application/json", "x-api-key": self._api_key,
-                "anthropic-version": "2023-06-01"}
+            return {"Content-Type": "application/json", "User-Agent": ua,
+                    "Authorization": f"Bearer {self._api_key}"}
+        headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01",
+                   "User-Agent": ua}
+        # Auth mode is independent of protocol; exactly ONE auth header is sent.
+        if self.auth_mode == "api_key":
+            headers["x-api-key"] = self._api_key
+        else:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
 
     def _body(self, prompt: str, max_tokens: int) -> bytes:
         if self.protocol == "openai":
@@ -179,45 +254,61 @@ class GenzShopProvider(BaseProvider):
             self.base_url + self._path(), data=self._body(prompt, max_tokens),
             headers=self._headers(), method="POST")
         started = time.time()
+        latency = lambda: int((time.time() - started) * 1000)  # noqa: E731
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                data = json.loads(resp.read().decode())
-            if self.protocol == "openai":
-                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
-                usage = data.get("usage") or {}
-                in_tok, out_tok = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-            else:
-                text = "".join(b.get("text", "") for b in data.get("content", [])
-                               if isinstance(b, dict) and b.get("type") == "text")
-                usage = data.get("usage") or {}
-                in_tok, out_tok = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
-            return AIResult(ok=True, provider="genzshop", model=self.model, text=text,
-                            input_tokens=in_tok, output_tokens=out_tok,
-                            latency_ms=int((time.time() - started) * 1000))
+            with _opener.open(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read(_MAX_BODY).decode(errors="replace")
         except urllib.error.HTTPError as exc:
-            retry_after = ""
-            try:
-                retry_after = exc.headers.get("Retry-After", "") or ""
-            except Exception:  # noqa: BLE001
-                pass
+            detail = _error_detail(exc, secret=self._api_key)
             return AIResult(ok=False, provider="genzshop", model=self.model, status=exc.code,
-                            error=f"HTTP {exc.code}" + (f" retry-after={retry_after}s" if retry_after else ""),
-                            error_class=classify_error(exc.code),
-                            latency_ms=int((time.time() - started) * 1000))
+                            error=detail, error_class=classify_error(exc.code), latency_ms=latency())
         except urllib.error.URLError as exc:
             msg = str(getattr(exc, "reason", exc))[:200]
             return AIResult(ok=False, provider="genzshop", model=self.model,
-                            error=msg, error_class=classify_error(None, msg),
-                            latency_ms=int((time.time() - started) * 1000))
+                            error=msg, error_class=classify_error(None, msg), latency_ms=latency())
         except Exception as exc:  # noqa: BLE001 - never include headers/key
             msg = str(exc)[:200]
             return AIResult(ok=False, provider="genzshop", model=self.model,
-                            error=msg, error_class=classify_error(None, msg),
-                            latency_ms=int((time.time() - started) * 1000))
+                            error=msg, error_class=classify_error(None, msg), latency_ms=latency())
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return AIResult(ok=False, provider="genzshop", model=self.model,
+                            error=f"invalid json: {raw[:120]!r}", error_class="server",
+                            latency_ms=latency())
+        if not isinstance(data, dict):
+            return AIResult(ok=False, provider="genzshop", model=self.model,
+                            error="invalid response shape", error_class="server", latency_ms=latency())
+        if data.get("error") or data.get("type") == "error":
+            err = data.get("error") or {}
+            code = err.get("code") if isinstance(err, dict) else ""
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            return AIResult(ok=False, provider="genzshop", model=self.model,
+                            error=f"200 with error object: {code} {(msg or '')[:150]}",
+                            error_class=("rate_limit" if "rate" in str(code).lower() else "server"),
+                            latency_ms=latency())
+        if self.protocol == "openai":
+            text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "") or ""
+            usage = data.get("usage") or {}
+            in_tok, out_tok = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        else:
+            text = "".join(b.get("text", "") for b in data.get("content", [])
+                           if isinstance(b, dict) and b.get("type") == "text")
+            usage = data.get("usage") or {}
+            in_tok, out_tok = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+        if not text.strip():
+            return AIResult(ok=False, provider="genzshop", model=self.model,
+                            error="empty content in response", error_class="server",
+                            latency_ms=latency())
+        return AIResult(ok=True, provider="genzshop", model=data.get("model") or self.model,
+                        text=text, input_tokens=in_tok, output_tokens=out_tok,
+                        latency_ms=latency())
 
     def health(self) -> dict:
         return {"provider": self.name, "available": self.available(),
-                "base_url": self.base_url, "model": self.model, "protocol": self.protocol}
+                "base_url": self.base_url, "model": self.model, "protocol": self.protocol,
+                "auth_mode": self.auth_mode}
 
 
 # ---------------- circuit breaker (per provider) ----------------
@@ -496,9 +587,10 @@ def build_manager_from_env(env=None, api_key: str = "", usage_store=None,
     )
     manager.register(GenzShopProvider(
         base_url=settings.get("base_url", env.get("GENZSHOP_BASE_URL", "https://1gw.gwai.cloud")),
-        model=settings.get("model", env.get("GENZSHOP_MODEL", "gemini-3.8-flash")),
+        model=settings.get("model", env.get("GENZSHOP_MODEL", "gemini-4-argon")),
         api_key=api_key or env.get("GENZSHOP_API_KEY", ""),
         protocol=settings.get("protocol", env.get("GENZSHOP_API_PROTOCOL", "anthropic")),
+        auth_mode=settings.get("auth_mode", env.get("GENZSHOP_AUTH_MODE", "auth_token")),
         timeout=float(settings.get("timeout", "90")),
     ))
     manager.register(OllamaProvider(
