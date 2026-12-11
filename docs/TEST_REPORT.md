@@ -1,6 +1,6 @@
 # TEST REPORT
 
-**Date:** 2026-12-11 · **Command:** `py -m pytest tests -q` · **Result:** **19 passed**
+**Date:** 2026-12-11 (Directive 004) · **Command:** `py -m pytest tests -q` · **Result:** **29 passed**
 
 ## Phạm vi test (`tests/test_core.py`)
 | Nhóm | Test | Kết quả |
@@ -15,23 +15,33 @@
 | Importer | thiếu name → lỗi | ✅ |
 | Importer | ép kiểu số + data_status | ✅ |
 | Importer | CSV có dòng lỗi | ✅ |
-| AI manager | fallback sang mock khi provider lỗi | ✅ |
-| AI manager | cache response | ✅ |
+| AI manager | fallback sang mock khi provider lỗi (mock flag) | ✅ |
+| AI manager | cache hit | ✅ |
+| AI manager | cache TTL hết hạn | ✅ |
+| AI manager | cache LRU giới hạn kích thước | ✅ |
+| AI manager | circuit breaker mở sau nhiều lỗi (theo provider) | ✅ |
+| AI manager | phân loại lỗi (401/404/429/500/timeout) | ✅ |
+| AI manager | chi phí UNKNOWN khi chưa có đơn giá | ✅ |
+| AI manager | chi phí chính xác khi có đơn giá | ✅ |
+| AI manager | usage lưu SQLite, unknown cost không bị tính vào budget | ✅ |
 | API | health | ✅ |
 | API | CRUD product | ✅ |
 | API | import/export CSV | ✅ |
 | API | extension capture yêu cầu token | ✅ |
 | API | watchlist | ✅ |
 | API | experiment metrics | ✅ |
-| API | AI analyze (mock) | ✅ |
+| API | AI analyze (mock), mock không tính phí | ✅ |
+| API | AI settings + status | ✅ |
+| API | API key không bao giờ trả về frontend (masked) | ✅ |
+| API | usage chi phí UNKNOWN hiển thị null | ✅ |
 
-## Smoke test thực tế (live server)
-- `/api/health` → 200
-- Tạo sản phẩm → điểm 65.7, confidence 0.95, classification `test_required`
-- Watchlist thêm thành công; experiment metrics CVR 4%, `sample_ok=true`; AI analyze mock ghi usage.
+## Smoke test thực tế
+- `/api/ai/status` → budget `{cost_budget:1.0, cost_known:false, request_limit:200}`.
+- `/api/ai/analyze` → provider mock, `mock=true`.
+- `/` dashboard → HTTP 200.
 
 ## Chưa test
-- Chrome Extension trong trình duyệt thật (cần môi trường có Chrome, thao tác tay).
-- GenzShop live API (chưa có key hợp lệ mới).
-- Ollama fallback thật (Ollama chưa cài).
-- TikTok Shop / Shopee connectors (chưa có quyền API).
+- GenzShop live API (chưa có key hợp lệ mới; chỉ chạy khi chủ dự án bấm Test Connection).
+- Ollama (chưa cài – tùy chọn).
+- Chrome Extension trong trình duyệt thật.
+- DPAPI trên máy này: logic chạy qua file fallback trong test; lưu thật cần test trên Windows session của người dùng.

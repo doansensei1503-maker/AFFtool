@@ -1,6 +1,7 @@
 """Tests for scoring, profit, importer, AI manager and API."""
 import os
 import sys
+import time
 
 import pytest
 
@@ -8,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import create_app  # noqa: E402
 from app.ai.manager import (AIProviderManager, BaseProvider, MockProvider,  # noqa: E402
-                            AIResult)
+                            UsageStore, AIResult, classify_error)
 from app.importer import import_csv, parse_row  # noqa: E402
 from app.profit import break_even_point, metrics  # noqa: E402
 from app.scoring import classify, score_product  # noqa: E402
@@ -94,8 +95,8 @@ class FailingProvider(BaseProvider):
     def available(self):
         return True
 
-    def complete(self, prompt, max_tokens=512):
-        return AIResult(ok=False, provider="fail", error="HTTP 500")
+    def complete(self, prompt, max_tokens=512, timeout=60):
+        return AIResult(ok=False, provider="fail", error="HTTP 500", error_class="server")
 
 
 def test_manager_falls_back_to_mock():
@@ -103,7 +104,7 @@ def test_manager_falls_back_to_mock():
     m.register(FailingProvider())
     m.register(MockProvider())
     r = m.complete("hello")
-    assert r.ok and r.provider == "mock"
+    assert r.ok and r.provider == "mock" and r.mock is True
 
 
 def test_manager_cache():
@@ -112,6 +113,63 @@ def test_manager_cache():
     a = m.complete("hello")
     b = m.complete("hello")
     assert b.cached and b.text == a.text
+
+
+def test_cache_ttl_expiry():
+    m = AIProviderManager(cache_ttl=0.01)
+    m.register(MockProvider())
+    m.complete("x")
+    time.sleep(0.05)
+    assert m.complete("x").cached is False
+
+
+def test_cache_max_size():
+    m = AIProviderManager(cache_max=2)
+    m.register(MockProvider())
+    for p in ("a", "b", "c"):
+        m.complete(p)
+    assert len(m.cache) == 2
+
+
+def test_circuit_breaker_opens():
+    m = AIProviderManager(max_retries=0)
+    m.register(FailingProvider())
+    m.register(MockProvider())
+    for i in range(3):
+        m.complete(f"same question {i}")
+    assert m.breakers["fail"].is_open()
+
+
+def test_error_classification():
+    assert classify_error(401) == "auth"
+    assert classify_error(404) == "not_found"
+    assert classify_error(429) == "rate_limit"
+    assert classify_error(500) == "server"
+    assert classify_error(None, "timed out") == "timeout"
+
+
+def test_cost_unknown_without_price():
+    m = AIProviderManager()
+    r = AIResult(ok=True, provider="genzshop", input_tokens=100, output_tokens=50)
+    assert m.known_cost(r) is None
+
+
+def test_cost_known_with_price():
+    m = AIProviderManager(price_per_1k_input=0.5, price_per_1k_output=1.5)
+    r = AIResult(ok=True, provider="genzshop", input_tokens=1000, output_tokens=1000)
+    assert m.known_cost(r) == pytest.approx(2.0)
+
+
+def test_usage_store_persists(tmp_path):
+    from app import db
+    path = str(tmp_path / "u.db")
+    db.init_db(path)
+    connf = lambda: db.connect(path)  # noqa: E731
+    store = UsageStore(connf)
+    store.record(AIResult(ok=True, provider="genzshop", input_tokens=10, output_tokens=5), -1.0)
+    store.record(AIResult(ok=True, provider="genzshop"), 0.25)
+    assert store.spent_today() == pytest.approx(0.25)  # unknown (-1) ignored
+    assert store.requests_today("genzshop") == 2
 
 
 # ---------------- API ----------------
@@ -174,4 +232,34 @@ def test_experiment_metrics(client):
 def test_ai_analyze_mock(client):
     r = client.post("/api/ai/analyze", json={"question": "test"})
     body = r.get_json()
-    assert body["ok"] and body["provider"] == "mock"
+    assert body["ok"] and body["provider"] == "mock" and body["mock"] is True
+    assert body["cost"] == 0.0  # mock is free, a real zero (not UNKNOWN)
+
+
+def test_ai_settings_and_status(client):
+    r = client.post("/api/ai/settings", json={"model": "test-model", "daily_request_limit": "50"})
+    assert r.get_json()["ok"]
+    status = client.get("/api/ai/status").get_json()
+    assert status["settings"]["model"] == "test-model"
+    assert status["settings"]["daily_request_limit"] == "50"
+    assert status["key_configured"] is False
+
+
+def test_ai_key_never_returned(client):
+    client.post("/api/ai/settings", json={"api_key": "sk-test-secret-value-123456"})
+    status = client.get("/api/ai/status").get_json()
+    assert status["key_configured"] is True
+    dumped = str(status)
+    assert "sk-test-secret-value-123456" not in dumped
+    assert status["key_hint"].endswith("3456") and "sk-test" not in status["key_hint"]
+    client.post("/api/ai/settings", json={"clear_api_key": True})
+
+
+def test_usage_unknown_cost_is_null(client):
+    # A failed paid-provider attempt records UNKNOWN cost, exposed as null (not fake 0).
+    from app.ai.manager import UsageStore
+    store = UsageStore(lambda: __import__("app.db", fromlist=["connect"]).connect(
+        client.application.config["DB_PATH"]))
+    store.record(AIResult(ok=False, provider="genzshop", error="HTTP 500", error_class="server"), None)
+    usage = client.get("/api/ai/usage").get_json()
+    assert usage[0]["estimated_cost"] is None

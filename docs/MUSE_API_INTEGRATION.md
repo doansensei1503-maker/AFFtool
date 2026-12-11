@@ -1,11 +1,7 @@
-# MUSE API INTEGRATION
+# MUSE_API_INTEGRATION
 
-**Status:** NOT STARTED
+**Status:** OUT OF SCOPE
 
-Chưa có tài liệu, endpoint hay thông tin kỹ thuật của Muse API trong workspace này.
-Không suy đoán API. Khi có tài liệu chính thức, sẽ tạo adapter tương tự `GenzShopProvider`.
-
-## Cần từ chủ dự án
-- Tài liệu API chính thức.
-- Mô tả sản phẩm đã mua.
-- Không gửi key qua chat; đặt vào `.env` local.
+Muse Studio được chủ dự án sử dụng độc lập để tạo ảnh và video. AFFtool **không** tích hợp Muse API;
+ứng dụng chỉ hỗ trợ tạo prompt hoàn chỉnh (Muse Prompt Studio) để người dùng sao chép sang Muse Studio.
+Chi phí Muse được nhập thủ công vào Profit Analytics khi cần tính lợi nhuận đầy đủ.

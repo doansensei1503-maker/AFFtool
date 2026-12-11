@@ -1,23 +1,60 @@
-"""AI provider adapter layer.
+"""AI provider adapter layer (Directive 004).
 
 Providers:
-  - OllamaProvider    : local Qwen3 (OpenAI-ish /api/chat)
-  - GenzShopProvider  : Anthropic Messages protocol at /v1/messages
-  - MockProvider      : deterministic canned output, used without credentials
+  - GenzShopProvider : Anthropic Messages protocol at /v1/messages (Gemini gateway)
+  - OllamaProvider   : optional local model
+  - MockProvider     : deterministic canned output, clearly flagged as MOCK
 
-AIProviderManager adds: routing, retry with exponential backoff, circuit
-breaker, response cache, daily budget cap and usage tracking.
+AIProviderManager adds: request queue (single-flight per provider), persistent
+usage tracking, daily limits, rate limiting, retry policy, per-provider circuit
+breaker, TTL+LRU cache, token monitoring, health check and error classification.
+
+Cost is only reported when a verified price is configured; otherwise UNKNOWN.
+The API key is never stored on the manager and never logged.
 """
 from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
-MASK = "***"
+COST_UNKNOWN = None
+
+
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+# ---------------- error classification ----------------
+ERROR_CLASSES = ("auth", "not_found", "rate_limit", "server", "timeout", "network", "budget", "config")
+
+
+def classify_error(status: int | None, message: str = "") -> str:
+    if status in (401, 403):
+        return "auth"
+    if status == 404:
+        return "not_found"
+    if status == 429:
+        return "rate_limit"
+    if status and status >= 500:
+        return "server"
+    msg = message.lower()
+    if "timeout" in msg or "timed out" in msg:
+        return "timeout"
+    if "budget" in msg:
+        return "budget"
+    if "not_configured" in msg:
+        return "config"
+    return "network"
+
+
+RETRYABLE = {"server", "timeout", "network"}
 
 
 @dataclass
@@ -27,19 +64,29 @@ class AIResult:
     provider: str = ""
     model: str = ""
     error: str = ""
+    error_class: str = ""
+    status: int | None = None
     cached: bool = False
+    mock: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
+    cost: float | None = COST_UNKNOWN
+    latency_ms: int = 0
 
 
+# ---------------- providers ----------------
 class BaseProvider:
     name = "base"
+    paid = False
 
     def available(self) -> bool:
         return False
 
-    def complete(self, prompt: str, max_tokens: int = 512) -> AIResult:
+    def complete(self, prompt: str, max_tokens: int = 512, timeout: float = 60) -> AIResult:
         raise NotImplementedError
+
+    def health(self) -> dict:
+        return {"provider": self.name, "available": self.available()}
 
 
 class MockProvider(BaseProvider):
@@ -48,14 +95,10 @@ class MockProvider(BaseProvider):
     def available(self) -> bool:
         return True
 
-    def complete(self, prompt: str, max_tokens: int = 512) -> AIResult:
-        short = prompt.strip().splitlines()[0][:80] if prompt.strip() else ""
-        return AIResult(
-            ok=True,
-            provider="mock",
-            model="mock-1",
-            text=f"[MOCK AI] Không có AI thật được cấu hình. Yêu cầu: {short}",
-        )
+    def complete(self, prompt: str, max_tokens: int = 512, timeout: float = 60) -> AIResult:
+        first = prompt.strip().splitlines()[0][:80] if prompt.strip() else ""
+        return AIResult(ok=True, provider="mock", model="mock-1", mock=True,
+                        text=f"[MOCK AI – no real model configured] Request: {first}")
 
 
 class OllamaProvider(BaseProvider):
@@ -70,10 +113,10 @@ class OllamaProvider(BaseProvider):
             req = urllib.request.Request(self.base_url + "/api/tags", method="GET")
             with urllib.request.urlopen(req, timeout=2):
                 return True
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
 
-    def complete(self, prompt: str, max_tokens: int = 512) -> AIResult:
+    def complete(self, prompt: str, max_tokens: int = 512, timeout: float = 120) -> AIResult:
         body = json.dumps({
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
@@ -84,62 +127,100 @@ class OllamaProvider(BaseProvider):
             self.base_url + "/api/chat", data=body,
             headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode())
             return AIResult(ok=True, provider="ollama", model=self.model,
                             text=(data.get("message") or {}).get("content", ""))
         except Exception as exc:  # noqa: BLE001
-            return AIResult(ok=False, provider="ollama", model=self.model, error=str(exc)[:200])
+            return AIResult(ok=False, provider="ollama", model=self.model,
+                            error=str(exc)[:200], error_class=classify_error(None, str(exc)))
 
 
 class GenzShopProvider(BaseProvider):
-    """Anthropic Messages protocol (/v1/messages). Key is never logged."""
+    """Anthropic Messages protocol. Key is passed per call, never stored."""
     name = "genzshop"
+    paid = True
 
-    def __init__(self, base_url: str, api_key: str, model: str, mode: str = "mock"):
+    def __init__(self, base_url: str, model: str, api_key: str = "",
+                 protocol: str = "anthropic", timeout: float = 90):
         self.base_url = base_url.rstrip("/")
-        self._api_key = api_key
         self.model = model
-        self.mode = mode
+        self._api_key = api_key
+        self.protocol = protocol
+        self.timeout = timeout
 
     def available(self) -> bool:
-        return bool(self._api_key) and self.mode != "mock"
+        return bool(self._api_key)
 
-    def complete(self, prompt: str, max_tokens: int = 512) -> AIResult:
+    def set_api_key(self, key: str) -> None:
+        self._api_key = key
+
+    def _headers(self) -> dict:
+        if self.protocol == "openai":
+            return {"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"}
+        return {"Content-Type": "application/json", "x-api-key": self._api_key,
+                "anthropic-version": "2023-06-01"}
+
+    def _body(self, prompt: str, max_tokens: int) -> bytes:
+        if self.protocol == "openai":
+            return json.dumps({"model": self.model, "max_tokens": max_tokens,
+                               "messages": [{"role": "user", "content": prompt}]}).encode()
+        return json.dumps({"model": self.model, "max_tokens": max_tokens,
+                           "messages": [{"role": "user", "content": prompt}]}).encode()
+
+    def _path(self) -> str:
+        return "/v1/chat/completions" if self.protocol == "openai" else "/v1/messages"
+
+    def complete(self, prompt: str, max_tokens: int = 512, timeout: float | None = None) -> AIResult:
         if not self.available():
             return AIResult(ok=False, provider="genzshop", model=self.model,
-                            error="not_configured")
-        body = json.dumps({
-            "model": self.model,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": prompt}],
-        }).encode()
+                            error="not_configured", error_class="config")
         req = urllib.request.Request(
-            self.base_url + "/v1/messages", data=body,
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": self._api_key,
-                "anthropic-version": "2023-06-01",
-            },
-            method="POST")
+            self.base_url + self._path(), data=self._body(prompt, max_tokens),
+            headers=self._headers(), method="POST")
+        started = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 data = json.loads(resp.read().decode())
-            text = "".join(
-                block.get("text", "") for block in data.get("content", [])
-                if isinstance(block, dict) and block.get("type") == "text")
-            usage = data.get("usage") or {}
+            if self.protocol == "openai":
+                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+                usage = data.get("usage") or {}
+                in_tok, out_tok = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+            else:
+                text = "".join(b.get("text", "") for b in data.get("content", [])
+                               if isinstance(b, dict) and b.get("type") == "text")
+                usage = data.get("usage") or {}
+                in_tok, out_tok = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
             return AIResult(ok=True, provider="genzshop", model=self.model, text=text,
-                            input_tokens=usage.get("input_tokens", 0),
-                            output_tokens=usage.get("output_tokens", 0))
+                            input_tokens=in_tok, output_tokens=out_tok,
+                            latency_ms=int((time.time() - started) * 1000))
         except urllib.error.HTTPError as exc:
+            retry_after = ""
+            try:
+                retry_after = exc.headers.get("Retry-After", "") or ""
+            except Exception:  # noqa: BLE001
+                pass
+            return AIResult(ok=False, provider="genzshop", model=self.model, status=exc.code,
+                            error=f"HTTP {exc.code}" + (f" retry-after={retry_after}s" if retry_after else ""),
+                            error_class=classify_error(exc.code),
+                            latency_ms=int((time.time() - started) * 1000))
+        except urllib.error.URLError as exc:
+            msg = str(getattr(exc, "reason", exc))[:200]
             return AIResult(ok=False, provider="genzshop", model=self.model,
-                            error=f"HTTP {exc.code}")
-        except Exception as exc:  # noqa: BLE001
-            # Never include headers/key in error text.
-            return AIResult(ok=False, provider="genzshop", model=self.model, error=str(exc)[:200])
+                            error=msg, error_class=classify_error(None, msg),
+                            latency_ms=int((time.time() - started) * 1000))
+        except Exception as exc:  # noqa: BLE001 - never include headers/key
+            msg = str(exc)[:200]
+            return AIResult(ok=False, provider="genzshop", model=self.model,
+                            error=msg, error_class=classify_error(None, msg),
+                            latency_ms=int((time.time() - started) * 1000))
+
+    def health(self) -> dict:
+        return {"provider": self.name, "available": self.available(),
+                "base_url": self.base_url, "model": self.model, "protocol": self.protocol}
 
 
+# ---------------- circuit breaker (per provider) ----------------
 @dataclass
 class CircuitBreaker:
     threshold: int = 3
@@ -163,65 +244,238 @@ class CircuitBreaker:
             self.opened_at = time.time()
 
 
+# ---------------- persistent usage store ----------------
+class UsageStore:
+    """Persists each AI request to SQLite via a connection factory."""
+
+    def __init__(self, conn_factory):
+        self._conn_factory = conn_factory
+
+    def record(self, result: AIResult, cost: float | None) -> None:
+        try:
+            conn = self._conn_factory()
+            conn.execute(
+                """INSERT INTO ai_usage (day, provider, model, input_tokens, output_tokens,
+                   estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""",
+                (_today(), result.provider or "none", result.model, result.input_tokens,
+                 result.output_tokens, cost if cost is not None else -1.0,
+                 1 if result.ok else 0, f"{result.error_class}:{result.error}"[:300]))
+            conn.commit()
+        except Exception:  # noqa: BLE001 - usage logging must never break the app
+            pass
+
+    def spent_today(self) -> float:
+        """Sum of KNOWN costs today. Unknown-cost rows (stored as -1) are ignored."""
+        try:
+            conn = self._conn_factory()
+            row = conn.execute(
+                "SELECT COALESCE(SUM(estimated_cost),0) FROM ai_usage WHERE day=? AND estimated_cost>=0",
+                (_today(),)).fetchone()
+            return float(row[0] or 0.0)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def requests_today(self, provider: str | None = None) -> int:
+        try:
+            conn = self._conn_factory()
+            if provider:
+                row = conn.execute("SELECT COUNT(*) FROM ai_usage WHERE day=? AND provider=?",
+                                   (_today(), provider)).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) FROM ai_usage WHERE day=?", (_today(),)).fetchone()
+            return int(row[0] or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+
+# ---------------- manager ----------------
+@dataclass
+class CacheEntry:
+    result: AIResult
+    expires_at: float
+
+
 @dataclass
 class AIProviderManager:
     providers: list = field(default_factory=list)
-    cache: dict = field(default_factory=dict)
-    breaker: CircuitBreaker = field(default_factory=CircuitBreaker)
-    daily_budget: float = 1.0
-    spent_today: float = 0.0
-    usage_log: list = field(default_factory=list)
+    breakers: dict = field(default_factory=dict)
+    cache: OrderedDict = field(default_factory=OrderedDict)
+    cache_ttl: float = 300.0
+    cache_max: int = 100
+    daily_cost_budget: float = 1.0
+    daily_request_limit: int = 200
+    min_interval: float = 1.5            # seconds between paid requests
     max_retries: int = 2
+    max_concurrent: int = 1
+    usage_store: UsageStore | None = None
+    price_per_1k_input: float | None = None   # only if verified
+    price_per_1k_output: float | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _sem: threading.Semaphore | None = None
+    _last_paid_call: float = 0.0
+    _rate_blocked_until: float = 0.0
+
+    def __post_init__(self):
+        self._sem = threading.Semaphore(self.max_concurrent)
 
     def register(self, provider: BaseProvider) -> None:
         self.providers.append(provider)
+        self.breakers.setdefault(provider.name, CircuitBreaker())
 
-    def _cost(self, result: AIResult) -> float:
-        # Rough estimate; real pricing must come from provider docs.
-        return (result.input_tokens + result.output_tokens) * 1e-6
+    def get(self, name: str) -> BaseProvider | None:
+        for p in self.providers:
+            if p.name == name:
+                return p
+        return None
 
+    # ---- cost ----
+    def known_cost(self, result: AIResult) -> float | None:
+        if self.price_per_1k_input is None and self.price_per_1k_output is None:
+            return COST_UNKNOWN
+        cost = ((result.input_tokens / 1000.0) * (self.price_per_1k_input or 0.0)
+                + (result.output_tokens / 1000.0) * (self.price_per_1k_output or 0.0))
+        return round(cost, 6)
+
+    # ---- cache ----
+    def _cache_get(self, key):
+        entry = self.cache.get(key)
+        if not entry:
+            return None
+        if entry.expires_at < time.time():
+            self.cache.pop(key, None)
+            return None
+        self.cache.move_to_end(key)
+        return entry.result
+
+    def _cache_put(self, key, result):
+        self.cache[key] = CacheEntry(result, time.time() + self.cache_ttl)
+        self.cache.move_to_end(key)
+        while len(self.cache) > self.cache_max:
+            self.cache.popitem(last=False)
+
+    # ---- budget / rate ----
+    def _budget_blocked(self) -> str | None:
+        if not self.usage_store:
+            return None
+        if self.usage_store.requests_today("genzshop") >= self.daily_request_limit:
+            return "daily_request_limit"
+        if self.usage_store.spent_today() >= self.daily_cost_budget:
+            return "daily_cost_budget"
+        return None
+
+    def _rate_wait(self) -> None:
+        while True:
+            now = time.time()
+            wait = max(self._rate_blocked_until - now, self.min_interval - (now - self._last_paid_call))
+            if wait <= 0:
+                return
+            time.sleep(min(wait, 5.0))
+
+    # ---- main entry ----
     def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512) -> AIResult:
-        cache_key = (prefer, prompt, max_tokens)
-        if cache_key in self.cache:
-            cached = self.cache[cache_key]
-            return AIResult(**{**cached.__dict__, "cached": True})
+        key = (prefer, prompt, max_tokens)
+        cached = self._cache_get(key)
+        if cached:
+            out = AIResult(**cached.__dict__)
+            out.cached = True
+            return out
 
         ordered = sorted(self.providers, key=lambda p: 0 if p.name == prefer else 1)
-        last = AIResult(ok=False, error="no_provider")
+        last = AIResult(ok=False, error="no_provider", error_class="config")
         for provider in ordered:
             if not provider.available():
                 continue
-            if provider.name != "mock" and provider.name != "ollama" and self.breaker.is_open():
+            breaker = self.breakers.setdefault(provider.name, CircuitBreaker())
+            if breaker.is_open():
+                last = AIResult(ok=False, provider=provider.name, error="circuit_open",
+                                error_class="server")
                 continue
-            if provider.name == "genzshop" and self.spent_today >= self.daily_budget:
-                last = AIResult(ok=False, provider="genzshop", error="daily_budget_exceeded")
-                continue
-            for attempt in range(self.max_retries + 1):
-                result = provider.complete(prompt, max_tokens=max_tokens)
-                self.usage_log.append({"provider": provider.name, "ok": result.ok,
-                                       "error": result.error})
-                if result.ok:
-                    self.breaker.record(True)
-                    if provider.name == "genzshop":
-                        self.spent_today += self._cost(result)
-                    self.cache[cache_key] = result
-                    return result
-                self.breaker.record(False)
-                last = result
-                if "HTTP 4" in result.error:  # 401/403/404/429: don't hammer
-                    break
-                time.sleep(min(2 ** attempt * 0.5, 4))
+            if provider.paid:
+                blocked = self._budget_blocked()
+                if blocked:
+                    last = AIResult(ok=False, provider=provider.name, error=blocked,
+                                    error_class="budget")
+                    continue
+            result = self._call_with_retry(provider, prompt, max_tokens, breaker)
+            if result.ok:
+                cost = self.known_cost(result) if provider.paid else 0.0
+                result.cost = cost
+                if self.usage_store:
+                    self.usage_store.record(result, cost)
+                self._cache_put(key, result)
+                return result
+            if self.usage_store:
+                self.usage_store.record(result, COST_UNKNOWN)
+            last = result
         return last
 
+    def _call_with_retry(self, provider, prompt, max_tokens, breaker) -> AIResult:
+        last = AIResult(ok=False, provider=provider.name, error="unknown", error_class="network")
+        for attempt in range(self.max_retries + 1):
+            if provider.paid:
+                with self._sem:
+                    self._rate_wait()
+                    self._last_paid_call = time.time()
+                    result = provider.complete(prompt, max_tokens=max_tokens)
+            else:
+                result = provider.complete(prompt, max_tokens=max_tokens)
+            breaker.record(result.ok)
+            if result.ok:
+                return result
+            last = result
+            if result.error_class == "rate_limit":
+                # Honour retry-after if present, else cool down. Never hammer.
+                delay = 60.0
+                if "retry-after=" in result.error:
+                    try:
+                        delay = float(result.error.split("retry-after=")[1].rstrip("s"))
+                    except ValueError:
+                        pass
+                self._rate_blocked_until = time.time() + min(max(delay, 30.0), 300.0)
+                return result
+            if result.error_class not in RETRYABLE or attempt == self.max_retries:
+                return result
+            time.sleep(min(2 ** attempt * 1.0, 8.0))
+        return last
 
-def build_manager_from_env(env=None) -> AIProviderManager:
+    # ---- health / status ----
+    def health(self) -> dict:
+        out = []
+        for p in self.providers:
+            h = p.health()
+            b = self.breakers.get(p.name)
+            h["circuit"] = "open" if b and b.is_open() else "closed"
+            out.append(h)
+        return {
+            "providers": out,
+            "cache_size": len(self.cache),
+            "budget": {
+                "cost_budget": self.daily_cost_budget,
+                "cost_spent_today": self.usage_store.spent_today() if self.usage_store else 0.0,
+                "cost_known": self.price_per_1k_input is not None or self.price_per_1k_output is not None,
+                "request_limit": self.daily_request_limit,
+                "requests_today": self.usage_store.requests_today() if self.usage_store else 0,
+            },
+        }
+
+
+def build_manager_from_env(env=None, api_key: str = "", usage_store=None,
+                           settings: dict | None = None) -> AIProviderManager:
     env = env or os.environ
-    manager = AIProviderManager(daily_budget=float(env.get("GENZSHOP_DAILY_BUDGET", "1.0")))
+    settings = settings or {}
+    manager = AIProviderManager(
+        daily_cost_budget=float(settings.get("daily_cost_budget", env.get("GENZSHOP_DAILY_BUDGET", "1.0"))),
+        daily_request_limit=int(settings.get("daily_request_limit", env.get("GENZSHOP_DAILY_REQUEST_LIMIT", "200"))),
+        min_interval=float(settings.get("min_interval", "1.5")),
+        cache_ttl=float(settings.get("cache_ttl", "300")),
+        usage_store=usage_store,
+    )
     manager.register(GenzShopProvider(
-        base_url=env.get("GENZSHOP_BASE_URL", "https://1gw.gwai.cloud"),
-        api_key=env.get("GENZSHOP_API_KEY", ""),
-        model=env.get("GENZSHOP_MODEL", "gemini-3.8-flash"),
-        mode=env.get("GENZSHOP_API_MODE", "mock"),
+        base_url=settings.get("base_url", env.get("GENZSHOP_BASE_URL", "https://1gw.gwai.cloud")),
+        model=settings.get("model", env.get("GENZSHOP_MODEL", "gemini-3.8-flash")),
+        api_key=api_key or env.get("GENZSHOP_API_KEY", ""),
+        protocol=settings.get("protocol", env.get("GENZSHOP_API_PROTOCOL", "anthropic")),
+        timeout=float(settings.get("timeout", "90")),
     ))
     manager.register(OllamaProvider(
         base_url=env.get("OLLAMA_BASE_URL", "http://localhost:11434"),

@@ -5,15 +5,28 @@ import os
 import secrets
 from datetime import datetime, timezone
 
-from flask import Flask, g, jsonify, request, send_from_directory
+from flask import Flask, g, has_app_context, jsonify, request, send_from_directory
 
 from app import db
-from app.ai.manager import build_manager_from_env
+from app.ai import secrets as ai_secrets
+from app.ai.manager import UsageStore, build_manager_from_env
 from app.importer import export_csv, import_csv
 from app.profit import break_even_point, metrics
 from app.scoring import classify, compliance_gate, score_product
 
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "public")
+
+AI_SETTING_KEYS = ("base_url", "model", "protocol", "max_tokens", "daily_cost_budget",
+                   "daily_request_limit", "timeout")
+AI_SETTING_DEFAULTS = {
+    "base_url": "https://1gw.gwai.cloud",
+    "model": "gemini-3.8-flash",
+    "protocol": "anthropic",
+    "max_tokens": "1024",
+    "daily_cost_budget": "1.0",
+    "daily_request_limit": "200",
+    "timeout": "90",
+}
 
 
 def _now() -> str:
@@ -27,13 +40,44 @@ def create_app(config: dict | None = None) -> Flask:
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "affiliate.db")
     app.config["DB_PATH"] = db_path
     app.config["EXTENSION_TOKEN"] = config.get("EXTENSION_TOKEN") or os.environ.get("EXTENSION_TOKEN", "")
-    app.config["AI_MANAGER"] = config.get("AI_MANAGER") or build_manager_from_env()
     db.init_db(db_path)
 
     def conn():
-        if "db" not in g:
-            g.db = db.connect(app.config["DB_PATH"])
-        return g.db
+        # Request-scoped connection when inside an app context; a plain
+        # connection otherwise (startup/config helpers, background usage store).
+        if has_app_context():
+            if "db" not in g:
+                g.db = db.connect(app.config["DB_PATH"])
+            return g.db
+        return db.connect(app.config["DB_PATH"])
+
+    def get_setting(key: str, default: str = "") -> str:
+        rows = db.query(conn(), "SELECT value FROM settings WHERE key=?", (key,))
+        return rows[0]["value"] if rows else default
+
+    def set_setting(key: str, value: str) -> None:
+        db.execute(conn(), """INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+                              ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                              updated_at=excluded.updated_at""", (key, value, _now()))
+
+    def secret_path() -> str:
+        return os.path.join(os.path.dirname(db_path), "secrets", "genzshop_api_key.bin")
+
+    def ai_settings() -> dict:
+        return {k: get_setting(f"ai_{k}", AI_SETTING_DEFAULTS[k]) for k in AI_SETTING_KEYS}
+
+    def rebuild_ai() -> None:
+        s = ai_settings()
+        app.config["AI_MANAGER"] = build_manager_from_env(
+            api_key=ai_secrets.load_api_key(secret_path()),
+            usage_store=UsageStore(conn),
+            settings=s,
+        )
+
+    if "AI_MANAGER" not in config:
+        rebuild_ai()
+    else:
+        app.config["AI_MANAGER"] = config["AI_MANAGER"]
 
     @app.teardown_appcontext
     def close_db(_exc):
@@ -190,21 +234,64 @@ def create_app(config: dict | None = None) -> Flask:
             f"Dữ liệu sản phẩm: {product}\n"
             "Chỉ kết luận dựa trên dữ liệu có sẵn. Không bịa số liệu. Trả lời bằng tiếng Việt ngắn gọn.")
         manager = app.config["AI_MANAGER"]
-        prefer = data.get("provider") or ("genzshop" if manager.spent_today < manager.daily_budget else "ollama")
-        result = manager.complete(prompt, prefer=prefer, max_tokens=int(data.get("max_tokens", 512)))
-        db.execute(conn(), """INSERT INTO ai_usage (day, provider, model, input_tokens,
-            output_tokens, estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""", (
-            _now()[:10], result.provider or "none", result.model, result.input_tokens,
-            result.output_tokens, 0.0, 1 if result.ok else 0, result.error))
+        prefer = data.get("provider") or None
+        max_tokens = int(data.get("max_tokens") or ai_settings()["max_tokens"])
+        result = manager.complete(prompt, prefer=prefer, max_tokens=max_tokens)
         payload = {"ok": result.ok, "text": result.text, "provider": result.provider,
-                   "model": result.model, "cached": result.cached}
+                   "model": result.model, "cached": result.cached, "mock": result.mock,
+                   "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                   "cost": result.cost, "cost_known": result.cost is not None,
+                   "latency_ms": result.latency_ms}
         if not result.ok:
             payload["error"] = result.error
+            payload["error_class"] = result.error_class
         return jsonify(payload)
 
     @app.get("/api/ai/usage")
     def ai_usage():
-        return jsonify(db.query(conn(), "SELECT * FROM ai_usage ORDER BY id DESC LIMIT 200"))
+        rows = db.query(conn(), "SELECT * FROM ai_usage ORDER BY id DESC LIMIT 200")
+        for r in rows:
+            if r["estimated_cost"] is not None and r["estimated_cost"] < 0:
+                r["estimated_cost"] = None  # UNKNOWN, not a fake zero
+        return jsonify(rows)
+
+    @app.get("/api/ai/errors")
+    def ai_errors():
+        rows = db.query(conn(), """SELECT day, provider, model, error FROM ai_usage
+                                   WHERE ok=0 ORDER BY id DESC LIMIT 50""")
+        return jsonify(rows)
+
+    @app.get("/api/ai/status")
+    def ai_status():
+        manager = app.config["AI_MANAGER"]
+        status = manager.health()
+        status["key_configured"] = ai_secrets.has_api_key(secret_path())
+        status["key_hint"] = ai_secrets.mask(ai_secrets.load_api_key(secret_path()))
+        status["settings"] = {k: v for k, v in ai_settings().items()}
+        return jsonify(status)
+
+    @app.post("/api/ai/settings")
+    def ai_settings_update():
+        data = request.get_json(silent=True) or {}
+        if "api_key" in data and data["api_key"]:
+            backend = ai_secrets.save_api_key(str(data["api_key"]).strip(), secret_path())
+            app.logger.info("API key stored using %s", backend)
+        for key in AI_SETTING_KEYS:
+            if key in data and data[key] is not None and str(data[key]).strip() != "":
+                set_setting(f"ai_{key}", str(data[key]).strip())
+        if data.get("clear_api_key"):
+            ai_secrets.delete_api_key(secret_path())
+        rebuild_ai()
+        return jsonify(ok=True, key_configured=ai_secrets.has_api_key(secret_path()))
+
+    @app.post("/api/ai/test")
+    def ai_test():
+        """Minimal connection test - only when the user explicitly clicks."""
+        manager = app.config["AI_MANAGER"]
+        result = manager.complete("ping", prefer="genzshop", max_tokens=16)
+        return jsonify({"ok": result.ok, "provider": result.provider, "model": result.model,
+                        "error": result.error, "error_class": result.error_class,
+                        "latency_ms": result.latency_ms, "mock": result.mock})
 
     # ---------- dashboard ----------
     @app.get("/api/dashboard")

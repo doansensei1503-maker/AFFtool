@@ -198,15 +198,63 @@ const views = {
 
   settings: async () => {
     const h = await api("/api/health");
+    const s = await api("/api/ai/status");
+    window._aiStatus = s;
+    const b = s.budget;
+    const costShown = b.cost_known ? b.cost_spent_today : "UNKNOWN";
+    const provRows = s.providers.map(p => `<tr><td>${esc(p.provider)}</td>
+      <td>${p.available ? pill("high","available") : pill("low","unavailable")}</td>
+      <td>${esc(p.circuit || "closed")}</td>
+      <td class="muted">${esc(p.model || "–")} ${p.base_url ? "· " + esc(p.base_url) : ""}</td></tr>`).join("");
+    const errs = await api("/api/ai/errors");
     return `<div class="row">
-      <div class="card"><h3>HỆ THỐNG</h3>
-        <p class="muted">Version ${h.version} · ${h.time}</p>
-        <p class="muted">Cấu hình AI qua file <code>.env</code> (xem <code>.env.example</code>). Không nhập API key vào giao diện.</p></div>
+      <div class="card">
+        <h3>AI CONFIGURATION (GENZSHOP GEMINI)</h3>
+        <div class="grid" style="grid-template-columns:1fr 1fr">
+          <label class="muted">API Base URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
+          <label class="muted">Model ID<input id="cfg-model" value="${esc(s.settings.model)}"></label>
+          <label class="muted">API Key (${s.key_configured ? "đã lưu " + esc(s.key_hint) : "chưa có"})
+            <input id="cfg-key" type="password" placeholder="nhập key mới để thay thế (không hiển thị lại)"></label>
+          <label class="muted">API Protocol
+            <select id="cfg-protocol">
+              <option value="anthropic" ${s.settings.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages</option>
+              <option value="openai" ${s.settings.protocol === "openai" ? "selected" : ""}>OpenAI-compatible</option>
+            </select></label>
+          <label class="muted">Maximum Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
+          <label class="muted">Daily Cost Limit<input id="cfg-budget" type="number" step="0.1" value="${esc(s.settings.daily_cost_budget)}"></label>
+          <label class="muted">Daily Request Limit<input id="cfg-reqlimit" type="number" value="${esc(s.settings.daily_request_limit)}"></label>
+          <label class="muted">Request Timeout (s)<input id="cfg-timeout" type="number" value="${esc(s.settings.timeout)}"></label>
+        </div>
+        <div class="toolbar">
+          <button class="btn" onclick="saveAiConfig()">Lưu cấu hình</button>
+          <button class="btn ghost" onclick="testAi()">Test Connection</button>
+          <span class="muted" id="cfg-out"></span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>API STATUS</h3>
+        <table><thead><tr><th>Provider</th><th>Trạng thái</th><th>Circuit</th><th>Model / URL</th></tr></thead>
+        <tbody>${provRows}</tbody></table>
+        <div class="grid" style="margin-top:10px">
+          <div><h3>SPENT TODAY</h3><div class="big">${costShown}</div>
+            <span class="muted">${b.cost_known ? "/ " + b.cost_budget : "chưa xác minh đơn giá"}</span></div>
+          <div><h3>REQUESTS TODAY</h3><div class="big">${b.requests_today}</div>
+            <span class="muted">/ ${b.request_limit}</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <div class="card"><h3>ERROR HISTORY</h3>
+        <table><thead><tr><th>Ngày</th><th>Provider</th><th>Lỗi</th></tr></thead><tbody>
+        ${errs.map(e => `<tr><td class="muted">${esc(e.day)}</td><td>${esc(e.provider)}</td>
+          <td class="muted">${esc(e.error || "")}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">Không có lỗi.</td></tr>`}
+        </tbody></table></div>
       <div class="card"><h3>CHROME EXTENSION PAIRING</h3>
         <p class="muted">Tạo token để extension kết nối với ứng dụng local.</p>
         <button class="btn" onclick="pairExt()">Tạo / xem token</button>
         <pre class="out hidden" id="pair-out"></pre>
-        <p class="muted" style="margin-top:8px">Sau đó dán token vào phần Settings của extension.</p></div>
+        <p class="muted" style="margin-top:8px">Dán token vào Options của extension.</p>
+        <p class="muted">Hệ thống v${h.version} · ${h.time}</p></div>
     </div>`;
   },
 };
@@ -300,7 +348,8 @@ async function runAi(){
   if (!body.question) return alert("Nhập câu hỏi");
   $("#ai-meta").textContent = "Đang xử lý…";
   const r = await api("/api/ai/analyze", {method:"POST", body: JSON.stringify(body)});
-  $("#ai-meta").textContent = `${r.provider}${r.model ? " · " + r.model : ""}${r.cached ? " · cache" : ""}${r.error ? " · " + r.error : ""}`;
+  const cost = r.cost_known ? `${r.cost}` : "UNKNOWN";
+  $("#ai-meta").textContent = `${r.provider}${r.mock ? " (mock)" : ""}${r.model ? " · " + r.model : ""}${r.cached ? " · cache" : ""} · ${r.input_tokens + r.output_tokens} tokens · cost ${cost}${r.error ? " · " + r.error : ""}`;
   const out = $("#ai-out"); out.textContent = r.text || r.error || ""; out.classList.remove("hidden");
   loadUsage();
 }
@@ -318,6 +367,29 @@ async function loadUsage(){
 async function pairExt(){
   const r = await api("/api/extension/pair", {method:"POST"});
   const out = $("#pair-out"); out.textContent = r.token; out.classList.remove("hidden");
+}
+
+async function saveAiConfig(){
+  const body = {
+    base_url: $("#cfg-base").value, model: $("#cfg-model").value,
+    protocol: $("#cfg-protocol").value, max_tokens: $("#cfg-maxtok").value,
+    daily_cost_budget: $("#cfg-budget").value, daily_request_limit: $("#cfg-reqlimit").value,
+    timeout: $("#cfg-timeout").value,
+  };
+  const key = $("#cfg-key").value.trim();
+  if (key) body.api_key = key;
+  const r = await api("/api/ai/settings", {method:"POST", body: JSON.stringify(body)});
+  $("#cfg-out").textContent = r.ok ? "Đã lưu." : "Lỗi lưu cấu hình.";
+  $("#cfg-key").value = "";
+  if (r.ok) setTimeout(() => go("settings"), 600);
+}
+
+async function testAi(){
+  $("#cfg-out").textContent = "Đang kiểm tra…";
+  const r = await api("/api/ai/test", {method:"POST"});
+  $("#cfg-out").textContent = r.ok
+    ? `Kết nối OK · ${r.provider} · ${r.latency_ms}ms${r.mock ? " (mock)" : ""}`
+    : `Lỗi: ${r.error_class || ""} ${r.error || ""}`;
 }
 
 window.addEventListener("hashchange", () => go(location.hash.slice(1) || "dashboard", true));

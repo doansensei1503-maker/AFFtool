@@ -8,12 +8,16 @@
 - Model từng thử: `gemini-3.8-flash`
 - Từng gặp HTTP 429; `/v1/models` từng trả danh sách model Claude; có lần gọi trực tiếp trả 200.
 
-## Triển khai trong code
+## Triển khai trong code (cập nhật Directive 004)
 `app/ai/manager.py`:
-- `GenzShopProvider` gửi `POST {base}/v1/messages` với header `x-api-key` + `anthropic-version`,
-  đọc `content[].text`, ghi nhận `usage` tokens.
-- Key chỉ đọc từ env (`GENZSHOP_API_KEY`), không log.
-- Manager bọc: retry backoff, circuit breaker, cache, daily budget cap, usage log.
+- `GenzShopProvider` hỗ trợ 2 protocol: `anthropic` (`POST /v1/messages`, header `x-api-key`)
+  và `openai` (`POST /v1/chat/completions`, `Authorization: Bearer`). Protocol chọn trong Settings.
+- Key đọc từ Windows DPAPI (`app/ai/secrets.py`), nhập qua giao diện Settings, không log.
+- Manager: request queue (semaphore), rate limit (min interval + honour Retry-After khi 429),
+  retry có backoff chỉ cho lỗi retryable, circuit breaker **theo từng provider**, cache TTL + LRU,
+  budget ngày (chi phí + số request) lưu trong SQLite, phân loại lỗi
+  (auth/not_found/rate_limit/server/timeout/network/budget/config).
+- Chi phí chỉ hiển thị khi đã cấu hình đơn giá đã xác minh; nếu không → **UNKNOWN** (không hiển thị số giả).
 
 ## Việc cần làm để verify live
 1. Thu hồi key cũ (đã lộ) và phát hành key mới.

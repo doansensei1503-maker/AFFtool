@@ -77,3 +77,10 @@ CREATE TABLE IF NOT EXISTS watchlist (
     note TEXT,
     UNIQUE(product_id)
 );
+
+-- Persistent key/value settings (AI configuration, etc.)
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TEXT NOT NULL
+);
