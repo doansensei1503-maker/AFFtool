@@ -1,0 +1,249 @@
+"""Flask application factory and REST API."""
+from __future__ import annotations
+
+import os
+import secrets
+from datetime import datetime, timezone
+
+from flask import Flask, g, jsonify, request, send_from_directory
+
+from app import db
+from app.ai.manager import build_manager_from_env
+from app.importer import export_csv, import_csv
+from app.profit import break_even_point, metrics
+from app.scoring import classify, compliance_gate, score_product
+
+PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "public")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def create_app(config: dict | None = None) -> Flask:
+    config = config or {}
+    app = Flask(__name__, static_folder=None)
+    db_path = config.get("DB_PATH") or os.environ.get("DB_PATH") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "affiliate.db")
+    app.config["DB_PATH"] = db_path
+    app.config["EXTENSION_TOKEN"] = config.get("EXTENSION_TOKEN") or os.environ.get("EXTENSION_TOKEN", "")
+    app.config["AI_MANAGER"] = config.get("AI_MANAGER") or build_manager_from_env()
+    db.init_db(db_path)
+
+    def conn():
+        if "db" not in g:
+            g.db = db.connect(app.config["DB_PATH"])
+        return g.db
+
+    @app.teardown_appcontext
+    def close_db(_exc):
+        c = g.pop("db", None)
+        if c is not None:
+            c.close()
+
+    # ---------- static ----------
+    @app.get("/")
+    def index():
+        return send_from_directory(PUBLIC_DIR, "index.html")
+
+    @app.get("/<path:filename>")
+    def static_files(filename):
+        return send_from_directory(PUBLIC_DIR, filename)
+
+    # ---------- health ----------
+    @app.get("/api/health")
+    def health():
+        return jsonify(status="ok", version="0.1.0", time=_now())
+
+    # ---------- products ----------
+    def _enrich(p: dict) -> dict:
+        scored = score_product(p)
+        p["opportunity_score"] = scored["score"]
+        p["confidence"] = scored["confidence"]
+        p["components"] = scored["components"]
+        p["classification"] = classify(scored["score"], scored["confidence"])
+        p["compliance"] = compliance_gate(p)
+        return p
+
+    @app.get("/api/products")
+    def list_products():
+        rows = db.query(conn(), "SELECT * FROM products ORDER BY id DESC")
+        return jsonify([_enrich(r) for r in rows])
+
+    @app.post("/api/products")
+    def create_product():
+        from app.importer import parse_row
+        payload = request.get_json(silent=True) or {}
+        row, err = parse_row(payload, default_source=payload.get("source") or "manual")
+        if err:
+            return jsonify(error=err), 400
+        cols = list(row.keys())
+        placeholders = ", ".join("?" for _ in cols)
+        pid = db.execute(conn(), f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
+                        [row[c] for c in cols])
+        return jsonify(id=pid), 201
+
+    @app.get("/api/products/<int:pid>")
+    def get_product(pid):
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        return jsonify(_enrich(rows[0]))
+
+    @app.delete("/api/products/<int:pid>")
+    def delete_product(pid):
+        db.execute(conn(), "DELETE FROM products WHERE id=?", (pid,))
+        return jsonify(deleted=pid)
+
+    @app.post("/api/products/import")
+    def import_products():
+        text = request.get_data(as_text=True)
+        if not text.strip():
+            return jsonify(error="empty body"), 400
+        return jsonify(import_csv(text, conn(), default_source=request.args.get("source", "csv")))
+
+    @app.get("/api/products/export")
+    def export_products():
+        rows = db.query(conn(), "SELECT * FROM products ORDER BY id")
+        return app.response_class(export_csv(rows), mimetype="text/csv",
+                                  headers={"Content-Disposition": "attachment; filename=products.csv"})
+
+    @app.get("/api/products/compare")
+    def compare_products():
+        ids = [int(x) for x in request.args.get("ids", "").split(",") if x.strip().isdigit()]
+        if not ids:
+            return jsonify(error="ids required"), 400
+        marks = ",".join("?" for _ in ids)
+        rows = db.query(conn(), f"SELECT * FROM products WHERE id IN ({marks})", ids)
+        return jsonify([_enrich(r) for r in rows])
+
+    # ---------- watchlist ----------
+    @app.get("/api/watchlist")
+    def watchlist():
+        rows = db.query(conn(), """SELECT w.id AS watch_id, w.added_at, p.*
+                                   FROM watchlist w JOIN products p ON p.id = w.product_id
+                                   ORDER BY w.id DESC""")
+        return jsonify([_enrich(r) for r in rows])
+
+    @app.post("/api/watchlist")
+    def add_watch():
+        pid = (request.get_json(silent=True) or {}).get("product_id")
+        if not pid:
+            return jsonify(error="product_id required"), 400
+        db.execute(conn(), "INSERT OR IGNORE INTO watchlist (product_id, added_at) VALUES (?, ?)",
+                   (pid, _now()))
+        return jsonify(ok=True), 201
+
+    @app.delete("/api/watchlist/<int:product_id>")
+    def remove_watch(product_id):
+        db.execute(conn(), "DELETE FROM watchlist WHERE product_id=?", (product_id,))
+        return jsonify(ok=True)
+
+    # ---------- experiments & profit ----------
+    @app.get("/api/experiments")
+    def experiments():
+        return jsonify(db.query(conn(), "SELECT * FROM experiments ORDER BY id DESC"))
+
+    @app.post("/api/experiments")
+    def create_experiment():
+        data = request.get_json(silent=True) or {}
+        if not data.get("name"):
+            return jsonify(error="name required"), 400
+        eid = db.execute(conn(), """INSERT INTO experiments
+            (product_id, name, channel, content_angle, clicks, orders, commission_earned,
+             hours_spent, status, started_at, notes)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
+            data.get("product_id"), data["name"], data.get("channel"),
+            data.get("content_angle"), int(data.get("clicks", 0)), int(data.get("orders", 0)),
+            float(data.get("commission_earned", 0)), float(data.get("hours_spent", 0)),
+            data.get("status", "running"), _now(), data.get("notes")))
+        return jsonify(id=eid), 201
+
+    @app.post("/api/experiments/<int:eid>/metrics")
+    def experiment_metrics(eid):
+        rows = db.query(conn(), "SELECT * FROM experiments WHERE id=?", (eid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        e = rows[0]
+        confirmed = db.query(conn(), """SELECT COALESCE(SUM(amount),0) AS s FROM commission_ledger
+            WHERE experiment_id=? AND state IN ('confirmed','paid')""", (eid,))[0]["s"]
+        pending = db.query(conn(), """SELECT COALESCE(SUM(amount),0) AS s FROM commission_ledger
+            WHERE experiment_id=? AND state IN ('forecast','pending')""", (eid,))[0]["s"]
+        result = metrics(e["clicks"], e["orders"], confirmed, pending,
+                         hours=e["hours_spent"], spend=request.args.get("spend", type=float, default=0.0))
+        result["break_even_orders"] = break_even_point(
+            request.args.get("fixed_cost", type=float, default=0.0),
+            (confirmed / e["orders"]) if e["orders"] else 0.0)
+        return jsonify(result)
+
+    # ---------- AI ----------
+    @app.post("/api/ai/analyze")
+    def ai_analyze():
+        data = request.get_json(silent=True) or {}
+        product_id = data.get("product_id")
+        question = data.get("question") or "Phân tích cơ hội của sản phẩm này."
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (product_id,)) if product_id else []
+        product = _enrich(rows[0]) if rows else {}
+        prompt = (
+            "Bạn là chuyên gia nghiên cứu thị trường affiliate cho thương hiệu Món Đáng Mua.\n"
+            f"Câu hỏi: {question}\n"
+            f"Dữ liệu sản phẩm: {product}\n"
+            "Chỉ kết luận dựa trên dữ liệu có sẵn. Không bịa số liệu. Trả lời bằng tiếng Việt ngắn gọn.")
+        manager = app.config["AI_MANAGER"]
+        prefer = data.get("provider") or ("genzshop" if manager.spent_today < manager.daily_budget else "ollama")
+        result = manager.complete(prompt, prefer=prefer, max_tokens=int(data.get("max_tokens", 512)))
+        db.execute(conn(), """INSERT INTO ai_usage (day, provider, model, input_tokens,
+            output_tokens, estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""", (
+            _now()[:10], result.provider or "none", result.model, result.input_tokens,
+            result.output_tokens, 0.0, 1 if result.ok else 0, result.error))
+        payload = {"ok": result.ok, "text": result.text, "provider": result.provider,
+                   "model": result.model, "cached": result.cached}
+        if not result.ok:
+            payload["error"] = result.error
+        return jsonify(payload)
+
+    @app.get("/api/ai/usage")
+    def ai_usage():
+        return jsonify(db.query(conn(), "SELECT * FROM ai_usage ORDER BY id DESC LIMIT 200"))
+
+    # ---------- dashboard ----------
+    @app.get("/api/dashboard")
+    def dashboard():
+        c = conn()
+        total = db.query(c, "SELECT COUNT(*) AS n FROM products")[0]["n"]
+        by_platform = db.query(c, "SELECT COALESCE(platform,'?') AS platform, COUNT(*) AS n FROM products GROUP BY platform")
+        exps = db.query(c, "SELECT COUNT(*) AS n, COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders FROM experiments")[0]
+        return jsonify(products=total, by_platform=by_platform, experiments=exps,
+                       ai_calls=db.query(c, "SELECT COUNT(*) AS n FROM ai_usage")[0]["n"])
+
+    # ---------- extension pairing ----------
+    @app.post("/api/extension/pair")
+    def pair_extension():
+        token = app.config["EXTENSION_TOKEN"]
+        if not token:
+            token = secrets.token_urlsafe(24)
+            app.config["EXTENSION_TOKEN"] = token
+        return jsonify(token=token)
+
+    @app.post("/api/extension/capture")
+    def extension_capture():
+        token = request.headers.get("X-Extension-Token", "")
+        expected = app.config["EXTENSION_TOKEN"]
+        if not expected or not secrets.compare_digest(token, expected):
+            return jsonify(error="unauthorized"), 401
+        origin = request.headers.get("Origin", "")
+        if origin and not (origin.startswith("chrome-extension://") or origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost")):
+            return jsonify(error="bad origin"), 403
+        from app.importer import parse_row
+        payload = request.get_json(silent=True) or {}
+        payload.setdefault("source", "extension")
+        row, err = parse_row(payload, default_source="extension")
+        if err:
+            return jsonify(error=err), 400
+        cols = list(row.keys())
+        placeholders = ", ".join("?" for _ in cols)
+        pid = db.execute(conn(), f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
+                        [row[c] for c in cols])
+        return jsonify(id=pid), 201
+
+    return app

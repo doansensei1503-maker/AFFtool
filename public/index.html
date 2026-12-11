@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Món Đáng Mua · Affiliate Intelligence</title>
+<style>
+  :root { --bg:#0f1420; --panel:#171e2e; --line:#26304a; --text:#e8ecf5; --muted:#94a0b8;
+          --accent:#ff7a45; --good:#3ddc97; --warn:#ffcc66; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:14px 24px; background:var(--panel);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:17px; margin:0; } header .brand { color:var(--accent); }
+  nav { display:flex; gap:4px; flex-wrap:wrap; margin-left:auto; }
+  nav button { background:none; border:1px solid transparent; color:var(--muted); padding:6px 10px;
+               border-radius:6px; cursor:pointer; font-size:13px; }
+  nav button.active, nav button:hover { color:var(--text); border-color:var(--line); background:var(--bg); }
+  main { padding:20px 24px; max-width:1200px; margin:0 auto; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .card h3 { margin:0 0 6px; font-size:13px; color:var(--muted); font-weight:600; }
+  .card .big { font-size:26px; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; }
+  tr:hover td { background:#1b2334; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:99px; font-size:11px; font-weight:600; }
+  .pill.high { background:#173d2c; color:var(--good); }
+  .pill.test { background:#3d3317; color:var(--warn); }
+  .pill.monitor { background:#1d2a44; color:#8fb4ff; }
+  .pill.reject { background:#3d1717; color:var(--bad); }
+  .pill.low { background:#2a2438; color:#c9a6ff; }
+  .toolbar { display:flex; gap:8px; margin:14px 0; flex-wrap:wrap; align-items:center; }
+  button.btn { background:var(--accent); color:#141414; border:none; border-radius:6px; padding:8px 14px;
+               font-weight:600; cursor:pointer; font-size:13px; }
+  button.btn.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+  input, textarea, select { background:var(--bg); color:var(--text); border:1px solid var(--line);
+                            border-radius:6px; padding:8px 10px; font-size:13px; }
+  textarea { width:100%; min-height:120px; font-family:monospace; }
+  .muted { color:var(--muted); font-size:12px; }
+  .scorebar { height:6px; background:var(--line); border-radius:3px; width:80px; display:inline-block;
+              vertical-align:middle; margin-right:6px; overflow:hidden; }
+  .scorebar i { display:block; height:100%; background:var(--accent); }
+  .hidden { display:none; }
+  pre.out { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px;
+            white-space:pre-wrap; font-size:13px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; }
+  .row > * { flex:1; min-width:260px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="brand">Món Đáng Mua</span> · Affiliate Intelligence</h1>
+  <nav id="nav"></nav>
+</header>
+<main id="view"></main>
+
+<script>
+const $ = (sel, el=document) => el.querySelector(sel);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const vnd = n => n == null ? "–" : Number(n).toLocaleString("vi-VN") + "₫";
+const api = async (path, opts={}) => {
+  const res = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  const ct = res.headers.get("content-type") || "";
+  return ct.includes("json") ? res.json() : res.text();
+};
+function pill(cls, label){ return `<span class="pill ${cls}">${esc(label)}</span>`; }
+function classPill(c){
+  const map = {high_opportunity:["high","High"], test_required:["test","Test"], monitor:["monitor","Monitor"],
+               reject:["reject","Reject"], insufficient_data:["low","Low data"]};
+  const [cls, label] = map[c] || ["low", c]; return pill(cls, label);
+}
+function scoreCell(p){
+  if (p.opportunity_score == null) return `<span class="muted">–</span>`;
+  return `<span class="scorebar"><i style="width:${p.opportunity_score}%"></i></span>${p.opportunity_score}
+          <span class="muted">(conf ${p.confidence})</span>`;
+}
+
+const views = {
+  dashboard: async () => {
+    const d = await api("/api/dashboard");
+    return `<div class="grid">
+      <div class="card"><h3>SẢN PHẨM</h3><div class="big">${d.products}</div></div>
+      <div class="card"><h3>THỬ NGHIỆM</h3><div class="big">${d.experiments.n}</div>
+        <div class="muted">${d.experiments.clicks} clicks · ${d.experiments.orders} đơn</div></div>
+      <div class="card"><h3>LỆNH AI</h3><div class="big">${d.ai_calls}</div></div>
+      ${d.by_platform.map(x => `<div class="card"><h3>${esc(x.platform).toUpperCase()}</h3>
+        <div class="big">${x.n}</div></div>`).join("")}
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h3>BẮT ĐẦU NHANH</h3>
+      <p class="muted" style="margin:6px 0 10px">Thêm sản phẩm thủ công, import CSV, hoặc dùng Chrome Extension để capture từ trang sản phẩm.</p>
+      <button class="btn" onclick="go('products')">Quản lý sản phẩm</button>
+      <button class="btn ghost" onclick="go('ai')">AI Assistant</button>
+    </div>`;
+  },
+
+  products: async () => {
+    const list = await api("/api/products");
+    window._products = list;
+    return `<div class="toolbar">
+        <input id="f-name" placeholder="Tên sản phẩm" />
+        <input id="f-price" type="number" placeholder="Giá (₫)" />
+        <input id="f-rate" type="number" placeholder="Hoa hồng %" />
+        <input id="f-intent" type="number" step="0.1" min="0" max="1" placeholder="Purchase intent 0-1" />
+        <button class="btn" onclick="addProduct()">+ Thêm</button>
+        <button class="btn ghost" onclick="window.location='/api/products/export'">Export CSV</button>
+      </div>
+      <div class="card">
+        <h3>IMPORT CSV</h3>
+        <textarea id="csv" placeholder="name,price,platform,commission_rate&#10;Nồi chiên,990000,tiktok,12"></textarea>
+        <div class="toolbar" style="margin-bottom:0"><button class="btn" onclick="importCsv()">Import</button>
+        <span class="muted" id="import-msg"></span></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>PRODUCT DATABASE (${list.length})</h3>
+        <table><thead><tr><th>#</th><th>Tên</th><th>Platform</th><th>Giá</th><th>Hoa hồng</th>
+          <th>Điểm</th><th>Phân loại</th><th>Nguồn</th><th>Trạng thái</th><th></th></tr></thead>
+        <tbody>${list.map(p => `<tr>
+          <td>${p.id}</td><td>${esc(p.name)}</td><td>${esc(p.platform || "–")}</td>
+          <td>${vnd(p.price)}</td><td>${p.commission_rate != null ? p.commission_rate + "%" : "–"}</td>
+          <td>${scoreCell(p)}</td><td>${classPill(p.classification)}</td>
+          <td>${esc(p.source)}</td><td>${pill(p.data_status === "real" ? "high" : "low", p.data_status)}</td>
+          <td><button class="btn ghost" onclick="watch(${p.id})">Theo dõi</button>
+              <button class="btn ghost" onclick="askAi(${p.id})">Phân tích AI</button>
+              <button class="btn ghost" onclick="del(${p.id})">✕</button></td>
+        </tr>`).join("") || `<tr><td colspan="10" class="muted">Chưa có sản phẩm.</td></tr>`}</tbody></table>
+      </div>`;
+  },
+
+  compare: async () => {
+    const list = await api("/api/products");
+    window._products = list;
+    return `<div class="card"><h3>SO SÁNH SẢN PHẨM</h3>
+      <p class="muted">Chọn ít nhất 2 sản phẩm (Ctrl+Click)</p>
+      <select id="cmp" multiple size="8" style="width:100%">
+        ${list.map(p => `<option value="${p.id}">${esc(p.name)} · ${vnd(p.price)}</option>`).join("")}
+      </select>
+      <div class="toolbar" style="margin-bottom:0"><button class="btn" onclick="doCompare()">So sánh</button></div>
+    </div><div id="cmp-out"></div>`;
+  },
+
+  watchlist: async () => {
+    const list = await api("/api/watchlist");
+    return `<div class="card"><h3>WATCHLIST (${list.length})</h3>
+      <table><thead><tr><th>Tên</th><th>Giá</th><th>Điểm</th><th>Phân loại</th><th></th></tr></thead>
+      <tbody>${list.map(p => `<tr><td>${esc(p.name)}</td><td>${vnd(p.price)}</td>
+        <td>${scoreCell(p)}</td><td>${classPill(p.classification)}</td>
+        <td><button class="btn ghost" onclick="unwatch(${p.id})">Bỏ</button></td></tr>`).join("")
+        || `<tr><td colspan="5" class="muted">Watchlist trống.</td></tr>`}</tbody></table></div>`;
+  },
+
+  profit: async () => {
+    const list = await api("/api/products");
+    window._products = list;
+    return `<div class="row">
+      <div class="card"><h3>PROFIT CALCULATOR</h3>
+        <div class="grid" style="grid-template-columns:1fr 1fr">
+          <input id="pc-price" type="number" placeholder="Giá bán" oninput="calcProfit()">
+          <input id="pc-rate" type="number" placeholder="Hoa hồng %" oninput="calcProfit()">
+          <input id="pc-clicks" type="number" placeholder="Clicks" oninput="calcProfit()">
+          <input id="pc-cvr" type="number" step="0.1" placeholder="CVR % (đơn/click)" oninput="calcProfit()">
+          <input id="pc-refund" type="number" placeholder="Hoàn/hủy %" oninput="calcProfit()">
+        </div>
+        <div id="pc-out" class="card" style="margin-top:12px"><span class="muted">Nhập dữ liệu để tính.</span></div>
+      </div>
+      <div class="card"><h3>THỬ NGHIỆM</h3>
+        <div class="grid" style="grid-template-columns:1fr 1fr">
+          <input id="ex-name" placeholder="Tên thử nghiệm">
+          <input id="ex-clicks" type="number" placeholder="Clicks">
+          <input id="ex-orders" type="number" placeholder="Đơn">
+          <input id="ex-comm" type="number" placeholder="Hoa hồng đã nhận">
+          <input id="ex-hours" type="number" placeholder="Giờ bỏ ra">
+        </div>
+        <div class="toolbar" style="margin-bottom:0"><button class="btn" onclick="addExp()">+ Tạo</button></div>
+        <div id="ex-list" style="margin-top:10px"></div>
+      </div></div>`;
+  },
+
+  ai: async () => {
+    const list = await api("/api/products");
+    window._products = list;
+    return `<div class="card"><h3>AI RESEARCH ASSISTANT</h3>
+      <div class="toolbar">
+        <select id="ai-product"><option value="">— Không chọn sản phẩm —</option>
+          ${list.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
+        <select id="ai-provider"><option value="">Tự động</option>
+          <option value="genzshop">GenzShop Gemini</option><option value="ollama">Ollama local</option></select>
+      </div>
+      <textarea id="ai-q" placeholder="Ví dụ: Phân tích khách hàng mục tiêu và 5 góc nội dung cho sản phẩm này."></textarea>
+      <div class="toolbar" style="margin-bottom:0"><button class="btn" onclick="runAi()">Gửi</button>
+        <span class="muted" id="ai-meta"></span></div>
+      <pre class="out hidden" id="ai-out"></pre>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>AI USAGE</h3><div id="ai-usage"></div></div>`;
+  },
+
+  settings: async () => {
+    const h = await api("/api/health");
+    return `<div class="row">
+      <div class="card"><h3>HỆ THỐNG</h3>
+        <p class="muted">Version ${h.version} · ${h.time}</p>
+        <p class="muted">Cấu hình AI qua file <code>.env</code> (xem <code>.env.example</code>). Không nhập API key vào giao diện.</p></div>
+      <div class="card"><h3>CHROME EXTENSION PAIRING</h3>
+        <p class="muted">Tạo token để extension kết nối với ứng dụng local.</p>
+        <button class="btn" onclick="pairExt()">Tạo / xem token</button>
+        <pre class="out hidden" id="pair-out"></pre>
+        <p class="muted" style="margin-top:8px">Sau đó dán token vào phần Settings của extension.</p></div>
+    </div>`;
+  },
+};
+
+let current = "dashboard";
+async function go(name, skipHistory){
+  current = name;
+  if (!skipHistory) location.hash = name;
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.v === name));
+  const view = $("#view");
+  view.innerHTML = `<p class="muted">Đang tải…</p>`;
+  view.innerHTML = await views[name]();
+  if (name === "profit") loadExps();
+  if (name === "ai") loadUsage();
+}
+window.go = go;
+
+// ---- actions ----
+async function addProduct(){
+  const body = {name: $("#f-name").value.trim(), price: $("#f-price").value || null,
+    commission_rate: $("#f-rate").value || null, purchase_intent: $("#f-intent").value || null};
+  if (!body.name) return alert("Nhập tên sản phẩm");
+  await api("/api/products", {method:"POST", body: JSON.stringify(body)});
+  go("products");
+}
+async function importCsv(){
+  const text = $("#csv").value;
+  if (!text.trim()) return;
+  const r = await api("/api/products/import", {method:"POST", body: text});
+  $("#import-msg").textContent = `Đã import ${r.imported}, lỗi ${r.errors.length}`;
+  setTimeout(() => go("products"), 600);
+}
+async function del(id){ if (confirm("Xóa sản phẩm?")) { await api(`/api/products/${id}`, {method:"DELETE"}); go("products"); } }
+async function watch(id){ await api("/api/watchlist", {method:"POST", body: JSON.stringify({product_id:id})}); alert("Đã thêm vào watchlist"); }
+async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }
+function askAi(id){ location.hash = "ai"; go("ai").then(() => { $("#ai-product").value = id; }); }
+
+function calcProfit(){
+  const price = +$("#pc-price").value || 0, rate = +$("#pc-rate").value || 0;
+  const clicks = +$("#pc-clicks").value || 0, cvr = (+$("#pc-cvr").value || 0) / 100;
+  const refund = (+$("#pc-refund").value || 0) / 100;
+  const perSale = price * rate / 100 * (1 - refund);
+  const orders = clicks * cvr, revenue = orders * perSale;
+  $("#pc-out").innerHTML = `<div class="grid">
+    <div><h3>HOA HỒNG / ĐƠN</h3><div class="big">${vnd(perSale.toFixed(0))}</div></div>
+    <div><h3>ĐƠN DỰ KIẾN</h3><div class="big">${orders.toFixed(1)}</div></div>
+    <div><h3>DOANH THU DỰ KIẾN</h3><div class="big">${vnd(revenue.toFixed(0))}</div></div>
+    <div><h3>EPC</h3><div class="big">${vnd((clicks ? revenue / clicks : 0).toFixed(0))}</div></div>
+  </div>`;
+}
+
+async function addExp(){
+  const body = {name: $("#ex-name").value.trim(), clicks: +$("#ex-clicks").value || 0,
+    orders: +$("#ex-orders").value || 0, commission_earned: +$("#ex-comm").value || 0,
+    hours_spent: +$("#ex-hours").value || 0};
+  if (!body.name) return alert("Nhập tên thử nghiệm");
+  await api("/api/experiments", {method:"POST", body: JSON.stringify(body)});
+  loadExps();
+}
+async function loadExps(){
+  const list = await api("/api/experiments");
+  const el = $("#ex-list"); if (!el) return;
+  const rows = await Promise.all(list.map(async e => {
+    const m = await api(`/api/experiments/${e.id}/metrics`, {method:"POST"});
+    return `<tr><td>${esc(e.name)}</td><td>${m.clicks}</td><td>${m.orders}</td>
+      <td>${(m.cvr*100).toFixed(1)}%</td><td>${vnd(m.epc)}</td><td>${vnd(m.profit)}</td>
+      <td>${m.sample_ok ? pill("high","đủ mẫu") : pill("test","mẫu nhỏ")}</td></tr>`;
+  }));
+  el.innerHTML = `<table><thead><tr><th>Tên</th><th>Clicks</th><th>Đơn</th><th>CVR</th>
+    <th>EPC</th><th>Profit</th><th>Mẫu</th></tr></thead><tbody>${rows.join("") || 
+    `<tr><td colspan="7" class="muted">Chưa có thử nghiệm.</td></tr>`}</tbody></table>`;
+}
+
+async function doCompare(){
+  const ids = [...$("#cmp").selectedOptions].map(o => o.value);
+  if (ids.length < 2) return alert("Chọn ít nhất 2 sản phẩm");
+  const list = await api(`/api/products/compare?ids=${ids.join(",")}`);
+  $("#cmp-out").innerHTML = `<div class="card" style="margin-top:14px"><h3>KẾT QUẢ</h3>
+    <table><thead><tr><th>Sản phẩm</th><th>Giá</th><th>Hoa hồng</th><th>Điểm</th>
+    <th>Conf</th><th>Phân loại</th><th>Thành phần</th></tr></thead><tbody>
+    ${list.map(p => `<tr><td>${esc(p.name)}</td><td>${vnd(p.price)}</td>
+      <td>${p.commission_rate ?? "–"}%</td><td>${p.opportunity_score ?? "–"}</td>
+      <td>${p.confidence}</td><td>${classPill(p.classification)}</td>
+      <td class="muted">${Object.entries(p.components).map(([k,v]) => `${k}:${v ?? "–"}`).join(" · ")}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+async function runAi(){
+  const body = {product_id: $("#ai-product").value || null, question: $("#ai-q").value.trim(),
+    provider: $("#ai-provider").value || null};
+  if (!body.question) return alert("Nhập câu hỏi");
+  $("#ai-meta").textContent = "Đang xử lý…";
+  const r = await api("/api/ai/analyze", {method:"POST", body: JSON.stringify(body)});
+  $("#ai-meta").textContent = `${r.provider}${r.model ? " · " + r.model : ""}${r.cached ? " · cache" : ""}${r.error ? " · " + r.error : ""}`;
+  const out = $("#ai-out"); out.textContent = r.text || r.error || ""; out.classList.remove("hidden");
+  loadUsage();
+}
+async function loadUsage(){
+  const usage = await api("/api/ai/usage");
+  const el = $("#ai-usage"); if (!el) return;
+  el.innerHTML = `<table><thead><tr><th>Thời điểm</th><th>Provider</th><th>Model</th>
+    <th>Tokens</th><th>OK</th><th>Lỗi</th></tr></thead><tbody>
+    ${usage.slice(0,20).map(u => `<tr><td class="muted">${esc(u.day)}</td><td>${esc(u.provider)}</td>
+      <td>${esc(u.model || "–")}</td><td>${u.input_tokens + u.output_tokens}</td>
+      <td>${u.ok ? "✓" : "✕"}</td><td class="muted">${esc(u.error || "")}</td></tr>`).join("") ||
+      `<tr><td colspan="6" class="muted">Chưa có lệnh gọi AI.</td></tr>`}</tbody></table>`;
+}
+
+async function pairExt(){
+  const r = await api("/api/extension/pair", {method:"POST"});
+  const out = $("#pair-out"); out.textContent = r.token; out.classList.remove("hidden");
+}
+
+window.addEventListener("hashchange", () => go(location.hash.slice(1) || "dashboard", true));
+window.addEventListener("DOMContentLoaded", () => {
+  const nav = $("#nav");
+  const names = {dashboard:"Dashboard", products:"Sản phẩm", compare:"So sánh",
+    watchlist:"Watchlist", profit:"Profit", ai:"AI Assistant", settings:"Settings"};
+  nav.innerHTML = Object.entries(names).map(([k, v]) =>
+    `<button data-v="${k}" onclick="go('${k}')">${v}</button>`).join("");
+  go(location.hash.slice(1) || "dashboard", true);
+  setInterval(() => { if (current === "dashboard") go("dashboard", true); }, 30000);
+});
+</script>
+</body>
+</html>

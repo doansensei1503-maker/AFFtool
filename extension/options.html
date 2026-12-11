@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Options – Affiliate Companion</title>
+<style>
+  body { max-width: 520px; margin: 40px auto; font: 14px "Segoe UI", system-ui, sans-serif; background: #0f1420; color: #e8ecf5; padding: 0 16px; }
+  h1 { font-size: 18px; } h1 span { color: #ff7a45; }
+  label { display: block; margin-top: 14px; font-size: 12px; color: #94a0b8; }
+  input { width: 100%; box-sizing: border-box; background: #171e2e; color: #e8ecf5; border: 1px solid #26304a;
+          border-radius: 6px; padding: 9px 10px; font-size: 13px; margin-top: 4px; }
+  button { margin-top: 16px; background: #ff7a45; color: #141414; border: none; border-radius: 6px;
+           padding: 9px 16px; font-weight: 600; cursor: pointer; }
+  button.ghost { background: transparent; color: #e8ecf5; border: 1px solid #26304a; }
+  .muted { color: #94a0b8; font-size: 12px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1><span>Món Đáng Mua</span> – Cài đặt Extension</h1>
+<label>API Base của ứng dụng local<input id="s-api" value="http://127.0.0.1:5000"></label>
+<label>Pairing Token<input id="s-token" type="password" placeholder="lấy từ Settings của ứng dụng"></label>
+<div>
+  <button id="btn-save-settings">Lưu</button>
+  <button id="btn-pair" class="ghost">Lấy token từ app</button>
+</div>
+<div class="muted" id="s-out"></div>
+<div class="muted">Extension chỉ giao tiếp với localhost. Không chứa API key AI. Không đọc cookie / mật khẩu.</div>
+<script src="common.js"></script>
+</body>
+</html>

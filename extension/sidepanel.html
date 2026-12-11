@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Side Panel – Affiliate Companion</title>
+<style>
+  body { margin: 0; width: 100%; min-width: 320px; font: 13px "Segoe UI", system-ui, sans-serif;
+         background: #0f1420; color: #e8ecf5; }
+  header { padding: 12px 14px; background: #171e2e; border-bottom: 1px solid #26304a; font-weight: 600; }
+  header span { color: #ff7a45; }
+  main { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  section { border: 1px solid #26304a; border-radius: 8px; padding: 12px; background: #171e2e; }
+  h3 { margin: 0 0 8px; font-size: 12px; color: #94a0b8; }
+  button { background: #ff7a45; color: #141414; border: none; border-radius: 6px; padding: 6px 10px;
+           font-weight: 600; cursor: pointer; font-size: 12px; }
+  input, textarea { width: 100%; box-sizing: border-box; background: #0f1420; color: #e8ecf5;
+                    border: 1px solid #26304a; border-radius: 6px; padding: 6px 8px; font-size: 12px; margin-top: 4px; }
+  label { display: block; font-size: 11px; color: #94a0b8; margin-top: 6px; }
+  .muted { color: #94a0b8; font-size: 11px; }
+  pre { white-space: pre-wrap; font-size: 11px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+<header><span>Món Đáng Mua</span> · Side Panel</header>
+<main>
+  <section>
+    <h3>CAPTURE SẢN PHẨM</h3>
+    <button id="btn-capture">Đọc trang hiện tại</button>
+    <form id="capture-data" onsubmit="return false"><div id="capture-box"></div></form>
+    <div style="margin-top:8px"><button id="btn-save">Lưu vào ứng dụng</button></div>
+    <div class="muted" id="capture-out" style="margin-top:6px"></div>
+  </section>
+  <section>
+    <h3>PHÂN TÍCH NHANH</h3>
+    <label>Product ID<input id="a-id"></label>
+    <label>Câu hỏi<textarea id="a-q" rows="2">Phân tích cơ hội sản phẩm này.</textarea></label>
+    <button id="btn-analyze">Phân tích AI</button>
+    <pre id="a-out" class="muted"></pre>
+  </section>
+  <section>
+    <h3>SẢN PHẨM</h3>
+    <div id="product-list"><span class="muted">Đang tải…</span></div>
+  </section>
+  <section>
+    <h3>KẾT NỐI LOCAL</h3>
+    <label>API Base<input id="s-api" value="http://127.0.0.1:5000"></label>
+    <label>Pairing Token<input id="s-token" type="password"></label>
+    <div style="margin-top:8px; display:flex; gap:6px">
+      <button id="btn-save-settings">Lưu</button>
+      <button id="btn-pair" class="ghost">Lấy token</button>
+    </div>
+    <div class="muted" id="s-out" style="margin-top:6px"></div>
+  </section>
+</main>
+<script src="common.js"></script>
+</body>
+</html>

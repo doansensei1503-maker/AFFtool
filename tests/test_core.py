@@ -1,0 +1,177 @@
+"""Tests for scoring, profit, importer, AI manager and API."""
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app import create_app  # noqa: E402
+from app.ai.manager import (AIProviderManager, BaseProvider, MockProvider,  # noqa: E402
+                            AIResult)
+from app.importer import import_csv, parse_row  # noqa: E402
+from app.profit import break_even_point, metrics  # noqa: E402
+from app.scoring import classify, score_product  # noqa: E402
+
+
+# ---------------- scoring ----------------
+def test_score_empty_returns_none():
+    assert score_product({"name": "x"})["score"] is None
+
+
+def test_score_full_product():
+    p = {"name": "nồi chiên", "price": 1_000_000, "commission_rate": 12,
+         "sales_volume": 4000, "review_count": 800, "rating": 4.7,
+         "competition_level": 0.4, "purchase_intent": 0.8, "content_opportunity": 0.7,
+         "seller_trust": 0.9, "commission_stability": 0.8, "return_risk": 0.1}
+    r = score_product(p)
+    assert 0 <= r["score"] <= 100
+    assert r["confidence"] == 1.0
+
+
+def test_missing_data_lowers_confidence():
+    r = score_product({"name": "x", "price": 100_000, "commission_rate": 10})
+    assert r["confidence"] < 1.0
+
+
+def test_classify_thresholds():
+    assert classify(80, 1.0) == "high_opportunity"
+    assert classify(60, 1.0) == "test_required"
+    assert classify(40, 1.0) == "monitor"
+    assert classify(10, 1.0) == "reject"
+    assert classify(80, 0.2) == "insufficient_data"
+
+
+# ---------------- profit ----------------
+def test_metrics_basic():
+    m = metrics(clicks=1000, orders=40, commission_confirmed=800_000, hours=20)
+    assert m["cvr"] == pytest.approx(0.04)
+    assert m["epc"] == 800
+    assert m["profit_per_hour"] == 40_000
+
+
+def test_metrics_no_clicks():
+    m = metrics(clicks=0, orders=0, commission_confirmed=0)
+    assert m["cvr"] == 0
+
+
+def test_break_even():
+    assert break_even_point(500_000, 50_000) == 10
+    assert break_even_point(500_000, 0) is None
+
+
+# ---------------- importer ----------------
+def test_parse_row_requires_name():
+    row, err = parse_row({"price": "10"})
+    assert row is None and "name" in err
+
+
+def test_parse_row_types():
+    row, err = parse_row({"name": "A", "price": "199000", "sales_volume": "120",
+                          "data_status": "mock"})
+    assert err is None
+    assert row["price"] == 199000.0
+    assert row["sales_volume"] == 120
+    assert row["data_status"] == "mock"
+
+
+def test_import_csv_counts_errors(tmp_path):
+    from app import db
+    path = str(tmp_path / "t.db")
+    db.init_db(path)
+    conn = db.connect(path)
+    text = "name,price\nA,100\n,200\n"
+    result = import_csv(text, conn)
+    assert result["imported"] == 1
+    assert len(result["errors"]) == 1
+    conn.close()
+
+
+# ---------------- AI manager ----------------
+class FailingProvider(BaseProvider):
+    name = "fail"
+
+    def available(self):
+        return True
+
+    def complete(self, prompt, max_tokens=512):
+        return AIResult(ok=False, provider="fail", error="HTTP 500")
+
+
+def test_manager_falls_back_to_mock():
+    m = AIProviderManager(max_retries=0)
+    m.register(FailingProvider())
+    m.register(MockProvider())
+    r = m.complete("hello")
+    assert r.ok and r.provider == "mock"
+
+
+def test_manager_cache():
+    m = AIProviderManager()
+    m.register(MockProvider())
+    a = m.complete("hello")
+    b = m.complete("hello")
+    assert b.cached and b.text == a.text
+
+
+# ---------------- API ----------------
+@pytest.fixture()
+def client(tmp_path):
+    app = create_app({"DB_PATH": str(tmp_path / "api.db"), "EXTENSION_TOKEN": "test-token"})
+    app.testing = True
+    return app.test_client()
+
+
+def test_health(client):
+    assert client.get("/api/health").get_json()["status"] == "ok"
+
+
+def test_product_crud(client):
+    created = client.post("/api/products", json={"name": "Máy xay", "price": 500_000,
+                                                 "commission_rate": 10, "purchase_intent": 0.7})
+    assert created.status_code == 201
+    pid = created.get_json()["id"]
+    listed = client.get("/api/products").get_json()
+    assert listed[0]["name"] == "Máy xay"
+    assert listed[0]["opportunity_score"] is not None
+    assert client.get(f"/api/products/{pid}").status_code == 200
+    assert client.delete(f"/api/products/{pid}").status_code == 200
+    assert client.get(f"/api/products/{pid}").status_code == 404
+
+
+def test_import_and_export(client):
+    csv_text = "name,price,platform\nA,100000,tiktok\nB,200000,shopee\n"
+    r = client.post("/api/products/import", data=csv_text, content_type="text/csv")
+    assert r.get_json()["imported"] == 2
+    export = client.get("/api/products/export")
+    assert export.status_code == 200 and b"A" in export.data
+
+
+def test_extension_capture_requires_token(client):
+    r = client.post("/api/extension/capture", json={"name": "X"})
+    assert r.status_code == 401
+    r2 = client.post("/api/extension/capture", json={"name": "X", "price": 1000},
+                     headers={"X-Extension-Token": "test-token"})
+    assert r2.status_code == 201
+
+
+def test_watchlist(client):
+    pid = client.post("/api/products", json={"name": "W"}).get_json()["id"]
+    assert client.post("/api/watchlist", json={"product_id": pid}).status_code == 201
+    assert len(client.get("/api/watchlist").get_json()) == 1
+    client.delete(f"/api/watchlist/{pid}")
+    assert client.get("/api/watchlist").get_json() == []
+
+
+def test_experiment_metrics(client):
+    eid = client.post("/api/experiments", json={"name": "E1", "clicks": 100,
+                                                "orders": 5, "hours_spent": 2}).get_json()["id"]
+    m = client.post(f"/api/experiments/{eid}/metrics").get_json()
+    assert m["cvr"] == pytest.approx(0.05)
+    assert m["sample_ok"] is False
+
+
+def test_ai_analyze_mock(client):
+    r = client.post("/api/ai/analyze", json={"question": "test"})
+    body = r.get_json()
+    assert body["ok"] and body["provider"] == "mock"
