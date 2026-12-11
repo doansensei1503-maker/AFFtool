@@ -74,7 +74,8 @@ def commission_totals(ledger_rows: list) -> dict:
     """
     totals = {"forecast": 0.0, "pending": 0.0, "confirmed": 0.0, "paid": 0.0,
               "cancelled": 0.0, "refunded": 0.0, "adjusted": 0.0, "ignored": 0,
-              "missing_id_rows": 0}
+              "missing_id_rows": 0, "unreconciled_amount": 0.0,
+              "unreconciled_confirmed": 0.0, "verified_confirmed": 0.0}
     latest = {}
     anonymous = []
     for row in ledger_rows:
@@ -92,9 +93,16 @@ def commission_totals(ledger_rows: list) -> dict:
             totals[state] += amount
         else:
             totals["ignored"] += 1
+        if not row.get("commission_id"):
+            # Unreconciled: no stable identity -> may be duplicated. Never part of
+            # verified revenue; reported separately for manual reconciliation.
+            totals["unreconciled_amount"] += amount
+            if state in ("confirmed", "paid", "adjusted"):
+                totals["unreconciled_confirmed"] += amount
     # Refunded/cancelled are excluded from revenue; they are reported separately.
     totals["confirmed_total"] = totals["confirmed"] + totals["paid"] + totals["adjusted"]
-    totals["net_confirmed"] = totals["confirmed_total"]
+    totals["verified_confirmed"] = max(totals["confirmed_total"] - totals["unreconciled_confirmed"], 0.0)
+    totals["net_confirmed"] = totals["verified_confirmed"]
     totals["forecast_total"] = totals["forecast"] + totals["pending"]
     return totals
 

@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.5.2] – 2026-12-12 (Directive 013)
+### Security / correctness
+- API từ chối NaN/Infinity/số âm cho mọi trường tiền tệ (`app/validation.py`, HTTP 400).
+- Commission history lấy theo `id` xác định; adjusted không vượt số tiền trước đó.
+- Tách doanh thu **verified** và **unreconciled** (thiếu `commission_id` không vào doanh thu xác minh).
+- Chi phí video là snapshot mới nhất mỗi video – không SUM lịch sử (chống double-count).
+- Compliance cưỡng chế ở backend: Decision Engine ghi đè AI; tạo campaign bị chặn → 409.
+- Reviews: che dữ liệu cá nhân (regex, không bảo đảm ẩn danh hoàn toàn); chỉ gửi AI khi quyền đã xác minh;
+  trả `review_ids_used`.
+### Added
+- Action Center UI: hoàn thành/bỏ qua/hoãn/đổi ưu tiên/lọc.
+- Dashboard hiển thị tài chính thật + "No Data".
+- Operations CRUD (PATCH/DELETE affiliate links, campaigns, content items) + danh sách performance.
+- Tài liệu: `docs/DIRECTIVE_013_*`, `docs/FINANCIAL_INTEGRITY_AUDIT.md`, `docs/API_ENDPOINT_COVERAGE.md`,
+  `docs/BROWSER_E2E_REPORT.md`.
+
 ## [0.5.1] – 2026-12-12 (Directive 012)
 ### Fixed
 - `commission_totals`: refunded/cancelled giờ bị LOẠI KHỎI doanh thu (không còn trừ hai lần vào đơn khác).

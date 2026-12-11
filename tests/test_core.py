@@ -557,10 +557,50 @@ def test_review_csv_import_dedupes_and_rejects_mock(client, product_payload):
                 "5,Hàng tốt,https://a,real\n"
                 "1,Hàng giả,https://b,mock\n")
     r = client.post(f"/api/products/{pid}/reviews/import", data=csv_text, content_type="text/csv").get_json()
-    assert r == {"inserted": 1, "skipped_duplicate": 1, "rejected_mock": 1}
+    assert r["inserted"] == 1 and r["skipped_duplicate"] == 1 and r["rejected_mock"] == 1
+
+
+def test_review_permission_and_privacy(client, product_payload):
+    from app.privacy import redact
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    r = client.post(f"/api/products/{pid}/reviews",
+                    json={"review_text": "Liên hệ 0912345678 hoặc a@b.com nhé",
+                          "permission_status": "unknown"})
+    assert r.status_code == 201 and r.get_json()["redactions"] >= 2
+    stored = client.get(f"/api/products/{pid}/reviews").get_json()[0]["review_text"]
+    assert "0912345678" not in stored and "a@b.com" not in stored
+    # permission not verified -> AI analysis must refuse (no AI call)
+    assert client.post(f"/api/products/{pid}/reviews/analyze").status_code == 400
+    clean, n = redact("gọi +84912345678")
+    assert n >= 1 and "912345678" not in clean
+
+
+def test_operations_crud(client, product_payload):
+    product_payload["permission_status"] = "granted"
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    lid = client.post("/api/affiliate-links", json={"url": "https://a.vn/x"}).get_json()["id"]
+    assert client.patch(f"/api/affiliate-links/{lid}", json={"url": "https://b.vn/y"}).get_json()["url"] == "https://b.vn/y"
+    assert client.patch(f"/api/affiliate-links/{lid}", json={"url": "bad"}).status_code == 400
+    cid = client.post("/api/campaigns", json={"name": "C", "product_id": pid}).get_json()["id"]
+    assert client.patch(f"/api/campaigns/{cid}", json={"status": "paused"}).get_json()["status"] == "paused"
+    assert client.patch(f"/api/campaigns/{cid}", json={"status": "bogus"}).status_code == 400
+    item = client.post("/api/content-items", json={"title": "V", "product_id": pid}).get_json()["id"]
+    assert client.delete(f"/api/content-items/{item}").status_code == 200
+    assert client.delete(f"/api/campaigns/{cid}").status_code == 200
+    assert client.delete(f"/api/affiliate-links/{lid}").status_code == 200
+
+
+def test_performance_history_listing(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
+    client.post(f"/api/content-items/{cid}/performance", json={"views": 10})
+    client.post(f"/api/content-items/{cid}/performance", json={"views": 20})
+    rows = client.get(f"/api/content-items/{cid}/performance").get_json()
+    assert [r["views"] for r in rows] == [20, 10]  # newest first
 
 
 def test_affiliate_link_and_campaign(client, product_payload):
+    product_payload["permission_status"] = "granted"  # promotion permission verified
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
     assert client.post("/api/affiliate-links", json={"url": "not-a-url"}).status_code == 400
     lid = client.post("/api/affiliate-links",
@@ -568,6 +608,62 @@ def test_affiliate_link_and_campaign(client, product_payload):
     cid = client.post("/api/campaigns", json={"name": "Camp 1", "product_id": pid,
                                               "affiliate_link_id": lid}).get_json()["id"]
     assert cid
+
+
+def test_campaign_blocked_for_unverified_product(client):
+    pid = client.post("/api/products", json={"name": "X", "price": 1000}).get_json()["id"]
+    r = client.post("/api/campaigns", json={"name": "C", "product_id": pid})
+    assert r.status_code == 409
+
+
+def test_api_rejects_nan_infinity_negative(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E"}).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
+    # JSON has no NaN literal, so send the string forms clients actually produce
+    for bad in ("NaN", "Infinity", "-Infinity", -5):
+        assert client.post(f"/api/experiments/{eid}/commissions",
+                           json={"commission_id": "C1", "state": "confirmed", "amount": bad}).status_code == 400
+        assert client.post(f"/api/products/{pid}/costs",
+                           json={"bucket": "muse", "amount": bad}).status_code == 400
+        assert client.post(f"/api/content-items/{cid}/performance",
+                           json={"commission": bad}).status_code == 400
+    assert client.post(f"/api/experiments/{eid}/commissions",
+                       json={"commission_id": "C1", "state": "confirmed", "amount": 1000}).status_code == 201
+
+
+def test_commission_history_latest_row_wins_by_id(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E"}).get_json()["id"]
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "Z", "state": "pending", "amount": 900})
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "Z", "state": "confirmed", "amount": 900})
+    # confirmed row is newer -> latest state is confirmed, counted once
+    p = client.get(f"/api/products/{pid}/profit").get_json()
+    assert p["commission"]["confirmed"] == 900 and p["commission"]["pending"] == 0
+
+
+def test_unreconciled_commission_separated_from_verified(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E"}).get_json()["id"]
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "OK1", "state": "paid", "amount": 500_000})
+    # legacy row without commission_id
+    client.post(f"/api/experiments/{eid}/commissions", json={"state": "paid", "amount": 70_000})
+    c = client.get(f"/api/products/{pid}/profit").get_json()["commission"]
+    assert c["verified_confirmed"] == 500_000
+    assert c["unreconciled_confirmed"] == 70_000 and c["missing_id_rows"] == 1
+    assert c["net_confirmed"] == 500_000  # unreconciled never enters verified revenue
+
+
+def test_video_cost_snapshot_not_summed(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
+    client.post(f"/api/content-items/{cid}/performance", json={"cost_muse": 1000, "views": 100})
+    client.post(f"/api/content-items/{cid}/performance", json={"cost_muse": 1500, "views": 200})
+    p = client.get(f"/api/products/{pid}/profit").get_json()
+    assert p["costs"]["muse"] == 1500  # latest snapshot only, not 2500
 
 
 def test_content_item_status_machine(client, product_payload):

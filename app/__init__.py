@@ -249,13 +249,21 @@ def create_app(config: dict | None = None) -> Flask:
         data = request.get_json(silent=True) or {}
         if not data.get("name"):
             return jsonify(error="name required"), 400
+        from app.validation import InvalidNumber, parse_count, parse_money
+        try:
+            clicks = parse_count(data.get("clicks", 0), "clicks")
+            orders = parse_count(data.get("orders", 0), "orders")
+            earned = parse_money(data.get("commission_earned", 0), "commission_earned")
+            hours = parse_money(data.get("hours_spent", 0), "hours_spent")
+        except InvalidNumber as exc:
+            return jsonify(error=str(exc)), 400
         eid = db.execute(conn(), """INSERT INTO experiments
             (product_id, name, channel, content_angle, clicks, orders, commission_earned,
              hours_spent, status, started_at, notes)
             VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
             data.get("product_id"), data["name"], data.get("channel"),
-            data.get("content_angle"), int(data.get("clicks", 0)), int(data.get("orders", 0)),
-            float(data.get("commission_earned", 0)), float(data.get("hours_spent", 0)),
+            data.get("content_angle"), clicks, orders,
+            earned, hours,
             data.get("status", "running"), _now(), data.get("notes")))
         return jsonify(id=eid), 201
 
@@ -265,19 +273,23 @@ def create_app(config: dict | None = None) -> Flask:
         if not rows:
             return jsonify(error="not found"), 404
         e = rows[0]
-        ledger = db.query(conn(), "SELECT state, amount FROM commission_ledger WHERE experiment_id=?",
-                          (eid,))
+        ledger = db.query(conn(), "SELECT state, amount FROM commission_ledger WHERE experiment_id=? "
+                                  "ORDER BY id", (eid,))
         totals = commission_totals(ledger)
         confirmed = totals["confirmed_total"]  # counted once, only confirmed+paid
         pending = totals["pending"] + totals["forecast"]
+        from app.validation import InvalidNumber, parse_money
+        try:
+            spend = parse_money(request.args.get("spend", 0.0), "spend")
+            fixed_cost = parse_money(request.args.get("fixed_cost", 0.0), "fixed_cost")
+        except InvalidNumber as exc:
+            return jsonify(error=str(exc)), 400
         result = metrics(e["clicks"], e["orders"], confirmed, pending,
-                         hours=e["hours_spent"],
-                         spend=request.args.get("spend", type=float, default=0.0),
+                         hours=e["hours_spent"], spend=spend,
                          impressions=request.args.get("impressions", type=int, default=0))
         result["commission_totals"] = totals
         result["break_even_orders"] = break_even_point(
-            request.args.get("fixed_cost", type=float, default=0.0),
-            (confirmed / e["orders"]) if e["orders"] else 0.0)
+            fixed_cost, (confirmed / e["orders"]) if e["orders"] else 0.0)
         return jsonify(result)
 
     # ---------- AI ----------
@@ -553,8 +565,13 @@ def create_app(config: dict | None = None) -> Flask:
         fin = portfolio_finance(c)
         return jsonify(products=total, by_platform=by_platform, experiments=exps,
                        ai_calls=db.query(c, "SELECT COUNT(*) AS n FROM ai_usage")[0]["n"],
+                       campaigns=db.query(c, "SELECT COUNT(*) AS n FROM campaigns")[0]["n"],
+                       published_videos=db.query(c, "SELECT COUNT(*) AS n FROM content_items "
+                                                     "WHERE status='published'")[0]["n"],
                        finance={"confirmed_commission": fin["commission"]["net_confirmed"],
                                 "pending_commission": fin["commission"]["forecast_total"],
+                                "unreconciled_commission": fin["commission"]["unreconciled_amount"],
+                                "unreconciled_rows": fin["commission"]["missing_id_rows"],
                                 "costs_total": fin["costs"]["total"],
                                 "profit_before_tax": fin["profit_before_tax"],
                                 "warnings": fin["warnings"]})
@@ -812,17 +829,21 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Reviews (Consumer Research source data) ----------
     @app.post("/api/products/<int:pid>/reviews")
     def add_review(pid):
+        from app.privacy import redact
         data = request.get_json(silent=True) or {}
         text = str(data.get("review_text") or "").strip()
         if not text:
             return jsonify(error="review_text required"), 400
         if data.get("data_status") == "mock":
             return jsonify(error="mock reviews not accepted as real data"), 400
+        clean, replaced = redact(text)
         rid = db.execute(conn(), """INSERT INTO reviews (product_id, rating, review_text, source_url,
             collected_at, data_status, permission_status) VALUES (?,?,?,?,?,?,?)""",
-            (pid, data.get("rating"), text[:5000], data.get("source_url"), _now(),
+            (pid, data.get("rating"), clean[:5000], data.get("source_url"), _now(),
              data.get("data_status", "manual"), data.get("permission_status", "unknown")))
-        return jsonify(id=rid), 201
+        return jsonify(id=rid, redactions=replaced,
+                       note="Đã che thông tin nhận dạng phổ biến (regex) – không bảo đảm ẩn danh hoàn toàn."
+                       if replaced else None), 201
 
     @app.get("/api/products/<int:pid>/reviews")
     def list_reviews(pid):
@@ -836,12 +857,13 @@ def create_app(config: dict | None = None) -> Flask:
         """
         import csv as _csv
         import io
+        from app.privacy import redact
         text = request.get_data(as_text=True)
         reader = _csv.DictReader(io.StringIO(text))
         if not reader.fieldnames or "review_text" not in reader.fieldnames:
             return jsonify(error="CSV cần cột review_text"), 400
         c = conn()
-        inserted, skipped, rejected = 0, 0, 0
+        inserted, skipped, rejected, redactions = 0, 0, 0, 0
         for row in reader:
             body = (row.get("review_text") or "").strip()
             if not body:
@@ -849,6 +871,8 @@ def create_app(config: dict | None = None) -> Flask:
             if (row.get("data_status") or "manual").lower() == "mock":
                 rejected += 1
                 continue
+            body, n = redact(body)
+            redactions += n
             dup = db.query(c, "SELECT id FROM reviews WHERE product_id=? AND review_text=? AND "
                               "COALESCE(source_url,'')=COALESCE(?,'') LIMIT 1",
                            (pid, body[:5000], row.get("source_url")))
@@ -865,7 +889,8 @@ def create_app(config: dict | None = None) -> Flask:
                 (pid, rating, body[:5000], row.get("source_url"), _now(),
                  (row.get("data_status") or "manual"), row.get("permission_status") or "unknown"))
             inserted += 1
-        return jsonify(inserted=inserted, skipped_duplicate=skipped, rejected_mock=rejected)
+        return jsonify(inserted=inserted, skipped_duplicate=skipped, rejected_mock=rejected,
+                       redactions=redactions)
 
     @app.post("/api/products/<int:pid>/reviews/analyze")
     def analyze_reviews(pid):
@@ -874,11 +899,20 @@ def create_app(config: dict | None = None) -> Flask:
         rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
         if not rows:
             return jsonify(error="not found"), 404
-        reviews = db.query(conn(), "SELECT rating, review_text FROM reviews WHERE product_id=? LIMIT 80",
-                           (pid,))
-        if not reviews:
-            return jsonify(ok=False, error="Chưa có review thật nào được nhập",
+        # Only reviews whose usage permission is verified may be sent to the AI,
+        # and only non-mock data. Personal identifiers are redacted again here.
+        from app.privacy import redact
+        usable = db.query(conn(), "SELECT id, rating, review_text FROM reviews WHERE product_id=? "
+                                  "AND data_status IN ('real','manual') "
+                                  "AND permission_status IN ('granted','allowed','approved','public') "
+                                  "ORDER BY id LIMIT 80", (pid,))
+        if not usable:
+            return jsonify(ok=False, error="Không có review nào đủ điều kiện (quyền sử dụng chưa xác minh)",
                            evidence_level="no_data"), 400
+        reviews = []
+        for r in usable:
+            clean, _ = redact(r["review_text"])
+            reviews.append({"id": r["id"], "rating": r["rating"], "review_text": clean})
         prompt = (
             "Bạn là chuyên gia nghiên cứu khách hàng. Dưới đây là REVIEW THẬT do người dùng cung cấp:\n"
             f"{json.dumps(reviews, ensure_ascii=False)}\n\n"
@@ -897,6 +931,7 @@ def create_app(config: dict | None = None) -> Flask:
         result = intelligence.analyze(app.config["AI_MANAGER"], conn(), rows[0], "consumer_reviews",
                                      prompt, max_tokens=1600)
         result["reviews_analyzed"] = len(reviews)
+        result["review_ids_used"] = [r["id"] for r in reviews]
         return jsonify(result), (200 if result.get("ok") else 400)
 
     # ---------- Affiliate links & campaigns (user-supplied only) ----------
@@ -915,11 +950,46 @@ def create_app(config: dict | None = None) -> Flask:
     def list_affiliate_links():
         return jsonify(db.query(conn(), "SELECT * FROM affiliate_links ORDER BY id DESC"))
 
+    @app.patch("/api/affiliate-links/<int:lid>")
+    def update_affiliate_link(lid):
+        data = request.get_json(silent=True) or {}
+        fields = {}
+        if data.get("url") not in (None, ""):
+            url = str(data["url"]).strip()
+            if not url.startswith(("https://", "http://")):
+                return jsonify(error="invalid url"), 400
+            fields["url"] = url
+        for k in ("label", "platform"):
+            if data.get(k) not in (None, ""):
+                fields[k] = data[k]
+        if "product_id" in data:
+            fields["product_id"] = data["product_id"]
+        if not fields:
+            return jsonify(error="no fields"), 400
+        sets = ", ".join(f"{k}=?" for k in fields)
+        db.execute(conn(), f"UPDATE affiliate_links SET {sets} WHERE id=?", [*fields.values(), lid])
+        rows = db.query(conn(), "SELECT * FROM affiliate_links WHERE id=?", (lid,))
+        return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
+
+    @app.delete("/api/affiliate-links/<int:lid>")
+    def delete_affiliate_link(lid):
+        db.execute(conn(), "DELETE FROM affiliate_links WHERE id=?", (lid,))
+        return jsonify(ok=True)
+
     @app.post("/api/campaigns")
     def create_campaign():
+        from app.scoring import promotable
         data = request.get_json(silent=True) or {}
         if not data.get("name"):
             return jsonify(error="name required"), 400
+        if data.get("product_id"):
+            rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (data["product_id"],))
+            if not rows:
+                return jsonify(error="product not found"), 404
+            if not promotable(rows[0]):
+                return jsonify(error="Sản phẩm chưa vượt Compliance (quyền quảng bá chưa xác minh) – "
+                                      "không thể tạo chiến dịch quảng bá",
+                               product_id=data["product_id"]), 409
         cid = db.execute(conn(), """INSERT INTO campaigns (name, product_id, affiliate_link_id, status,
             created_at, notes) VALUES (?,?,?,?,?,?)""",
             (data["name"], data.get("product_id"), data.get("affiliate_link_id"),
@@ -929,6 +999,29 @@ def create_app(config: dict | None = None) -> Flask:
     @app.get("/api/campaigns")
     def list_campaigns():
         return jsonify(db.query(conn(), "SELECT * FROM campaigns ORDER BY id DESC"))
+
+    @app.patch("/api/campaigns/<int:cid>")
+    def update_campaign(cid):
+        data = request.get_json(silent=True) or {}
+        fields = {}
+        if data.get("status") is not None:
+            if data["status"] not in ("active", "paused", "done"):
+                return jsonify(error="invalid status"), 400
+            fields["status"] = data["status"]
+        for k in ("name", "notes"):
+            if data.get(k) not in (None, ""):
+                fields[k] = data[k]
+        if not fields:
+            return jsonify(error="no fields"), 400
+        sets = ", ".join(f"{k}=?" for k in fields)
+        db.execute(conn(), f"UPDATE campaigns SET {sets} WHERE id=?", [*fields.values(), cid])
+        rows = db.query(conn(), "SELECT * FROM campaigns WHERE id=?", (cid,))
+        return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
+
+    @app.delete("/api/campaigns/<int:cid>")
+    def delete_campaign(cid):
+        db.execute(conn(), "DELETE FROM campaigns WHERE id=?", (cid,))
+        return jsonify(ok=True)
 
     # ---------- Content calendar ----------
     CONTENT_STATUSES = ("idea", "researching", "draft", "approved", "generating",
@@ -977,18 +1070,45 @@ def create_app(config: dict | None = None) -> Flask:
             params.append(args["platform"])
         return jsonify(db.query(conn(), sql + " ORDER BY id DESC", params))
 
+    @app.delete("/api/content-items/<int:cid>")
+    def delete_content_item(cid):
+        db.execute(conn(), "DELETE FROM content_items WHERE id=?", (cid,))
+        return jsonify(ok=True)
+
     # ---------- Performance & profit ----------
     @app.post("/api/content-items/<int:cid>/performance")
     def add_performance(cid):
         data = request.get_json(silent=True) or {}
+        from app.validation import InvalidNumber, parse_count, parse_money
+        money = {"commission", "cost_gemini", "cost_muse", "cost_production"}
+        counts = {"views", "impressions", "likes", "comments", "shares", "saves", "clicks",
+                  "orders", "confirmed_orders", "cancelled_orders"}
         cols = ("views impressions avg_watch_time completion_rate likes comments shares saves "
                 "clicks orders confirmed_orders cancelled_orders commission cost_gemini cost_muse "
                 "cost_production hours_spent").split()
-        values = [data.get(c, 0) or 0 for c in cols]
+        values = []
+        try:
+            for c in cols:
+                raw = data.get(c)
+                if raw in (None, ""):
+                    values.append(0)  # not provided is fine for a first record
+                elif c in money:
+                    values.append(parse_money(raw, c))
+                elif c in counts:
+                    values.append(parse_count(raw, c))
+                else:
+                    values.append(parse_money(raw, c))  # rates, watch time, hours
+        except InvalidNumber as exc:
+            return jsonify(error=str(exc)), 400
         per_id = db.execute(conn(), f"""INSERT INTO content_performance (content_item_id, recorded_at,
             {', '.join(cols)}) VALUES (?,?,{', '.join('?' for _ in cols)})""",
             (cid, _now(), *values))
         return jsonify(id=per_id), 201
+
+    @app.get("/api/content-items/<int:cid>/performance")
+    def list_performance(cid):
+        return jsonify(db.query(conn(), "SELECT * FROM content_performance WHERE content_item_id=? "
+                                        "ORDER BY id DESC", (cid,)))
 
     @app.get("/api/content-items/<int:cid>/metrics")
     def content_metrics(cid):
@@ -1012,12 +1132,11 @@ def create_app(config: dict | None = None) -> Flask:
         bucket = data.get("bucket")
         if bucket not in COST_BUCKETS:
             return jsonify(error=f"bucket must be one of {COST_BUCKETS}"), 400
+        from app.validation import InvalidNumber, parse_money
         try:
-            amount = float(data.get("amount"))
-        except (TypeError, ValueError):
-            return jsonify(error="invalid amount"), 400
-        if amount < 0:
-            return jsonify(error="amount must be >= 0"), 400
+            amount = parse_money(data.get("amount"), "amount")
+        except InvalidNumber as exc:
+            return jsonify(error=str(exc)), 400
         cid = db.execute(conn(), """INSERT INTO cost_entries (product_id, campaign_id, bucket, amount,
             recorded_at, note) VALUES (?,?,?,?,?,?)""",
             (pid, data.get("campaign_id"), bucket, amount, _now(), data.get("note")))
@@ -1037,18 +1156,21 @@ def create_app(config: dict | None = None) -> Flask:
         state = str(data.get("state") or "").lower()
         if state not in ("forecast", "pending", "confirmed", "paid", "adjusted", "cancelled", "refunded"):
             return jsonify(error="invalid state"), 400
+        from app.validation import InvalidNumber, parse_money
         try:
-            amount = float(data.get("amount"))
-        except (TypeError, ValueError):
-            return jsonify(error="invalid amount"), 400
-        if amount < 0:
-            return jsonify(error="amount must be >= 0"), 400
-        commission_id = data.get("commission_id")
+            amount = parse_money(data.get("amount"), "amount")
+        except InvalidNumber as exc:
+            return jsonify(error=str(exc)), 400
+        commission_id = (str(data.get("commission_id")).strip()
+                         if data.get("commission_id") not in (None, "") else None)
         if commission_id:
-            prev = db.query(conn(), "SELECT state FROM commission_ledger WHERE commission_id=? "
+            # Deterministic order: the newest row is MAX(id), never SQLite default order.
+            prev = db.query(conn(), "SELECT state, amount FROM commission_ledger WHERE commission_id=? "
                                     "ORDER BY id DESC LIMIT 1", (commission_id,))
             if prev and not valid_transition(prev[0]["state"], state):
                 return jsonify(error=f"invalid transition {prev[0]['state']} -> {state}"), 400
+            if prev and state == "adjusted" and amount > float(prev[0]["amount"]):
+                return jsonify(error="adjusted amount cannot exceed the previous amount"), 400
         lid = db.execute(conn(), """INSERT INTO commission_ledger (experiment_id, commission_id, order_id,
             transaction_id, state, amount, recorded_at, note) VALUES (?,?,?,?,?,?,?,?)""",
             (eid, commission_id, data.get("order_id"), data.get("transaction_id"), state,
@@ -1091,6 +1213,26 @@ def create_app(config: dict | None = None) -> Flask:
         manager = app.config["AI_MANAGER"]
         result = intelligence.analyze(manager, conn(), p, "decision", prompt)
         result["facts"] = facts
+        # Backend ENFORCES compliance: we never trust the AI's own claim.
+        # Three distinct permissions: research / test / promote.
+        permissions = {"research": True,
+                       "test": gate["passed"],
+                       "promote": can_promote}
+        result["permissions"] = permissions
+        if result.get("ok") and isinstance(result.get("data"), dict):
+            rec = str(result["data"].get("recommendation", ""))
+            if not can_promote and rec == "nên bán":
+                result["data"]["recommendation"] = "cần thử nghiệm" if permissions["test"] else "không nên bán"
+                result["data"].setdefault("reasons", []).append(
+                    "Đã hạ mức khuyến nghị: sản phẩm chưa vượt Compliance để quảng bá.")
+                result["compliance_override"] = True
+            if not gate["passed"] and rec not in ("không nên bán",):
+                result["data"]["recommendation"] = "không nên bán"
+                result["data"].setdefault("reasons", []).append(
+                    "Sản phẩm bị chặn: " + ", ".join(gate["reasons"]))
+                result["compliance_override"] = True
+        if not can_promote:
+            result["blocked_reasons"] = gate["reasons"] or ["permission_not_verified"]
         return jsonify(result), (200 if result.get("ok") else 400)
 
     # ---------- Daily Action Center ----------

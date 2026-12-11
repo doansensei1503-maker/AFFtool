@@ -7,3 +7,4 @@ data/*.db
 data/secrets/
 *.bin
 data/*.bak-*
+data/*.checkpoint-*

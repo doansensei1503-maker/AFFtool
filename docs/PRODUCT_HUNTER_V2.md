@@ -23,3 +23,13 @@ Bắt đầu 20 sản phẩm thật có nguồn, mở rộng 100 sau nghiệm th
 ## Ghi chú
 Chưa thu thập sản phẩm thật tự động (không scrape trái điều khoản). Nhập qua CSV,
 Chrome Extension (khi người dùng chủ động) hoặc dữ liệu người dùng cung cấp.
+
+## Trend Intelligence (Directive 013 §IV)
+`/api/products/:id/trend` tính RIÊNG từng khung 24h/7d/30d, chỉ từ snapshot nằm trong khung đó:
+- Giá & doanh số: từ `product_history`.
+- Hoa hồng: từ commission ledger theo sự kiện (không phải snapshot giá) – so sánh tổng trong khung.
+- Mỗi khung trả `first`, `last`, `change`, `snapshots`, `status` (`ok` / `UNKNOWN`).
+- Ít hơn 2 điểm dữ liệu trong khung ⇒ `UNKNOWN`, không giả lập biến động.
+- Hạn chế đã biết: biến động hoa hồng hiện là chênh lệch tổng của các dòng ledger trong khung,
+  chưa phải trạng thái hiện hành từng `commission_id` tại hai mốc thời gian. Ghi nhận trong
+  `docs/DIRECTIVE_013_REMAINING_ISSUES.md`.

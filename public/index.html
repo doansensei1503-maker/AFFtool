@@ -82,18 +82,33 @@ function scoreCell(p){
 const views = {
   dashboard: async () => {
     const d = await api("/api/dashboard");
+    const f = d.finance || {};
+    const stat = (label, value, sub = "") =>
+      `<div class="card"><h3>${label}</h3><div class="big">${value}</div>${sub ? `<div class="muted">${sub}</div>` : ""}</div>`;
+    const moneyKnown = f.confirmed_commission !== 0 || f.costs_total !== 0;
     return `<div class="grid">
-      <div class="card"><h3>SẢN PHẨM</h3><div class="big">${d.products}</div></div>
-      <div class="card"><h3>THỬ NGHIỆM</h3><div class="big">${d.experiments.n}</div>
-        <div class="muted">${d.experiments.clicks} clicks · ${d.experiments.orders} đơn</div></div>
-      <div class="card"><h3>LỆNH AI</h3><div class="big">${d.ai_calls}</div></div>
-      ${d.by_platform.map(x => `<div class="card"><h3>${esc(x.platform).toUpperCase()}</h3>
-        <div class="big">${x.n}</div></div>`).join("")}
+      ${stat("SẢN PHẨM", d.products)}
+      ${stat("CHIẾN DỊCH", d.campaigns)}
+      ${stat("VIDEO ĐÃ ĐĂNG", d.published_videos)}
+      ${stat("THỬ NGHIỆM", d.experiments.n, `${d.experiments.clicks} clicks · ${d.experiments.orders} đơn`)}
+      ${stat("LỆNH AI", d.ai_calls)}
+      ${d.by_platform.map(x => stat(esc(x.platform).toUpperCase(), x.n)).join("")}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>TÀI CHÍNH</h3>
+      ${moneyKnown ? `<table>
+        <tr><th>Hoa hồng xác nhận</th><td>${vnd(f.confirmed_commission)}</td></tr>
+        <tr><th>Hoa hồng chờ</th><td>${vnd(f.pending_commission)}</td></tr>
+        <tr><th>Chưa đối soát (${f.unreconciled_rows ?? 0} dòng)</th><td>${vnd(f.unreconciled_commission)}</td></tr>
+        <tr><th>Tổng chi phí</th><td>${vnd(f.costs_total)}</td></tr>
+        <tr><th><b>Lợi nhuận trước thuế</b></th><td><b>${vnd(f.profit_before_tax)}</b></td></tr>
+      </table>` : `<p class="muted">Chưa có dữ liệu tài chính (không hiển thị số 0 gây hiểu nhầm).</p>`}
+      ${(f.warnings || []).map(w => `<p class="muted">⚠ ${esc(w)}</p>`).join("")}
     </div>
     <div class="card" style="margin-top:14px">
       <h3>BẮT ĐẦU NHANH</h3>
       <p class="muted" style="margin:6px 0 10px">Thêm sản phẩm thủ công, import CSV, hoặc dùng Chrome Extension để capture từ trang sản phẩm.</p>
       <button class="btn" onclick="go('products')">Quản lý sản phẩm</button>
+      <button class="btn ghost" onclick="go('operations')">Vận hành</button>
       <button class="btn ghost" onclick="go('ai')">AI Assistant</button>
     </div>`;
   },
@@ -255,14 +270,32 @@ const views = {
     const a = await api("/api/action-center");
     const b = a.budget || {};
     const pri = (p) => pill(p === "cao" ? "reject" : p === "trung bình" ? "test" : "low", p);
-    const tasks = (a.tasks || []).map(t => `<tr>
-        <td>${pri(t.priority)}</td><td>${esc(t.name)}${t.product ? ` <span class="muted">(#${t.product})</span>` : ""}</td>
-        <td>${esc(t.reason)}</td><td>${t.est_minutes}′</td><td>${esc(t.next_action)}</td></tr>`).join("");
+    const f = window._taskFilter || {};
+    const shown = (a.tasks || []).filter(t => (!f.priority || t.priority === f.priority)
+      && (!f.product || String(t.product) === f.product));
+    const tasks = shown.map(t => `<tr>
+        <td>${pri(t.priority)}</td><td>${esc(t.name)}${t.product ? ` <span class="muted">(#${t.product})</span>` : ""}
+          <div class="muted">${esc(t.reason)}</div></td>
+        <td>${t.est_minutes}′</td><td>${esc(t.deadline || "–")}</td>
+        <td>${esc(t.next_action)}</td>
+        <td><button class="btn ghost" onclick="setTask('${esc(t.task_key)}','done')">✓</button>
+            <button class="btn ghost" onclick="setTask('${esc(t.task_key)}','snoozed')">Hoãn</button>
+            <button class="btn ghost" onclick="setTask('${esc(t.task_key)}','skipped')">Bỏ qua</button>
+            <button class="btn ghost" onclick="cycleTaskPriority('${esc(t.task_key)}','${t.priority}')">Ưu tiên</button></td></tr>`).join("");
     return `<div class="row">
-      <div class="card" style="flex:2"><h3>VIỆC HÔM NAY (${(a.tasks || []).length})</h3>
+      <div class="card" style="flex:2"><h3>VIỆC HÔM NAY (${shown.length}/${(a.tasks || []).length})</h3>
         <p class="muted">Hoạt động độc lập với Gemini – dựa trên logic code và dữ liệu đã lưu.</p>
-        <table><thead><tr><th>Ưu tiên</th><th>Công việc</th><th>Lý do</th><th>Phút</th><th>Hành động tiếp</th></tr></thead>
-        <tbody>${tasks || `<tr><td colspan="5" class="muted">Không có việc.</td></tr>`}</tbody></table>
+        <div class="toolbar">
+          <select onchange="window._taskFilter={...(window._taskFilter||{}),priority:this.value}; go('actions',true)">
+            <option value="">Mọi ưu tiên</option>
+            ${["cao","trung bình","thấp"].map(p => `<option ${f.priority === p ? "selected" : ""} value="${p}">${p}</option>`).join("")}
+          </select>
+          <input placeholder="Lọc theo sản phẩm #" value="${esc(f.product || "")}"
+            onchange="window._taskFilter={...(window._taskFilter||{}),product:this.value}; go('actions',true)"/>
+          <button class="btn ghost" onclick="window._taskFilter={}; go('actions',true)">Xóa lọc</button>
+        </div>
+        <table><thead><tr><th>Ưu tiên</th><th>Công việc</th><th>Phút</th><th>Hạn</th><th>Hành động tiếp</th><th>Thao tác</th></tr></thead>
+        <tbody>${tasks || `<tr><td colspan="6" class="muted">Không có việc.</td></tr>`}</tbody></table>
       </div>
       <div class="card"><h3>NGÂN SÁCH & CẢNH BÁO</h3>
         <p>Sản phẩm: <b>${a.products}</b></p>
@@ -588,6 +621,16 @@ async function setItemStatus(id, status){
   const r = await api(`/api/content-items/${id}`, {method:"PATCH", body: JSON.stringify({status})});
   if (!r.id) alert("Lỗi: " + (r.error || ""));
 }
+async function setTask(key, status){
+  await api(`/api/action-center/tasks/${encodeURIComponent(key)}`, {method:"POST", body: JSON.stringify({status})});
+  go("actions", true);
+}
+async function cycleTaskPriority(key, current){
+  const order = ["cao", "trung bình", "thấp"];
+  const next = order[(order.indexOf(current) + 1) % order.length];
+  await api(`/api/action-center/tasks/${encodeURIComponent(key)}`, {method:"POST", body: JSON.stringify({priority_override: next})});
+  go("actions", true);
+}
 async function loadFinance(){
   const pid = $("#fin-prod").value;
   if (!pid) return;
@@ -597,8 +640,11 @@ async function loadFinance(){
     <tr><th>Hoa hồng dự kiến</th><td>${vnd(c.forecast_total)}</td></tr>
     <tr><th>Hoa hồng xác nhận</th><td>${vnd(c.confirmed)}</td></tr>
     <tr><th>Tiền đã nhận</th><td>${vnd(c.paid)}</td></tr>
+    <tr><th>Điều chỉnh</th><td>${vnd(c.adjusted)}</td></tr>
     <tr><th>Hoàn</th><td>${vnd(c.refunded)}</td></tr>
     <tr><th>Hủy</th><td>${vnd(c.cancelled)}</td></tr>
+    <tr><th>Doanh thu đã xác minh</th><td>${vnd(c.verified_confirmed)}</td></tr>
+    <tr><th>Chưa đối soát (${c.missing_id_rows} dòng)</th><td style="color:var(--warn)">${vnd(c.unreconciled_amount)}</td></tr>
     ${Object.entries(k).filter(([x, v]) => x !== "total" && v).map(([x, v]) => `<tr><th>Chi phí · ${esc(x)}</th><td>${vnd(v)}</td></tr>`).join("")}
     <tr><th>Tổng chi phí</th><td>${vnd(k.total)}</td></tr>
     <tr><th><b>Lợi nhuận trước thuế</b></th><td><b>${vnd(f.profit_before_tax)}</b></td></tr>

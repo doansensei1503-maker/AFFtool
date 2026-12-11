@@ -1,6 +1,6 @@
 # PRODUCT STATUS – MÓN ĐÁNG MUA / AFFTOOL
 
-**Version:** v0.5.1 (Directive 012, đang thực hiện) · **Tests:** 91 passed (`py -m pytest tests -q`)
+**Version:** v0.5.2 · **Tests:** 99 passed (`py -m pytest tests -q`)
 
 Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2E · Live verification · Acceptance
 

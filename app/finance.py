@@ -26,19 +26,25 @@ def _rows(conn, sql, params=()):
 def product_finance(conn, product_id: int) -> dict:
     """Full financial picture for one product, computed in code."""
     ledger = _rows(conn, "SELECT * FROM commission_ledger WHERE experiment_id IN "
-                         "(SELECT id FROM experiments WHERE product_id=?)", (product_id,))
+                         "(SELECT id FROM experiments WHERE product_id=?) ORDER BY id", (product_id,))
     totals = commission_totals(ledger)
 
-    manual = _rows(conn, "SELECT bucket, amount FROM cost_entries WHERE product_id=?", (product_id,))
+    manual = _rows(conn, "SELECT bucket, amount FROM cost_entries WHERE product_id=? ORDER BY id", (product_id,))
     cost_map: dict[str, float] = {}
     for row in manual:
         cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
 
-    video = _rows(conn, """SELECT COALESCE(SUM(cost_gemini),0) g, COALESCE(SUM(cost_muse),0) m,
-                                  COALESCE(SUM(cost_production),0) p, COALESCE(SUM(orders),0) o,
-                                  COALESCE(SUM(clicks),0) c, COALESCE(SUM(commission),0) comm,
-                                  COALESCE(SUM(hours_spent),0) h
-                           FROM content_performance WHERE content_item_id IN
+    # content_performance rows are SNAPSHOTS of one video's current state:
+    # for each content item only its LATEST row counts (never SUM of history,
+    # which would double-count re-entered cumulative numbers).
+    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g, COALESCE(SUM(p.cost_muse),0) m,
+                                  COALESCE(SUM(p.cost_production),0) p, COALESCE(SUM(p.orders),0) o,
+                                  COALESCE(SUM(p.clicks),0) c, COALESCE(SUM(p.commission),0) comm,
+                                  COALESCE(SUM(p.hours_spent),0) h
+                           FROM content_performance p
+                           JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                 GROUP BY content_item_id) latest ON p.id = latest.mid
+                           WHERE p.content_item_id IN
                            (SELECT id FROM content_items WHERE product_id=?)""", (product_id,))[0]
     # Per-video costs are their own rows: add them into their buckets.
     cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
@@ -70,14 +76,17 @@ def _warnings(totals: dict) -> list[str]:
 
 def portfolio_finance(conn) -> dict:
     """Totals across all products (for dashboard / action center)."""
-    all_ledger = _rows(conn, "SELECT * FROM commission_ledger")
+    all_ledger = _rows(conn, "SELECT * FROM commission_ledger ORDER BY id")
     totals = commission_totals(all_ledger)
     manual = _rows(conn, "SELECT bucket, amount FROM cost_entries")
     cost_map: dict[str, float] = {}
     for row in manual:
         cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
-    video = _rows(conn, """SELECT COALESCE(SUM(cost_gemini),0) g, COALESCE(SUM(cost_muse),0) m,
-                                  COALESCE(SUM(cost_production),0) p FROM content_performance""")[0]
+    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g, COALESCE(SUM(p.cost_muse),0) m,
+                                  COALESCE(SUM(p.cost_production),0) p
+                           FROM content_performance p
+                           JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                 GROUP BY content_item_id) latest ON p.id = latest.mid""")[0]
     cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
     cost_map["muse"] = cost_map.get("muse", 0.0) + float(video["m"])
     cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])

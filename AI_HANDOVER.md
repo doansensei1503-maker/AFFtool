@@ -73,7 +73,14 @@ Manifest V3, unpacked. Đã code: popup, side panel, options, background, captur
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → **91 passed** (v0.5.1). Xem `docs/E2E_ACCEPTANCE_REPORT.md`.
+`py -m pytest tests -q` → **99 passed** (v0.5.2). Xem `docs/DIRECTIVE_013_TEST_REPORT.md`.
+
+## 12g. Directive 013 (2026-12-12)
+- P0 tài chính: NaN/Infinity bị chặn ở API; verified vs unreconciled; snapshot chi phí video; ledger theo id.
+- Compliance cưỡng chế backend (Decision ghi đè AI, campaign 409).
+- Reviews: privacy redaction, chỉ gửi AI khi có quyền.
+- Action Center UI, Dashboard tài chính, Operations CRUD.
+- Gemini vẫn **BLOCKED**. Báo cáo: `docs/DIRECTIVE_013_COMPLETION_REPORT.md`.
 
 ## 12f. Directive 012 (2026-12-12)
 - Financial Service dùng chung `app/finance.py` (Profit, Dashboard, Action Center, Decision).
