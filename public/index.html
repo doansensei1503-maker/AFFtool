@@ -132,30 +132,122 @@ const views = {
   },
 
   hunter: async () => {
-    const rows = await api("/api/hunter");
-    const q = window._hunterQ || "";
-    const filtered = rows.filter(p => !q || (p.name || "").toLowerCase().includes(q.toLowerCase()));
+    const f = window._hunterF || {};
+    const qs = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString();
+    const rows = await api("/api/hunter" + (qs ? "?" + qs : ""));
+    const opts = (name, values, cur) => `<select name="${name}">${["<option value=''>Tất cả</option>", ...values.map(v => `<option ${cur === v ? "selected" : ""} value="${esc(v)}">${esc(v)}</option>`)].join("")}</select>`;
+    const plats = [...new Set(rows.map(r => r.platform).filter(Boolean))];
+    const cats = [...new Set(rows.map(r => r.category).filter(Boolean))];
     return `<div class="card">
-      <h3>PRODUCT HUNTER (${rows.length} sản phẩm)</h3>
-      <p class="muted">Xếp hạng theo điểm cơ hội. Dữ liệu có nguồn và trạng thái xác minh; "mock" không được đánh dấu đáng bán.</p>
+      <h3>PRODUCT HUNTER (${rows.length})</h3>
+      <p class="muted">Xếp hạng theo điểm cơ hội. Dữ liệu có nguồn + thời điểm; thiếu dữ liệu hiển thị rõ.</p>
       <div class="toolbar">
-        <input id="hunter-q" placeholder="Tìm theo tên…" value="${esc(q)}" oninput="hunterFilter(this.value)">
-        <select id="hunter-plat" onchange="hunterPlatform(this.value)">
-          <option value="">Tất cả nền tảng</option>
-          ${[...new Set(rows.map(r => r.platform).filter(Boolean))].map(x => `<option ${window._hunterPlat === x ? "selected" : ""} value="${esc(x)}">${esc(x)}</option>`).join("")}
-        </select>
+        <input name="q" placeholder="Tìm tên…" value="${esc(f.q || "")}" />
+        ${opts("platform", plats, f.platform)}
+        ${opts("category", cats, f.category)}
+        <input name="min_score" type="number" placeholder="Điểm ≥" value="${esc(f.min_score || "")}" />
+        <input name="min_confidence" type="number" step="0.1" placeholder="Confidence ≥" value="${esc(f.min_confidence || "")}" />
+        <label class="muted"><input name="promotable" type="checkbox" value="1" ${f.promotable ? "checked" : ""}/> Chỉ sản phẩm được phép quảng bá</label>
+        <label class="muted"><input name="missing_data" type="checkbox" value="1" ${f.missing_data ? "checked" : ""}/> Chỉ sản phẩm thiếu dữ liệu</label>
+        <button class="btn" onclick="hunterApply()">Lọc</button>
+        <button class="btn ghost" onclick="window._hunterF={}; go('hunter', true)">Xóa lọc</button>
       </div>
       <table><thead><tr><th>#</th><th>Tên</th><th>Nền tảng</th><th>Giá</th><th>Hoa hồng</th><th>Điểm</th>
-        <th>Confidence</th><th>Phân loại</th><th>Compliance</th><th>Trạng thái dữ liệu</th><th></th></tr></thead>
-      <tbody>${filtered.map(p => `<tr>
+        <th>Conf.</th><th>Hoàn chỉnh</th><th>Phân loại</th><th>Quyền</th><th>Nguồn</th><th></th></tr></thead>
+      <tbody>${rows.map(p => `<tr>
         <td>${p.id}</td><td>${esc(p.name)}</td><td>${esc(p.platform || "–")}</td><td>${vnd(p.price)}</td>
         <td>${p.commission_rate != null ? p.commission_rate + "%" : "–"}</td>
-        <td>${p.opportunity_score ?? "–"}</td><td>${p.confidence}</td><td>${classPill(p.class)}</td>
-        <td>${p.compliance.passed ? pill("high", "OK") : pill("reject", p.compliance.reasons.join(", "))}</td>
-        <td>${pill(p.data_status === "real" ? "high" : "low", p.data_status)}</td>
+        <td>${p.opportunity_score ?? "–"}</td><td>${p.confidence}</td>
+        <td>${p.completeness != null ? Math.round(p.completeness * 100) + "%" : "–"}</td>
+        <td>${classPill(p.class)}</td>
+        <td>${p.compliance.passed ? pill("high", p.compliance.permission_verified ? "OK" : "chưa xác minh") : pill("reject", p.compliance.reasons.join(", "))}</td>
+        <td class="muted">${esc(p.source || "–")}<br>${(p.collected_at || "").slice(0, 10)}</td>
         <td><button class="btn ghost" onclick="openIntel(${p.id})">Phân tích</button>
-            <button class="btn ghost" onclick="snapshot(${p.id})">Lưu lịch sử</button></td>
-      </tr>`).join("") || `<tr><td colspan="11" class="muted">Chưa có sản phẩm.</td></tr>`}</tbody></table>
+            <button class="btn ghost" onclick="snapshot(${p.id})">Lưu snapshot</button>
+            <button class="btn ghost" onclick="editProduct(${p.id})">Sửa</button></td>
+      </tr>`).join("") || `<tr><td colspan="12" class="muted">Không có sản phẩm phù hợp.</td></tr>`}</tbody></table>
+    </div><div id="hunter-edit"></div>`;
+  },
+
+  operations: async () => {
+    const [links, camps, items] = await Promise.all([
+      api("/api/affiliate-links"), api("/api/campaigns"), api("/api/content-items")]);
+    window._products = window._products || await api("/api/products");
+    const prodOpts = window._products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+    return `<div class="card"><h3>AFFILIATE LINK MANAGER</h3>
+      <div class="toolbar">
+        <input id="al-url" placeholder="Link affiliate chính thức (https://…)" style="min-width:280px"/>
+        <select id="al-prod"><option value="">– sản phẩm –</option>${prodOpts}</select>
+        <input id="al-plat" placeholder="Nền tảng (tiktok/shopee)"/>
+        <button class="btn" onclick="addLink()">Thêm link</button>
+      </div>
+      <table><thead><tr><th>#</th><th>Sản phẩm</th><th>Nền tảng</th><th>Link</th><th>Ngày</th><th></th></tr></thead>
+      <tbody>${links.map(l => `<tr><td>${l.id}</td><td>${l.product_id ?? "–"}</td><td>${esc(l.platform || "–")}</td>
+        <td class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis">${esc(l.url)}</td>
+        <td>${(l.created_at || "").slice(0, 10)}</td>
+        <td><button class="btn ghost" onclick="copyText('${esc(l.url)}')">Sao chép</button></td></tr>`).join("")
+        || `<tr><td colspan="6" class="muted">Chưa có link.</td></tr>`}</tbody></table>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>CAMPAIGN MANAGER</h3>
+      <div class="toolbar">
+        <input id="cp-name" placeholder="Tên chiến dịch"/>
+        <select id="cp-prod"><option value="">– sản phẩm –</option>${prodOpts}</select>
+        <select id="cp-link"><option value="">– affiliate link –</option>${links.map(l => `<option value="${l.id}">#${l.id} ${esc((l.url || "").slice(0, 40))}</option>`).join("")}</select>
+        <button class="btn" onclick="addCampaign()">Tạo chiến dịch</button>
+      </div>
+      <table><thead><tr><th>#</th><th>Tên</th><th>Sản phẩm</th><th>Link</th><th>Trạng thái</th><th>Ngày</th></tr></thead>
+      <tbody>${camps.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${c.product_id ?? "–"}</td>
+        <td>${c.affiliate_link_id ?? "–"}</td><td>${esc(c.status)}</td><td>${(c.created_at || "").slice(0, 10)}</td></tr>`).join("")
+        || `<tr><td colspan="6" class="muted">Chưa có chiến dịch.</td></tr>`}</tbody></table>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>CONTENT CALENDAR (${items.length})</h3>
+      <div class="toolbar">
+        <input id="ci-title" placeholder="Tiêu đề video"/>
+        <select id="ci-prod"><option value="">– sản phẩm –</option>${prodOpts}</select>
+        <input id="ci-plat" placeholder="Nền tảng"/>
+        <input id="ci-date" type="date"/>
+        <button class="btn" onclick="addContentItem()">+ Video</button>
+      </div>
+      <table><thead><tr><th>#</th><th>Tiêu đề</th><th>Sản phẩm</th><th>Nền tảng</th><th>Ngày đăng</th><th>Trạng thái</th></tr></thead>
+      <tbody>${items.map(i => `<tr><td>${i.id}</td><td>${esc(i.title || "–")}</td><td>${i.product_id ?? "–"}</td>
+        <td>${esc(i.platform || "–")}</td><td>${(i.publish_date || "").slice(0, 10) || "–"}</td>
+        <td><select onchange="setItemStatus(${i.id}, this.value)">
+          ${["idea","researching","draft","approved","generating","ready","published","measuring","archived"]
+            .map(st => `<option ${i.status === st ? "selected" : ""} value="${st}">${st}</option>`).join("")}
+        </select></td></tr>`).join("") || `<tr><td colspan="6" class="muted">Chưa có video.</td></tr>`}</tbody></table>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>FINANCE CENTER</h3>
+      <div class="toolbar">
+        <select id="fin-prod"><option value="">– chọn sản phẩm –</option>${prodOpts}</select>
+        <button class="btn" onclick="loadFinance()">Xem lợi nhuận</button>
+      </div><div id="fin-out"><p class="muted">Chọn sản phẩm để xem đối soát.</p></div>
+    </div>`;
+  },
+
+  reviews: async () => {
+    window._products = window._products || await api("/api/products");
+    const prodOpts = window._products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+    return `<div class="card"><h3>CONSUMER RESEARCH · REVIEWS</h3>
+      <p class="muted">Dữ liệu review có nguồn, thời điểm, trạng thái xác minh. Không lưu thông tin cá nhân.</p>
+      <div class="toolbar">
+        <select id="rv-prod" onchange="loadReviews()"><option value="">– chọn sản phẩm –</option>${prodOpts}</select>
+        <input id="rv-q" placeholder="Tìm review…" oninput="renderReviews()"/>
+        <select id="rv-rating" onchange="renderReviews()"><option value="">Mọi rating</option>
+          ${[5,4,3,2,1].map(r => `<option value="${r}">${r}★</option>`).join("")}</select>
+      </div>
+      <div class="toolbar">
+        <input id="rv-text" placeholder="Nhập review thủ công…" style="min-width:300px"/>
+        <input id="rv-rating-new" type="number" min="1" max="5" placeholder="Rating"/>
+        <input id="rv-src" placeholder="Nguồn (URL)"/>
+        <button class="btn" onclick="addReview()">+ Thêm</button>
+      </div>
+      <div class="toolbar">
+        <input id="rv-csv" type="file" accept=".csv"/>
+        <button class="btn ghost" onclick="importReviewsCsv()">Import CSV</button>
+        <button class="btn ghost" onclick="analyzeReviews()">Phân tích bằng Gemini (tốn phí)</button>
+        <span class="muted" id="rv-msg"></span>
+      </div>
+      <div id="rv-list"></div><div id="rv-analysis"></div>
     </div>`;
   },
 
@@ -370,8 +462,38 @@ async function importCsv(){
 }
 async function del(id){ if (confirm("Xóa sản phẩm?")) { await api(`/api/products/${id}`, {method:"DELETE"}); go("products"); } }
 
-function hunterFilter(q){ window._hunterQ = q; }
-function hunterPlatform(p){ window._hunterPlat = p; go("hunter", true); }
+function hunterApply(){
+  const f = {};
+  document.querySelectorAll("#view [name]").forEach(el => {
+    if (el.type === "checkbox") { if (el.checked) f[el.name] = "1"; }
+    else if (el.value) f[el.name] = el.value;
+  });
+  window._hunterF = f;
+  go("hunter", true);
+}
+async function editProduct(id){
+  const p = (window._products || []).find(x => x.id === id) || (await api(`/api/products/${id}`));
+  const fields = [["name","Tên"],["price","Giá"],["commission_rate","Hoa hồng %"],["sales_volume","Doanh số"],
+    ["rating","Rating"],["review_count","Số review"],["permission_status","Quyền (granted/denied/unknown)"],
+    ["category","Ngành hàng"],["platform","Nền tảng"],["notes","Ghi chú"]];
+  const out = $("#hunter-edit");
+  out.innerHTML = `<div class="card"><h3>SỬA SẢN PHẨM #${id}</h3>
+    <div class="toolbar">${fields.map(([k, l]) => `<label class="muted">${l}<br><input data-k="${k}" value="${esc(p[k] ?? "")}"/></label>`).join("")}</div>
+    <div class="toolbar" style="margin-bottom:0">
+      <button class="btn" onclick="saveProduct(${id})">Lưu</button>
+      <button class="btn ghost" onclick="$('#hunter-edit').innerHTML=''">Hủy</button>
+      <span class="muted" id="edit-msg"></span></div></div>`;
+  out.scrollIntoView({behavior:"smooth"});
+}
+async function saveProduct(id){
+  const body = {};
+  document.querySelectorAll("#hunter-edit [data-k]").forEach(el => {
+    if (el.value !== "") body[el.dataset.k] = el.type === "number" ? Number(el.value) : el.value;
+  });
+  const r = await api(`/api/products/${id}`, {method:"PATCH", body: JSON.stringify(body)});
+  $("#edit-msg").textContent = r.id ? "Đã lưu." : ("Lỗi: " + (r.error || ""));
+  if (r.id) setTimeout(() => go("hunter", true), 600);
+}
 async function snapshot(id){ await api(`/api/products/${id}/snapshot`, {method:"POST"}); alert("Đã lưu lịch sử giá/doanh số."); }
 
 // ---- AI intelligence panel (Consumer / Content / Muse / Decision) ----
@@ -439,6 +561,94 @@ async function saveContentDraft(){
 }
 
 async function del(id){ if (confirm("Xóa sản phẩm?")) { await api(`/api/products/${id}`, {method:"DELETE"}); go("products"); } }
+
+// ---- Operations (links / campaigns / calendar / finance) ----
+async function copyText(t){ try { await navigator.clipboard.writeText(t); alert("Đã sao chép."); } catch (e) { prompt("Sao chép:", t); } }
+async function addLink(){
+  const r = await api("/api/affiliate-links", {method:"POST", body: JSON.stringify({
+    url: $("#al-url").value, platform: $("#al-plat").value || null,
+    product_id: $("#al-prod").value ? Number($("#al-prod").value) : null})});
+  if (r.id) go("operations", true); else alert("Lỗi: " + (r.error || ""));
+}
+async function addCampaign(){
+  const r = await api("/api/campaigns", {method:"POST", body: JSON.stringify({
+    name: $("#cp-name").value,
+    product_id: $("#cp-prod").value ? Number($("#cp-prod").value) : null,
+    affiliate_link_id: $("#cp-link").value ? Number($("#cp-link").value) : null})});
+  if (r.id) go("operations", true); else alert("Lỗi: " + (r.error || ""));
+}
+async function addContentItem(){
+  const r = await api("/api/content-items", {method:"POST", body: JSON.stringify({
+    title: $("#ci-title").value, platform: $("#ci-plat").value || null,
+    product_id: $("#ci-prod").value ? Number($("#ci-prod").value) : null,
+    publish_date: $("#ci-date").value || null})});
+  if (r.id) go("operations", true); else alert("Lỗi: " + (r.error || ""));
+}
+async function setItemStatus(id, status){
+  const r = await api(`/api/content-items/${id}`, {method:"PATCH", body: JSON.stringify({status})});
+  if (!r.id) alert("Lỗi: " + (r.error || ""));
+}
+async function loadFinance(){
+  const pid = $("#fin-prod").value;
+  if (!pid) return;
+  const f = await api(`/api/products/${pid}/profit`);
+  const c = f.commission || {}, k = f.costs || {};
+  $("#fin-out").innerHTML = `<table>
+    <tr><th>Hoa hồng dự kiến</th><td>${vnd(c.forecast_total)}</td></tr>
+    <tr><th>Hoa hồng xác nhận</th><td>${vnd(c.confirmed)}</td></tr>
+    <tr><th>Tiền đã nhận</th><td>${vnd(c.paid)}</td></tr>
+    <tr><th>Hoàn</th><td>${vnd(c.refunded)}</td></tr>
+    <tr><th>Hủy</th><td>${vnd(c.cancelled)}</td></tr>
+    ${Object.entries(k).filter(([x, v]) => x !== "total" && v).map(([x, v]) => `<tr><th>Chi phí · ${esc(x)}</th><td>${vnd(v)}</td></tr>`).join("")}
+    <tr><th>Tổng chi phí</th><td>${vnd(k.total)}</td></tr>
+    <tr><th><b>Lợi nhuận trước thuế</b></th><td><b>${vnd(f.profit_before_tax)}</b></td></tr>
+  </table>${(f.warnings || []).map(w => `<p class="muted">⚠ ${esc(w)}</p>`).join("")}`;
+}
+
+// ---- Reviews ----
+let _reviews = [];
+async function loadReviews(){
+  const pid = $("#rv-prod").value;
+  if (!pid) return;
+  _reviews = await api(`/api/products/${pid}/reviews`);
+  renderReviews();
+}
+function renderReviews(){
+  const q = ($("#rv-q")?.value || "").toLowerCase();
+  const r = $("#rv-rating")?.value || "";
+  const list = _reviews.filter(x => (!q || (x.review_text || "").toLowerCase().includes(q))
+    && (!r || String(Math.round(x.rating || 0)) === r));
+  $("#rv-list").innerHTML = `<table><thead><tr><th>#</th><th>Rating</th><th>Review</th><th>Nguồn</th><th>Ngày</th><th>Trạng thái</th></tr></thead>
+    <tbody>${list.map(x => `<tr><td>${x.id}</td><td>${x.rating ?? "–"}</td><td>${esc((x.review_text || "").slice(0, 140))}</td>
+      <td class="muted">${esc((x.source_url || "–").slice(0, 40))}</td><td>${(x.collected_at || "").slice(0, 10)}</td>
+      <td>${esc(x.data_status)}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">Chưa có review.</td></tr>`}</tbody></table>`;
+}
+async function addReview(){
+  const pid = $("#rv-prod").value;
+  if (!pid) return alert("Chọn sản phẩm trước.");
+  const r = await api(`/api/products/${pid}/reviews`, {method:"POST", body: JSON.stringify({
+    review_text: $("#rv-text").value, rating: Number($("#rv-rating-new").value) || null,
+    source_url: $("#rv-src").value || null, data_status: "manual"})});
+  if (r.id) { $("#rv-text").value = ""; loadReviews(); } else alert("Lỗi: " + (r.error || ""));
+}
+async function importReviewsCsv(){
+  const pid = $("#rv-prod").value;
+  const file = $("#rv-csv").files[0];
+  if (!pid || !file) return alert("Chọn sản phẩm và file CSV.");
+  const text = await file.text();
+  const r = await fetch(`/api/products/${pid}/reviews/import`, {method:"POST",
+    headers:{"Content-Type":"text/csv"}, body: text}).then(x => x.json());
+  $("#rv-msg").textContent = r.error ? ("Lỗi: " + r.error) : `Đã nhập ${r.inserted}, bỏ trùng ${r.skipped_duplicate}, từ chối mock ${r.rejected_mock}`;
+  loadReviews();
+}
+async function analyzeReviews(){
+  const pid = $("#rv-prod").value;
+  if (!pid) return;
+  $("#rv-msg").textContent = "Đang phân tích…";
+  const r = await api(`/api/products/${pid}/reviews/analyze`, {method:"POST"});
+  $("#rv-msg").textContent = r.ok ? `Xong (${r.data_status})` : ("Lỗi: " + (r.error || ""));
+  $("#rv-analysis").innerHTML = r.ok ? `<pre class="out">${esc(JSON.stringify(r.data, null, 2))}</pre>` : "";
+}
 async function watch(id){ await api("/api/watchlist", {method:"POST", body: JSON.stringify({product_id:id})}); alert("Đã thêm vào watchlist"); }
 async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }
 function askAi(id){ location.hash = "ai"; go("ai").then(() => { $("#ai-product").value = id; }); }
@@ -601,7 +811,8 @@ async function refreshAiIndicator(){
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
   const names = {actions:"Việc hôm nay", hunter:"Product Hunter", dashboard:"Dashboard",
-    products:"Sản phẩm", compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
+    products:"Sản phẩm", operations:"Vận hành", reviews:"Reviews",
+    compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
     ai:"AI Assistant", settings:"Cài đặt AI"};
   nav.innerHTML = Object.entries(names).map(([k, v]) =>
     `<button data-v="${k}" onclick="go('${k}')">${v}</button>`).join("");

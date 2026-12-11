@@ -215,3 +215,12 @@ CREATE TABLE IF NOT EXISTS cost_entries (
     recorded_at TEXT NOT NULL,
     note TEXT
 );
+
+-- Daily Action Center task state (stable task_key across restarts)
+CREATE TABLE IF NOT EXISTS action_tasks (
+    task_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'open',   -- open / done / snoozed / skipped
+    priority_override TEXT,
+    deadline TEXT,
+    updated_at TEXT NOT NULL
+);

@@ -1,17 +1,14 @@
 # NEXT ACTIONS
 
-## Cần chủ dự án cung cấp
-1. GenzShop API key **mới** (nhập trực tiếp trong Settings của app, không gửi qua chat) + link tài liệu chính thức.
-2. Cho phép chạy Test Connection live (sẽ gọi API trả phí tối thiểu).
-3. Quyết định có cài Ollama để có local AI hay không (tùy chọn).
+## Ngay bây giờ (không phụ thuộc Gemini)
+1. Thu thập 20 sản phẩm thật đầu tiên (CSV / Chrome Extension / nhập tay) với nguồn + thời điểm.
+2. Chạy Chrome Extension E2E theo `docs/CHROME_EXTENSION_E2E.md` (hiện BLOCKED).
+3. Nhập review thật từ các trang công khai (hợp phép) vào Consumer Research.
 
-## Việc agent tiếp tục được giao
-1. Market research đợt 2: số liệu 10 ngành hàng chi tiết, đối thủ còn thiếu (AffMax, MKT Social, LongZenith).
-2. Phase D: Market / Product / Consumer Intelligence modules (backend + UI) dùng Gemini.
-3. Phase E: Content Intelligence + Muse Prompt Studio (chỉ tạo prompt).
-4. Test Chrome Extension thủ công (cần môi trường Chrome).
-5. Backup/restore UI, license/activation skeleton.
-6. E2E tests, packaging.
+## Khi Gemini/Carbon hoạt động lại
+4. Re-verify kết nối (chỉ khi chủ dự án yêu cầu).
+5. Live acceptance: Consumer/Content/Muse/Decision.
+6. Content Studio V2 (tạo theo tác vụ, schema validation, export TXT/MD/CSV).
 
-## Hằng ngày (chủ dự án)
-- Mở app → Daily Action Center (sau Phase D/G) / Dashboard → làm việc trên sản phẩm ưu tiên → ghi thử nghiệm.
+## Chờ phía GenzShop
+- Gửi `docs/GEMINI_400_DIAGNOSTIC_REPORT.md` (không chứa secret) để hỏi về `gemini-4-carbon`.

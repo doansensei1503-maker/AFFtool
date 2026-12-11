@@ -41,6 +41,7 @@ def _now() -> str:
 def create_app(config: dict | None = None) -> Flask:
     config = config or {}
     app = Flask(__name__, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # cap request bodies (CSV imports etc.)
     db_path = config.get("DB_PATH") or os.environ.get("DB_PATH") or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "affiliate.db")
     app.config["DB_PATH"] = db_path
@@ -541,15 +542,22 @@ def create_app(config: dict | None = None) -> Flask:
                         "error": result.error, "error_class": result.error_class,
                         "latency_ms": result.latency_ms, "mock": result.mock})
 
-    # ---------- dashboard ----------
+    # ---------- Dashboard ----------
     @app.get("/api/dashboard")
     def dashboard():
+        from app.finance import portfolio_finance
         c = conn()
         total = db.query(c, "SELECT COUNT(*) AS n FROM products")[0]["n"]
         by_platform = db.query(c, "SELECT COALESCE(platform,'?') AS platform, COUNT(*) AS n FROM products GROUP BY platform")
         exps = db.query(c, "SELECT COUNT(*) AS n, COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders FROM experiments")[0]
+        fin = portfolio_finance(c)
         return jsonify(products=total, by_platform=by_platform, experiments=exps,
-                       ai_calls=db.query(c, "SELECT COUNT(*) AS n FROM ai_usage")[0]["n"])
+                       ai_calls=db.query(c, "SELECT COUNT(*) AS n FROM ai_usage")[0]["n"],
+                       finance={"confirmed_commission": fin["commission"]["net_confirmed"],
+                                "pending_commission": fin["commission"]["forecast_total"],
+                                "costs_total": fin["costs"]["total"],
+                                "profit_before_tax": fin["profit_before_tax"],
+                                "warnings": fin["warnings"]})
 
     # ---------- extension pairing ----------
     @app.post("/api/extension/pair")
@@ -677,36 +685,39 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/products/<int:pid>/trend")
     def product_trend(pid):
-        """24h / 7d / 30d change from snapshots. UNKNOWN when not enough data."""
+        """Per-window change (24h/7d/30d) computed ONLY from snapshots inside
+        each window. UNKNOWN when a window has fewer than 2 snapshots."""
         from datetime import datetime, timedelta, timezone
-        rows = db.query(conn(), "SELECT * FROM product_history WHERE product_id=? ORDER BY recorded_at",
-                        (pid,))
-        if not rows:
-            return jsonify(price=None, sales=None, windows={}, status="no_snapshots")
+        c = conn()
+        rows = db.query(c, "SELECT * FROM product_history WHERE product_id=? ORDER BY recorded_at", (pid,))
+        ledger = db.query(c, "SELECT recorded_at, amount FROM commission_ledger WHERE experiment_id IN "
+                             "(SELECT id FROM experiments WHERE product_id=?)", (pid,))
         now = datetime.now(timezone.utc)
+
         def parse(ts):
             try:
-                return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-            except ValueError:
+                d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+            except (ValueError, TypeError):
                 return None
+
+        def window_delta(items, window, field):
+            inside = [r for r in items if parse(r["recorded_at"]) and parse(r["recorded_at"]) >= now - window]
+            vals = [r.get(field) for r in inside if r.get(field) is not None]
+            if len(inside) < 2 or len(vals) < 2:
+                return {"status": "UNKNOWN", "snapshots": len(inside)}
+            return {"status": "ok", "snapshots": len(inside),
+                    "first": vals[0], "last": vals[-1], "change": round(vals[-1] - vals[0], 2)}
+
         windows = {}
         for label, delta in (("24h", timedelta(hours=24)), ("7d", timedelta(days=7)),
                              ("30d", timedelta(days=30))):
-            cutoff = now - delta
-            in_window = [r for r in rows if parse(r["recorded_at"]) and parse(r["recorded_at"]) >= cutoff]
-            windows[label] = {"snapshots": len(in_window), "status":
-                              "ok" if len(in_window) >= 2 else "insufficient_snapshots"}
-        first, last = rows[0], rows[-1]
-        def change(a, b):
-            if a is None or b is None:
-                return None
-            return round(b - a, 2)
-        return jsonify(status="ok", snapshots=len(rows),
-                       price={"first": first["price"], "last": last["price"],
-                              "change": change(first["price"], last["price"])},
-                       sales={"first": first["sales_volume"], "last": last["sales_volume"],
-                              "change": change(first["sales_volume"], last["sales_volume"])},
-                       windows=windows)
+            windows[label] = {
+                "price": window_delta(rows, delta, "price"),
+                "sales": window_delta(rows, delta, "sales_volume"),
+                "commission": window_delta(ledger, delta, "amount"),
+            }
+        return jsonify(pid=pid, snapshots=len(rows), windows=windows)
 
     @app.get("/api/products/<int:pid>/history")
     def product_history(pid):
@@ -816,6 +827,45 @@ def create_app(config: dict | None = None) -> Flask:
     @app.get("/api/products/<int:pid>/reviews")
     def list_reviews(pid):
         return jsonify(db.query(conn(), "SELECT * FROM reviews WHERE product_id=? ORDER BY id DESC", (pid,)))
+
+    @app.post("/api/products/<int:pid>/reviews/import")
+    def import_reviews(pid):
+        """Import reviews from CSV: rating,review_text,source_url,data_status,permission_status.
+
+        Rejects mock rows and dedupes (same product + text + source).
+        """
+        import csv as _csv
+        import io
+        text = request.get_data(as_text=True)
+        reader = _csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames or "review_text" not in reader.fieldnames:
+            return jsonify(error="CSV cần cột review_text"), 400
+        c = conn()
+        inserted, skipped, rejected = 0, 0, 0
+        for row in reader:
+            body = (row.get("review_text") or "").strip()
+            if not body:
+                continue
+            if (row.get("data_status") or "manual").lower() == "mock":
+                rejected += 1
+                continue
+            dup = db.query(c, "SELECT id FROM reviews WHERE product_id=? AND review_text=? AND "
+                              "COALESCE(source_url,'')=COALESCE(?,'') LIMIT 1",
+                           (pid, body[:5000], row.get("source_url")))
+            if dup:
+                skipped += 1
+                continue
+            rating = row.get("rating")
+            try:
+                rating = float(rating) if rating not in (None, "") else None
+            except ValueError:
+                rating = None
+            db.execute(c, """INSERT INTO reviews (product_id, rating, review_text, source_url,
+                collected_at, data_status, permission_status) VALUES (?,?,?,?,?,?,?)""",
+                (pid, rating, body[:5000], row.get("source_url"), _now(),
+                 (row.get("data_status") or "manual"), row.get("permission_status") or "unknown"))
+            inserted += 1
+        return jsonify(inserted=inserted, skipped_duplicate=skipped, rejected_mock=rejected)
 
     @app.post("/api/products/<int:pid>/reviews/analyze")
     def analyze_reviews(pid):
@@ -975,24 +1025,10 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/products/<int:pid>/profit")
     def product_profit(pid):
-        """Reconciliation: confirmed commission minus all recorded costs, by code."""
-        from app.profit import commission_totals, cost_totals, metrics
-        c = conn()
-        ledger = db.query(c, "SELECT * FROM commission_ledger WHERE experiment_id IN "
-                             "(SELECT id FROM experiments WHERE product_id=?)", (pid,))
-        costs = db.query(c, "SELECT bucket, amount FROM cost_entries WHERE product_id=?", (pid,))
-        cost_map = {}
-        for row in costs:
-            cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0) + row["amount"]
-        totals = commission_totals(ledger)
-        ct = cost_totals(cost_map)
-        ai_cost = db.query(c, "SELECT COALESCE(SUM(estimated_cost),0) AS s FROM ai_usage WHERE estimated_cost>=0")[0]["s"]
-        m = metrics(clicks=0, orders=0, commission_confirmed=totals["net_confirmed"],
-                    commission_pending=totals["forecast_total"], spend=0, costs=cost_map)
-        m["cost_detail"]["gemini_recorded"] = round(ai_cost, 2)
-        m["commission"] = totals
-        m["costs"] = ct
-        return jsonify(m)
+        """Reconciliation via the shared Financial Service (single source of truth)."""
+        from app.finance import product_finance
+        f = product_finance(conn(), pid)
+        return jsonify({**f["metrics"], **f})
 
     @app.post("/api/experiments/<int:eid>/commissions")
     def add_commission(eid):
@@ -1027,22 +1063,21 @@ def create_app(config: dict | None = None) -> Flask:
         Financial arithmetic and scoring stay in code; the AI only explains.
         """
         from app import intelligence
-        from app.profit import metrics
-        from app.scoring import classify, compliance_gate, score_product
+        from app.finance import finance_facts
+        from app.scoring import classify, compliance_gate, promotable, score_product
         rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
         if not rows:
             return jsonify(error="not found"), 404
         p = rows[0]
         s = score_product(p)
         gate = compliance_gate(p)
-        exp = db.query(conn(), "SELECT COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders, "
-                               "COALESCE(SUM(commission_earned),0) AS earned FROM experiments WHERE product_id=?",
-                        (pid,))[0]
-        m = metrics(exp["clicks"], exp["orders"], exp["earned"])
+        can_promote = promotable(p, s)
         facts = {"score": s["score"], "confidence": s["confidence"],
                  "class": classify(s["score"], s["confidence"], s["components"]),
-                 "compliance": gate, "performance": {k: m[k] for k in
-                                                     ("clicks", "orders", "cvr", "epc", "profit", "sample_ok")}}
+                 "compliance": gate, "can_promote": can_promote,
+                 "finance": finance_facts(conn(), pid)}
+        guard = ("\nQUAN TRỌNG: can_promote=false => KHÔNG được khuyến nghị đăng quảng bá; "
+                 "chỉ khuyến nghị nghiên cứu thêm." if not can_promote else "")
         prompt = (
             "Bạn là chuyên gia quyết định kinh doanh affiliate. DỮ LIỆU (tính toán đã làm bằng code, không tự tính lại):\n"
             f"{json.dumps({'product': intelligence.product_context(p), 'facts': facts}, ensure_ascii=False)}\n\n"
@@ -1051,6 +1086,7 @@ def create_app(config: dict | None = None) -> Flask:
             '"risks": ["..."], "uncertainty": "thấp|trung bình|cao", "next_test": "...", '
             '"stop_criteria": "...", "cost_estimate_note": "..."}\n'
             "Không tự tính lại điểm số hay lợi nhuận. Nêu rõ bằng chứng, rủi ro và độ không chắc chắn. Tiếng Việt."
+            + guard
         )
         manager = app.config["AI_MANAGER"]
         result = intelligence.analyze(manager, conn(), p, "decision", prompt)
@@ -1071,40 +1107,65 @@ def create_app(config: dict | None = None) -> Flask:
         scored = [(p, score_product(p)) for p in products]
         tasks = []
 
-        def task(name, priority, reason, product=None, minutes=15, next_action="", deadline=None):
-            tasks.append({"name": name, "priority": priority, "reason": reason,
-                          "product": product, "est_minutes": minutes, "deadline": deadline,
-                          "done": False, "next_action": next_action})
+        states = {r["task_key"]: r for r in db.query(c, "SELECT * FROM action_tasks")}
+
+        def task(key, name, priority, reason, product=None, minutes=15, next_action="", deadline=None,
+                 screen=None):
+            st = states.get(key)
+            status = (st or {}).get("status", "open")
+            if status in ("done", "skipped"):
+                return
+            tasks.append({"task_key": key, "name": name,
+                          "priority": (st or {}).get("priority_override") or priority,
+                          "reason": reason, "product": product, "est_minutes": minutes,
+                          "deadline": (st or {}).get("deadline") or deadline,
+                          "status": status, "done": status == "done",
+                          "next_action": next_action, "screen": screen})
 
         for p, s in scored:
             gate = compliance_gate(p)
-            if not gate["passed"]:
-                continue  # blocked products never enter test/promote tasks
             missing = [k for k, v in s["components"].items() if v is None]
+            if not gate["passed"]:
+                # Blocked from promotion, but research tasks are still allowed.
+                if missing:
+                    task(f"research:{p['id']}", f"Nghiên cứu: {p['name']}", "trung bình",
+                         "Bị chặn quảng bá; chỉ thu thập dữ liệu", p["id"], 20,
+                         "Bổ sung dữ liệu / xin quyền", screen="product")
+                continue
             if missing:
-                task(f"Nghiên cứu: {p['name']}", "cao" if s["score"] else "trung bình",
+                task(f"research:{p['id']}", f"Nghiên cứu: {p['name']}", "cao" if s["score"] else "trung bình",
                      f"Thiếu dữ liệu: {', '.join(missing[:3])}", p["id"], 20,
-                     "Bổ sung dữ liệu sản phẩm (giá, hoa hồng, đánh giá...)")
+                     "Bổ sung dữ liệu sản phẩm (giá, hoa hồng, đánh giá...)", screen="product")
             elif classify(s["score"], s["confidence"], s["components"]) == "test_required":
-                task(f"Thử nghiệm: {p['name']}", "cao", f"Điểm {s['score']} nhưng cần kiểm chứng",
-                     p["id"], 30, "Tạo nội dung thử và đo kết quả")
+                task(f"test:{p['id']}", f"Thử nghiệm: {p['name']}", "cao",
+                     f"Điểm {s['score']} nhưng cần kiểm chứng", p["id"], 30,
+                     "Tạo nội dung thử và đo kết quả", screen="content")
             if s["confidence"] and s["confidence"] >= 0.6 and promotable(p, s) and \
                     classify(s["score"], s["confidence"], s["components"]) == "high_opportunity":
-                task(f"Ưu tiên quảng bá: {p['name']}", "cao", "Điểm cao + quyền quảng bá đã xác minh",
-                     p["id"], 45, "Tạo chiến lược nội dung & Muse prompt")
+                task(f"promote:{p['id']}", f"Ưu tiên quảng bá: {p['name']}", "cao",
+                     "Điểm cao + quyền quảng bá đã xác minh", p["id"], 45,
+                     "Tạo chiến lược nội dung & Muse prompt", screen="content")
 
         for row in db.query(c, "SELECT id, title FROM content_drafts WHERE status='draft' ORDER BY id DESC LIMIT 5"):
-            task(f"Duyệt kịch bản: {row['title'] or 'draft #' + str(row['id'])}", "trung bình",
-                 "Bản nháp chờ duyệt", None, 10, "Mở Content Studio để duyệt")
+            task(f"draft:{row['id']}", f"Duyệt kịch bản: {row['title'] or 'draft #' + str(row['id'])}",
+                 "trung bình", "Bản nháp chờ duyệt", None, 10, "Mở Content Studio để duyệt",
+                 screen="content")
         for row in db.query(c, "SELECT id, title FROM content_items WHERE status='ready' ORDER BY id DESC LIMIT 5"):
-            task(f"Đăng video: {row['title'] or row['id']}", "cao", "Video đã sẵn sàng để đăng", None, 15,
-                 "Đăng và cập nhật trạng thái published")
+            task(f"publish:{row['id']}", f"Đăng video: {row['title'] or row['id']}", "cao",
+                 "Video đã sẵn sàng để đăng", None, 15, "Đăng và cập nhật trạng thái published",
+                 screen="calendar")
         for row in db.query(c, "SELECT id, title FROM content_items WHERE status='published' ORDER BY id DESC LIMIT 5"):
-            task(f"Đo lường: {row['title'] or row['id']}", "trung bình", "Video đã đăng cần nhập số liệu",
-                 None, 10, "Nhập views/clicks/orders")
-        for row in db.query(c, "SELECT id, commission_id FROM commission_ledger WHERE state='pending' LIMIT 5"):
-            task(f"Đối soát hoa hồng #{row['commission_id'] or row['id']}", "trung bình",
-                 "Hoa hồng đang chờ xác nhận", None, 10, "Kiểm tra trạng thái từ nền tảng")
+            task(f"measure:{row['id']}", f"Đo lường: {row['title'] or row['id']}", "trung bình",
+                 "Video đã đăng cần nhập số liệu", None, 10, "Nhập views/clicks/orders",
+                 screen="performance")
+        # Only CURRENTLY-pending commissions (a paid one never re-appears).
+        for row in db.query(c, "SELECT commission_id, id FROM commission_ledger l1 WHERE state='pending' "
+                               "AND id=(SELECT MAX(id) FROM commission_ledger l2 "
+                               "WHERE l2.commission_id=l1.commission_id) LIMIT 5"):
+            key = f"reconcile:{row['commission_id'] or row['id']}"
+            task(key, f"Đối soát hoa hồng #{row['commission_id'] or row['id']}", "trung bình",
+                 "Hoa hồng đang chờ xác nhận", None, 10, "Kiểm tra trạng thái từ nền tảng",
+                 screen="finance")
 
         budget = app.config["AI_MANAGER"].health().get("budget") or {}
         warnings = []
@@ -1130,5 +1191,27 @@ def create_app(config: dict | None = None) -> Flask:
             "warnings": warnings, "products": len(products),
             "ai_available": bool(app.config["AI_MANAGER"].health().get("providers")),
         })
+
+    @app.post("/api/action-center/tasks/<task_key>")
+    def update_task(task_key):
+        """Persist task state: done / snoozed / skipped / open, priority, deadline."""
+        data = request.get_json(silent=True) or {}
+        status = data.get("status")
+        priority = data.get("priority_override")
+        deadline = data.get("deadline")
+        if status is not None and status not in ("open", "done", "snoozed", "skipped"):
+            return jsonify(error="invalid status"), 400
+        if priority is not None and priority not in ("cao", "trung bình", "thấp"):
+            return jsonify(error="invalid priority"), 400
+        prev = db.query(conn(), "SELECT * FROM action_tasks WHERE task_key=?", (task_key,))
+        row = prev[0] if prev else {}
+        db.execute(conn(), """INSERT INTO action_tasks (task_key, status, priority_override, deadline, updated_at)
+            VALUES (?,?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET status=excluded.status,
+            priority_override=excluded.priority_override, deadline=excluded.deadline,
+            updated_at=excluded.updated_at""",
+            (task_key, status if status is not None else row.get("status", "open"),
+             priority if priority is not None else row.get("priority_override"),
+             deadline if deadline is not None else row.get("deadline"), _now()))
+        return jsonify(ok=True, task_key=task_key)
 
     return app

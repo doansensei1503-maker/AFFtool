@@ -324,10 +324,17 @@ def test_update_and_upsert(client):
 
 def test_trend_reports_insufficient_data(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
-    assert client.get(f"/api/products/{pid}/trend").get_json()["status"] == "no_snapshots"
+    t0 = client.get(f"/api/products/{pid}/trend").get_json()
+    assert t0["windows"]["24h"]["price"]["status"] == "UNKNOWN"
     client.post(f"/api/products/{pid}/snapshot")
     t = client.get(f"/api/products/{pid}/trend").get_json()
-    assert t["status"] == "ok" and t["windows"]["24h"]["status"] == "insufficient_snapshots"
+    # one snapshot is not enough for a window delta -> UNKNOWN, never fake movement
+    assert t["windows"]["24h"]["price"]["status"] == "UNKNOWN"
+    client.patch(f"/api/products/{pid}", json={"price": 1_200_000})
+    client.post(f"/api/products/{pid}/snapshot")
+    t2 = client.get(f"/api/products/{pid}/trend").get_json()
+    w = t2["windows"]["24h"]["price"]
+    assert w["status"] == "ok" and w["change"] == 1_200_000 - product_payload["price"]
 
 
 def test_snapshot_and_history(client, product_payload):
@@ -355,10 +362,21 @@ def test_action_center_excludes_blocked_and_has_task_fields(client, product_payl
     client.post("/api/products", json={"name": "Mock item", "data_status": "mock", "price": 1000})
     r = client.get("/api/action-center").get_json()
     names = [t["name"] for t in r["tasks"]]
-    assert all("Mock item" not in n for n in names)  # blocked never listed
+    # a blocked product may only appear as RESEARCH, never test/promote
+    assert not any(n.startswith(("Thử nghiệm: Mock", "Ưu tiên quảng bá: Mock")) for n in names)
     for t in r["tasks"]:
-        assert {"name", "priority", "reason", "product", "est_minutes",
-                "deadline", "done", "next_action"}.issubset(set(t))
+        assert {"task_key", "name", "priority", "reason", "product", "est_minutes",
+                "deadline", "status", "done", "next_action"}.issubset(set(t))
+
+
+def test_task_state_persists(client, product_payload):
+    client.post("/api/products", json={"name": "Chỉ có tên"})  # creates a research task
+    tasks = client.get("/api/action-center").get_json()["tasks"]
+    key = tasks[0]["task_key"]
+    assert client.post(f"/api/action-center/tasks/{key}", json={"status": "done"}).status_code == 200
+    after = [t["task_key"] for t in client.get("/api/action-center").get_json()["tasks"]]
+    assert key not in after
+    assert client.post(f"/api/action-center/tasks/{key}", json={"status": "bogus"}).status_code == 400
 
 
 def test_consumer_analysis_with_mock_ai(client, product_payload):
@@ -427,6 +445,37 @@ def test_commission_refund_reduces_net():
             {"commission_id": "C1", "state": "refunded", "amount": 200_000}]
     t = commission_totals(rows)
     assert t["net_confirmed"] == 0.0
+
+
+def test_refund_does_not_subtract_from_other_orders():
+    """Directive 012 §2.1: A paid 500k, B refunded 100k, cost 150k => profit 350k."""
+    from app.profit import commission_totals, cost_totals
+    rows = [{"commission_id": "A", "state": "paid", "amount": 500_000},
+            {"commission_id": "B", "state": "refunded", "amount": 100_000}]
+    t = commission_totals(rows)
+    assert t["net_confirmed"] == 500_000
+    costs = cost_totals({"content_production": 150_000})
+    assert 500_000 - costs["total"] == 350_000
+
+
+def test_partial_refund_and_adjustment():
+    from app.profit import commission_totals
+    rows = [
+        {"commission_id": "A", "state": "paid", "amount": 500_000},
+        # partial refund: same commission, remaining 400k recorded as adjusted
+        {"commission_id": "A", "state": "adjusted", "amount": 400_000},
+    ]
+    t = commission_totals(rows)
+    assert t["net_confirmed"] == 400_000  # latest row wins, no double count
+
+
+def test_non_finite_money_is_rejected():
+    from app.profit import commission_totals, cost_totals
+    t = commission_totals([{"commission_id": "A", "state": "paid", "amount": float("nan")},
+                           {"commission_id": "B", "state": "paid", "amount": float("inf")},
+                           {"commission_id": "C", "state": "paid", "amount": -50}])
+    assert t["net_confirmed"] == 0.0
+    assert cost_totals({"muse": float("nan"), "ads": -1})["total"] == 0.0
 
 
 def test_cost_buckets():
@@ -501,6 +550,16 @@ def test_review_rejects_mock_and_analyze_requires_data(client, product_payload):
     assert len(client.get(f"/api/products/{pid}/reviews").get_json()) == 1
 
 
+def test_review_csv_import_dedupes_and_rejects_mock(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    csv_text = ("rating,review_text,source_url,data_status\n"
+                "5,Hàng tốt,https://a,real\n"
+                "5,Hàng tốt,https://a,real\n"
+                "1,Hàng giả,https://b,mock\n")
+    r = client.post(f"/api/products/{pid}/reviews/import", data=csv_text, content_type="text/csv").get_json()
+    assert r == {"inserted": 1, "skipped_duplicate": 1, "rejected_mock": 1}
+
+
 def test_affiliate_link_and_campaign(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
     assert client.post("/api/affiliate-links", json={"url": "not-a-url"}).status_code == 400
@@ -533,7 +592,8 @@ def test_performance_metrics_and_costs(client, product_payload):
     assert client.post(f"/api/products/{pid}/costs", json={"bucket": "bogus", "amount": 1}).status_code == 400
     assert client.post(f"/api/products/{pid}/costs", json={"bucket": "muse", "amount": 1000}).status_code == 201
     p = client.get(f"/api/products/{pid}/profit").get_json()
-    assert p["costs"]["muse"] == 1000
+    # manual 1000 + per-video muse 2000 = 3000 (two distinct real cost rows)
+    assert p["costs"]["muse"] == 3000
 
 
 def test_commission_reconciliation(client, product_payload):

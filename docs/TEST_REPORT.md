@@ -1,6 +1,23 @@
 # TEST REPORT
 
-**Date:** 2026-12-12 (Directive 011) · **Command:** `py -m pytest tests -q` · **Result:** **86 passed**
+**Date:** 2026-12-12 (Directive 012) · **Command:** `py -m pytest tests -q` · **Result:** **91 passed**
+
+## Nhóm test mới (Directive 012)
+- Financial reconciliation: refund không trừ vào đơn khác (A 500k + B refund 100k − 150k = 350k);
+  hoàn một phần/điều chỉnh; NaN/Infinity/số âm bị loại.
+- Financial Service dùng chung: `/profit` và Decision Engine cùng nguồn.
+- Daily Action Center V3: task_key ổn định, trạng thái lưu DB, blocked chỉ được xuất hiện ở nhiệm vụ nghiên cứu.
+- Trend: UNKNOWN khi thiếu snapshot, đúng khi đủ 2 snapshot trong khung.
+- Reviews CSV import: dedupe + từ chối mock.
+- Product Hunter: filter server-side, upsert, PATCH.
+
+## Gemini live
+`gemini-4-carbon` → HTTP 400; `claude-haiku-4-5` cùng request → 200. **BLOCKED**.
+
+## Chưa test
+- Browser E2E (chưa có công cụ điều khiển Chrome trong phiên này).
+- Chrome Extension E2E thật – xem `docs/CHROME_EXTENSION_E2E.md`.
+- Live acceptance Consumer/Content/Muse (phụ thuộc Gemini).
 
 ## Nhóm test mới (Directive 011)
 - Scoring: NaN/Infinity, return_risk ngoài khoảng, high_opportunity cần dữ liệu thiết yếu, missing≠verified,

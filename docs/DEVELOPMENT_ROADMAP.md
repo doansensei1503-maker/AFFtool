@@ -1,22 +1,21 @@
 # DEVELOPMENT ROADMAP
 
-## Đã xong (v0.1.0)
-- [x] Phase 0 audit, Phase 1 API research (một phần), Phase 3 design docs.
-- [x] Backend MVP: product DB, CSV import/export, scoring, profit, experiments, commission ledger.
-- [x] AI Provider Manager (GenzShop adapter, Ollama adapter, mock) + budget/circuit breaker/cache.
-- [x] Dashboard SPA (public/index.html).
-- [x] Chrome Extension MV3 (popup, side panel, options, background).
-- [x] 19 unit/API tests + smoke test live server.
+| Phase | Nội dung | Trạng thái |
+|---|---|---|
+| 1 | P0: scoring, settings, profit, migration | TESTED |
+| 2 | Product Hunter V2 (backend + filter UI + edit) | TESTED |
+| 3 | Consumer Research (review store, CSV, evidence levels) | TESTED (analysis mock) |
+| 4 | Content Intelligence V2 | IN PROGRESS |
+| 5 | Muse Prompt Studio V2 | IMPLEMENTED (Gemini BLOCKED) |
+| 6 | Viral Intelligence MVP | NOT STARTED |
+| 7 | Affiliate & Content Management | TESTED |
+| 8 | Performance & Profit Tracking | TESTED |
+| 9 | AI Decision Engine V2 (shared Financial Service) | TESTED |
+| 10 | Daily Action Center V3 (persisted tasks) | TESTED |
+| 11 | Chrome Extension E2E | BLOCKED (chưa test trình duyệt) |
+| 12 | Real data collection (20 → 100) | NOT STARTED |
+| 13 | Browser E2E for UI | NOT STARTED |
+| 14 | Acceptance workflow | IN PROGRESS (live BLOCKED) |
 
-## Tiếp theo (ưu tiên)
-1. **P0** – Verify GenzShop live API (cần key mới + tài liệu) → update integration doc.
-2. **P0** – Test Chrome Extension tay trong Chrome trên trang TikTok Shop/Shopee.
-3. **P1** – Market research đợt 2 (10 ngành hàng chi tiết, competitor còn thiếu).
-4. **P1** – Market/Product/Consumer Intelligence modules (Phase D).
-5. **P1** – Content Intelligence + Muse Prompt Studio (Phase E).
-6. **P1** – Backup/restore UI + license/activation (Phase H).
-7. **P2** – E2E tests, packaging, user docs.
-
-## Điều kiện chặn
-- BLOCKED: live Gemini calls (thiếu key), Chrome extension manual test, Ollama (optional, chưa cài).
-- OUT OF SCOPE: Muse API, TikTok Shop API, Shopee Affiliate API.
+Ghi chú: trạng thái chỉ chuyển ACCEPTED khi chức năng hoạt động đúng mục tiêu nghiệp vụ
+và có bằng chứng (test + nghiệm thu live hoặc lý do BLOCKED hợp lệ).

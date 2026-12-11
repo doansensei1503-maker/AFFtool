@@ -9,6 +9,8 @@ count money that has not been confirmed, and never double-counts:
 """
 from __future__ import annotations
 
+import math
+
 # Commission state machine. Each state is counted in exactly ONE bucket.
 # A commission row moving confirmed -> paid changes bucket, never doubles.
 CONFIRMED_STATES = ("confirmed", "paid")
@@ -46,9 +48,12 @@ def _safe_div(a, b):
 
 
 def _nonneg(x) -> float:
+    """Finite, non-negative float. NaN/Infinity/negative/currency strings -> 0."""
     try:
         v = float(x)
     except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v):
         return 0.0
     return max(v, 0.0)
 
@@ -56,21 +61,30 @@ def _nonneg(x) -> float:
 def commission_totals(ledger_rows: list) -> dict:
     """Sum a commission ledger without double counting.
 
-    Each logical commission is identified by commission_id (when present):
-    only its LATEST row is counted, in exactly one bucket. Rows without an id
-    are counted individually. cancelled/refunded reduce the confirmed total.
+    Each logical commission (identified by commission_id) contributes exactly
+    ONCE, using its LATEST row:
+      - confirmed / paid / adjusted  -> counted in that bucket
+      - refunded / cancelled         -> counted 0 (it is excluded, NOT
+        subtracted from other commissions' revenue)
+      - forecast / pending           -> forecast total only
+
+    This makes reconciliation correct: A paid 500k + B refunded 100k means
+    confirmed revenue 500k (not 400k). Partial refunds are recorded as a new
+    row for the same commission_id with the remaining amount.
     """
     totals = {"forecast": 0.0, "pending": 0.0, "confirmed": 0.0, "paid": 0.0,
-              "cancelled": 0.0, "refunded": 0.0, "adjusted": 0.0, "ignored": 0}
+              "cancelled": 0.0, "refunded": 0.0, "adjusted": 0.0, "ignored": 0,
+              "missing_id_rows": 0}
     latest = {}
     anonymous = []
-    for idx, row in enumerate(ledger_rows):
+    for row in ledger_rows:
         row = row or {}
         cid = row.get("commission_id")
         if cid:
             latest[str(cid)] = row  # last row wins (rows are append-only history)
         else:
             anonymous.append(row)
+            totals["missing_id_rows"] += 1
     for row in list(latest.values()) + anonymous:
         state = str(row.get("state", "")).lower()
         amount = _nonneg(row.get("amount"))
@@ -78,9 +92,9 @@ def commission_totals(ledger_rows: list) -> dict:
             totals[state] += amount
         else:
             totals["ignored"] += 1
+    # Refunded/cancelled are excluded from revenue; they are reported separately.
     totals["confirmed_total"] = totals["confirmed"] + totals["paid"] + totals["adjusted"]
-    totals["net_confirmed"] = max(
-        totals["confirmed_total"] - totals["refunded"] - totals["cancelled"], 0.0)
+    totals["net_confirmed"] = totals["confirmed_total"]
     totals["forecast_total"] = totals["forecast"] + totals["pending"]
     return totals
 

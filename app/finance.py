@@ -1,0 +1,117 @@
+"""Financial Service - the SINGLE source of truth for money.
+
+Every screen (Profit Analytics, Dashboard, Daily Action Center, AI Decision
+Engine) reads money through this module, so they can never disagree.
+
+Rules:
+- Commission comes ONLY from the commission ledger (latest state per
+  commission_id). We never use SUM(experiments.commission_earned).
+- Costs come from manual cost_entries (per product/campaign) PLUS per-video
+  costs stored on content_performance rows. A per-video row and a manual entry
+  are different rows, so nothing is counted twice; AI usage cost is reported
+  separately and is NOT added again if the user already logged it manually.
+- All arithmetic happens here in Python, never in the AI prompt.
+"""
+from __future__ import annotations
+
+import math
+
+from app.profit import commission_totals, cost_totals, metrics
+
+
+def _rows(conn, sql, params=()):
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def product_finance(conn, product_id: int) -> dict:
+    """Full financial picture for one product, computed in code."""
+    ledger = _rows(conn, "SELECT * FROM commission_ledger WHERE experiment_id IN "
+                         "(SELECT id FROM experiments WHERE product_id=?)", (product_id,))
+    totals = commission_totals(ledger)
+
+    manual = _rows(conn, "SELECT bucket, amount FROM cost_entries WHERE product_id=?", (product_id,))
+    cost_map: dict[str, float] = {}
+    for row in manual:
+        cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
+
+    video = _rows(conn, """SELECT COALESCE(SUM(cost_gemini),0) g, COALESCE(SUM(cost_muse),0) m,
+                                  COALESCE(SUM(cost_production),0) p, COALESCE(SUM(orders),0) o,
+                                  COALESCE(SUM(clicks),0) c, COALESCE(SUM(commission),0) comm,
+                                  COALESCE(SUM(hours_spent),0) h
+                           FROM content_performance WHERE content_item_id IN
+                           (SELECT id FROM content_items WHERE product_id=?)""", (product_id,))[0]
+    # Per-video costs are their own rows: add them into their buckets.
+    cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
+    cost_map["muse"] = cost_map.get("muse", 0.0) + float(video["m"])
+    cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
+    ct = cost_totals(cost_map)
+
+    m = metrics(clicks=int(video["c"]), orders=int(video["o"]),
+                commission_confirmed=totals["net_confirmed"],
+                commission_pending=totals["forecast_total"], spend=0.0,
+                hours=float(video["h"]), costs=cost_map)
+    return {
+        "commission": totals,
+        "costs": ct,
+        "metrics": m,
+        "profit_before_tax": m["profit"],
+        "warnings": _warnings(totals),
+    }
+
+
+def _warnings(totals: dict) -> list[str]:
+    out = []
+    if totals.get("missing_id_rows"):
+        out.append(f"{totals['missing_id_rows']} dòng hoa hồng thiếu commission_id – cần đối soát.")
+    if totals.get("refunded") or totals.get("cancelled"):
+        out.append("Có hoa hồng hoàn/hủy – đã loại khỏi doanh thu xác nhận.")
+    return out
+
+
+def portfolio_finance(conn) -> dict:
+    """Totals across all products (for dashboard / action center)."""
+    all_ledger = _rows(conn, "SELECT * FROM commission_ledger")
+    totals = commission_totals(all_ledger)
+    manual = _rows(conn, "SELECT bucket, amount FROM cost_entries")
+    cost_map: dict[str, float] = {}
+    for row in manual:
+        cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
+    video = _rows(conn, """SELECT COALESCE(SUM(cost_gemini),0) g, COALESCE(SUM(cost_muse),0) m,
+                                  COALESCE(SUM(cost_production),0) p FROM content_performance""")[0]
+    cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
+    cost_map["muse"] = cost_map.get("muse", 0.0) + float(video["m"])
+    cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
+    ct = cost_totals(cost_map)
+    return {
+        "commission": totals,
+        "costs": ct,
+        "profit_before_tax": round(totals["net_confirmed"] - ct["total"], 2),
+        "warnings": _warnings(totals),
+    }
+
+
+def finance_facts(conn, product_id: int) -> dict:
+    """Compact, safe facts for the AI Decision Engine prompt (numbers from code)."""
+    f = product_finance(conn, product_id)
+    c = f["commission"]
+    return {
+        "confirmed_commission": c["net_confirmed"],
+        "pending_commission": c["forecast_total"],
+        "paid": c["paid"],
+        "refunded_excluded": c["refunded"],
+        "cancelled_excluded": c["cancelled"],
+        "costs_total": f["costs"]["total"],
+        "costs_by_bucket": {k: v for k, v in f["costs"].items() if k != "total" and v},
+        "profit_before_tax": f["profit_before_tax"],
+        "roi": f["metrics"]["roi"],
+        "sample_ok": f["metrics"]["sample_ok"],
+        "currency_note": "VND. Gateway credit USD KHÔNG được cộng vào chi phí VND khi chưa có tỷ giá xác minh.",
+    }
+
+
+def _finite(x) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0

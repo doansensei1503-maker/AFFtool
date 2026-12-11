@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [0.5.1] – 2026-12-12 (Directive 012)
+### Fixed
+- `commission_totals`: refunded/cancelled giờ bị LOẠI KHỎI doanh thu (không còn trừ hai lần vào đơn khác).
+  Ví dụ: A paid 500k + B refunded 100k, chi phí 150k ⇒ lợi nhuận 350k.
+- Hỗ trợ hoàn một phần / điều chỉnh (dòng mới cùng `commission_id`, dòng mới thắng).
+- Từ chối NaN/Infinity/số âm trong tính tiền.
+- Trend: tính riêng giá/doanh số/hoa hồng cho từng khung 24h/7d/30d; thiếu dữ liệu → UNKNOWN (không giả biến động).
+### Added
+- `app/finance.py`: Financial Service dùng chung cho Profit, Dashboard, Action Center, AI Decision Engine.
+- AI Decision Engine dùng financial facts thật + guard `can_promote`.
+- Daily Action Center V3: task_key ổn định, lưu trạng thái (done/snoozed/skipped), ưu tiên, hạn chót.
+- Product Hunter UI: bộ lọc đầy đủ, hiển thị nguồn/thời điểm, sửa sản phẩm.
+- Operations UI: Affiliate Link Manager, Campaign Manager, Content Calendar, Finance Center.
+- Reviews UI + import CSV (dedupe, từ chối mock).
+- Giới hạn kích thước request body 5 MB.
+- Tài liệu: `docs/GEMINI_400_DIAGNOSTIC_REPORT.md`, `docs/CHROME_EXTENSION_E2E.md`,
+  `docs/DEVELOPMENT_ROADMAP.md`, `docs/NEXT_ACTIONS.md`.
+
 ## [0.5.0] – 2026-12-12 (Directive 011)
 ### Fixed (P0)
 - `scoring.py`: từ chối NaN/Infinity; `return_risk` ngoài 0–1 không bị ép ngầm; tách

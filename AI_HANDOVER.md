@@ -73,7 +73,14 @@ Manifest V3, unpacked. Đã code: popup, side panel, options, background, captur
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → **86 passed** (v0.5.0). Xem `docs/E2E_ACCEPTANCE_REPORT.md`.
+`py -m pytest tests -q` → **91 passed** (v0.5.1). Xem `docs/E2E_ACCEPTANCE_REPORT.md`.
+
+## 12f. Directive 012 (2026-12-12)
+- Financial Service dùng chung `app/finance.py` (Profit, Dashboard, Action Center, Decision).
+- Sửa lỗi refund bị trừ hai lần (A paid 500k + B refund 100k − cost 150k = 350k); hỗ trợ hoàn một phần/điều chỉnh; từ chối NaN/Infinity.
+- Daily Action Center V3 (task lưu DB); Product Hunter UI đầy đủ; Operations + Reviews UI.
+- Trend tính riêng từng khung 24h/7d/30d, thiếu dữ liệu → UNKNOWN.
+- Gemini vẫn **BLOCKED**; báo cáo chẩn đoán không chứa secret: `docs/GEMINI_400_DIAGNOSTIC_REPORT.md`.
 
 ## 12e. Directive 011 (2026-12-12)
 - P0: scoring (NaN/Infinity, return_risk, completeness/reliability), settings atomic validate,
