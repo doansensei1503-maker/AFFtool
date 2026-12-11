@@ -62,18 +62,32 @@ def _dpapi_decrypt(data: bytes) -> bytes:
         ctypes.windll.kernel32.LocalFree(blob_out.pbData)
 
 
-def save_api_key(key: str, path: str = SECRET_FILE) -> str:
-    """Store key securely. Returns storage backend name."""
+def save_api_key(key: str, path: str = SECRET_FILE, allow_plaintext: bool = False) -> str:
+    """Store key securely. Returns storage backend name.
+
+    On Windows this always uses DPAPI. The plaintext-file fallback is only
+    used when explicitly allowed (non-Windows dev), never silently.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     raw = key.strip().encode("utf-8")
     if _dpapi_available():
-        payload = b"DPAPI1:" + base64.b64encode(_dpapi_encrypt(raw))
-        backend = "dpapi"
+        try:
+            payload = b"DPAPI1:" + base64.b64encode(_dpapi_encrypt(raw))
+            backend = "dpapi"
+        except OSError:
+            if not allow_plaintext:
+                raise
+            payload = b"PLAIN1:" + base64.b64encode(raw)
+            backend = "file"
     else:
+        if not allow_plaintext:
+            raise OSError("DPAPI unavailable and plaintext storage not allowed")
         payload = b"PLAIN1:" + base64.b64encode(raw)
         backend = "file"
-    with open(path, "wb") as fh:
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
         fh.write(payload)
+    os.replace(tmp, path)
     try:
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except OSError:

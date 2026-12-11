@@ -11,7 +11,7 @@ from app import db
 from app.ai import secrets as ai_secrets
 from app.ai.manager import UsageStore, build_manager_from_env
 from app.importer import export_csv, import_csv
-from app.profit import break_even_point, metrics
+from app.profit import break_even_point, commission_totals, metrics
 from app.scoring import classify, compliance_gate, score_product
 
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "public")
@@ -84,6 +84,53 @@ def create_app(config: dict | None = None) -> Flask:
         c = g.pop("db", None)
         if c is not None:
             c.close()
+
+    # ---------- local API security ----------
+    ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+    ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://",)
+
+    def _host_ok(host_header: str) -> bool:
+        if not host_header:
+            return True  # non-browser client (tests, CLI) sends no Host check need
+        host = host_header.split(":")[0].strip().lower()
+        if host.startswith("[") and "]" in host:
+            host = host[:host.index("]") + 1]
+        return host in ALLOWED_HOSTS
+
+    def _origin_ok(origin: str) -> bool:
+        if not origin:
+            return True
+        if origin.startswith(ALLOWED_ORIGIN_PREFIXES):
+            return True
+        try:
+            from urllib.parse import urlparse
+            p = urlparse(origin)
+            return p.hostname in ("127.0.0.1", "localhost", "::1")
+        except Exception:  # noqa: BLE001
+            return False
+
+    @app.before_request
+    def guard_local_api():
+        # Anti DNS-rebinding: only answer for local host names.
+        if not _host_ok(request.headers.get("Host", "")):
+            return jsonify(error="forbidden host"), 403
+        if request.path.startswith("/api/"):
+            origin = request.headers.get("Origin", "")
+            if not _origin_ok(origin):
+                return jsonify(error="forbidden origin"), 403
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                # CSRF: JSON-only bodies; a cross-site form cannot send JSON
+                # without CORS preflight, which we never grant.
+                if request.get_data() and not request.is_json and \
+                        not request.path.endswith("/import"):
+                    return jsonify(error="unsupported media type"), 415
+                if origin and origin.startswith("chrome-extension://"):
+                    token = request.headers.get("X-Extension-Token", "")
+                    expected = app.config["EXTENSION_TOKEN"]
+                    if request.path != "/api/extension/pair" and \
+                            not (expected and secrets.compare_digest(token, expected)):
+                        return jsonify(error="unauthorized"), 401
+        return None
 
     # ---------- static ----------
     @app.get("/")
@@ -209,12 +256,16 @@ def create_app(config: dict | None = None) -> Flask:
         if not rows:
             return jsonify(error="not found"), 404
         e = rows[0]
-        confirmed = db.query(conn(), """SELECT COALESCE(SUM(amount),0) AS s FROM commission_ledger
-            WHERE experiment_id=? AND state IN ('confirmed','paid')""", (eid,))[0]["s"]
-        pending = db.query(conn(), """SELECT COALESCE(SUM(amount),0) AS s FROM commission_ledger
-            WHERE experiment_id=? AND state IN ('forecast','pending')""", (eid,))[0]["s"]
+        ledger = db.query(conn(), "SELECT state, amount FROM commission_ledger WHERE experiment_id=?",
+                          (eid,))
+        totals = commission_totals(ledger)
+        confirmed = totals["confirmed_total"]  # counted once, only confirmed+paid
+        pending = totals["pending"] + totals["forecast"]
         result = metrics(e["clicks"], e["orders"], confirmed, pending,
-                         hours=e["hours_spent"], spend=request.args.get("spend", type=float, default=0.0))
+                         hours=e["hours_spent"],
+                         spend=request.args.get("spend", type=float, default=0.0),
+                         impressions=request.args.get("impressions", type=int, default=0))
+        result["commission_totals"] = totals
         result["break_even_orders"] = break_even_point(
             request.args.get("fixed_cost", type=float, default=0.0),
             (confirmed / e["orders"]) if e["orders"] else 0.0)
@@ -274,7 +325,11 @@ def create_app(config: dict | None = None) -> Flask:
     def ai_settings_update():
         data = request.get_json(silent=True) or {}
         if "api_key" in data and data["api_key"]:
-            backend = ai_secrets.save_api_key(str(data["api_key"]).strip(), secret_path())
+            try:
+                backend = ai_secrets.save_api_key(str(data["api_key"]).strip(), secret_path(),
+                                                  allow_plaintext=bool(app.config.get("TESTING")))
+            except OSError as exc:
+                return jsonify(ok=False, error=f"secure storage unavailable: {exc}"), 500
             app.logger.info("API key stored using %s", backend)
         for key in AI_SETTING_KEYS:
             if key in data and data[key] is not None and str(data[key]).strip() != "":
@@ -306,6 +361,10 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- extension pairing ----------
     @app.post("/api/extension/pair")
     def pair_extension():
+        # Pairing is only allowed from the extension's own origin.
+        origin = request.headers.get("Origin", "")
+        if not origin.startswith("chrome-extension://"):
+            return jsonify(error="pairing allowed only from chrome extension"), 403
         token = app.config["EXTENSION_TOKEN"]
         if not token:
             token = secrets.token_urlsafe(24)
@@ -319,7 +378,7 @@ def create_app(config: dict | None = None) -> Flask:
         if not expected or not secrets.compare_digest(token, expected):
             return jsonify(error="unauthorized"), 401
         origin = request.headers.get("Origin", "")
-        if origin and not (origin.startswith("chrome-extension://") or origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost")):
+        if origin and not origin.startswith("chrome-extension://"):
             return jsonify(error="bad origin"), 403
         from app.importer import parse_row
         payload = request.get_json(silent=True) or {}

@@ -24,10 +24,33 @@ def test_score_full_product():
     p = {"name": "nồi chiên", "price": 1_000_000, "commission_rate": 12,
          "sales_volume": 4000, "review_count": 800, "rating": 4.7,
          "competition_level": 0.4, "purchase_intent": 0.8, "content_opportunity": 0.7,
-         "seller_trust": 0.9, "commission_stability": 0.8, "return_risk": 0.1}
+         "seller_trust": 0.9, "commission_stability": 0.8, "return_risk": 0.1,
+         "data_status": "real", "confidence": 1.0}
     r = score_product(p)
     assert 0 <= r["score"] <= 100
     assert r["confidence"] == 1.0
+
+
+def test_mock_data_lowers_confidence():
+    base = {"name": "x", "price": 100_000, "commission_rate": 10, "confidence": 1.0}
+    real = score_product({**base, "data_status": "real"})
+    mock = score_product({**base, "data_status": "mock"})
+    assert mock["confidence"] < real["confidence"]
+
+
+def test_invalid_values_ignored():
+    r = score_product({"name": "x", "price": -5, "commission_rate": 250, "rating": 9,
+                       "purchase_intent": 5})
+    # out-of-range inputs are ignored, not clamped into the score
+    assert r["components"]["profit"] is None
+    assert r["components"]["conversion"] is None
+
+
+def test_compliance_gate_mock_blocked():
+    from app.scoring import compliance_gate
+    assert compliance_gate({"data_status": "mock"})["passed"] is False
+    assert compliance_gate({"permission_status": "denied"})["passed"] is False
+    assert compliance_gate({"data_status": "real", "permission_status": "granted"})["passed"] is True
 
 
 def test_missing_data_lowers_confidence():
@@ -49,6 +72,28 @@ def test_metrics_basic():
     assert m["cvr"] == pytest.approx(0.04)
     assert m["epc"] == 800
     assert m["profit_per_hour"] == 40_000
+
+
+def test_metrics_spend_is_cost_not_revenue():
+    # spend must reduce profit, never inflate revenue
+    m = metrics(clicks=100, orders=5, commission_confirmed=100_000, spend=40_000)
+    assert m["revenue"] == 100_000
+    assert m["profit"] == 60_000
+    assert m["roi"] == pytest.approx(1.5)
+
+
+def test_commission_totals_no_double_count():
+    from app.profit import commission_totals
+    t = commission_totals([
+        {"state": "forecast", "amount": 10},
+        {"state": "pending", "amount": 20},
+        {"state": "confirmed", "amount": 30},
+        {"state": "paid", "amount": 40},
+        {"state": "bogus", "amount": 99},
+    ])
+    assert t["confirmed_total"] == 70   # confirmed + paid, counted once
+    assert t["pending"] == 20
+    assert t["ignored"] == 1            # bogus state never counted
 
 
 def test_metrics_no_clicks():
@@ -86,6 +131,34 @@ def test_import_csv_counts_errors(tmp_path):
     assert result["imported"] == 1
     assert len(result["errors"]) == 1
     conn.close()
+
+
+def test_import_csv_dedupes(tmp_path):
+    from app import db
+    path = str(tmp_path / "d.db")
+    db.init_db(path)
+    conn = db.connect(path)
+    text = "name,price,platform\nA,100,tiktok\nA,100,tiktok\nB,200,shopee\n"
+    result = import_csv(text, conn)
+    assert result["imported"] == 2
+    assert result["skipped_duplicates"] == 1
+    conn.close()
+
+
+def test_parse_row_rejects_out_of_range():
+    row, err = parse_row({"name": "x", "rating": "9"})
+    assert row is None and "range" in err
+    row, err = parse_row({"name": "x", "commission_rate": "-5"})
+    assert row is None
+
+
+def test_csv_formula_injection_neutralised():
+    from app.importer import export_csv, sanitize_cell
+    assert sanitize_cell("=cmd|' /C calc'") == "'=cmd|' /C calc'"
+    assert sanitize_cell("+1") == "'+1"
+    assert sanitize_cell("-100") == "-100"  # legitimate negative number kept
+    out = export_csv([{"name": "=HYPERLINK(1)"}])
+    assert "'=HYPERLINK" in out
 
 
 # ---------------- AI manager ----------------
@@ -172,6 +245,25 @@ def test_usage_store_persists(tmp_path):
     assert store.requests_today("genzshop") == 2
 
 
+def test_api_key_storage_roundtrip(tmp_path):
+    from app.ai import secrets
+    path = str(tmp_path / "key.bin")
+    backend = secrets.save_api_key("sk-unit-test-key-1234", path, allow_plaintext=True)
+    assert backend in ("dpapi", "file")
+    assert secrets.load_api_key(path) == "sk-unit-test-key-1234"
+    assert secrets.has_api_key(path)
+    assert "1234" in secrets.mask("sk-unit-test-key-1234")
+    assert secrets.delete_api_key(path)
+    assert not secrets.has_api_key(path)
+
+
+def test_api_key_refuses_plaintext_by_default(tmp_path, monkeypatch):
+    from app.ai import secrets
+    monkeypatch.setattr(secrets, "_dpapi_available", lambda: False)
+    with pytest.raises(OSError):
+        secrets.save_api_key("sk-x", str(tmp_path / "k.bin"))
+
+
 # ---------------- API ----------------
 @pytest.fixture()
 def client(tmp_path):
@@ -211,6 +303,29 @@ def test_extension_capture_requires_token(client):
     r2 = client.post("/api/extension/capture", json={"name": "X", "price": 1000},
                      headers={"X-Extension-Token": "test-token"})
     assert r2.status_code == 201
+
+
+def test_host_validation_blocks_dns_rebinding(client):
+    r = client.get("/api/health", headers={"Host": "evil.example.com"})
+    assert r.status_code == 403
+
+
+def test_origin_validation(client):
+    r = client.post("/api/products", json={"name": "X"},
+                    headers={"Origin": "https://evil.example.com"})
+    assert r.status_code == 403
+
+
+def test_pairing_requires_extension_origin(client):
+    assert client.post("/api/extension/pair").status_code == 403
+    r = client.post("/api/extension/pair", headers={"Origin": "chrome-extension://abcdef"})
+    assert r.status_code == 200 and r.get_json()["token"]
+
+
+def test_csrf_rejects_form_post(client):
+    r = client.post("/api/products", data="name=evil",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+    assert r.status_code == 415
 
 
 def test_watchlist(client):

@@ -314,6 +314,7 @@ class AIProviderManager:
     _sem: threading.Semaphore | None = None
     _last_paid_call: float = 0.0
     _rate_blocked_until: float = 0.0
+    _reserved_cost: float = 0.0   # estimated cost of in-flight requests
 
     def __post_init__(self):
         self._sem = threading.Semaphore(self.max_concurrent)
@@ -354,12 +355,23 @@ class AIProviderManager:
             self.cache.popitem(last=False)
 
     # ---- budget / rate ----
-    def _budget_blocked(self) -> str | None:
+    def estimate_cost(self, prompt: str, max_tokens: int) -> float | None:
+        """Conservative pre-request estimate (only when price is verified)."""
+        if self.price_per_1k_input is None and self.price_per_1k_output is None:
+            return None
+        input_tokens = max(1, len(prompt) // 4)  # rough, deliberately conservative
+        return round((input_tokens / 1000.0) * (self.price_per_1k_input or 0.0)
+                     + (max_tokens / 1000.0) * (self.price_per_1k_output or 0.0), 6)
+
+    def _budget_blocked(self, estimate: float | None = None) -> str | None:
         if not self.usage_store:
             return None
         if self.usage_store.requests_today("genzshop") >= self.daily_request_limit:
             return "daily_request_limit"
-        if self.usage_store.spent_today() >= self.daily_cost_budget:
+        spent = self.usage_store.spent_today() + self._reserved_cost
+        if estimate is not None and spent + estimate > self.daily_cost_budget:
+            return "daily_cost_budget"
+        if spent >= self.daily_cost_budget:
             return "daily_cost_budget"
         return None
 
@@ -391,7 +403,7 @@ class AIProviderManager:
                                 error_class="server")
                 continue
             if provider.paid:
-                blocked = self._budget_blocked()
+                blocked = self._budget_blocked(self.estimate_cost(prompt, max_tokens))
                 if blocked:
                     last = AIResult(ok=False, provider=provider.name, error=blocked,
                                     error_class="budget")
@@ -413,10 +425,17 @@ class AIProviderManager:
         last = AIResult(ok=False, provider=provider.name, error="unknown", error_class="network")
         for attempt in range(self.max_retries + 1):
             if provider.paid:
+                estimate = self.estimate_cost(prompt, max_tokens) or 0.0
                 with self._sem:
-                    self._rate_wait()
-                    self._last_paid_call = time.time()
-                    result = provider.complete(prompt, max_tokens=max_tokens)
+                    with self._lock:
+                        self._reserved_cost += estimate
+                    try:
+                        self._rate_wait()
+                        self._last_paid_call = time.time()
+                        result = provider.complete(prompt, max_tokens=max_tokens)
+                    finally:
+                        with self._lock:
+                            self._reserved_cost = max(0.0, self._reserved_cost - estimate)
             else:
                 result = provider.complete(prompt, max_tokens=max_tokens)
             breaker.record(result.ok)
