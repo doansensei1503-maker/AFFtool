@@ -42,9 +42,10 @@ docs/                  research & design documents
 
 ## 6. Nghiên cứu đã hoàn thành
 - Project audit (workspace trống, env Windows/Python/Node, Ollama chưa có).
-- API feasibility sơ bộ (GenzShop gateway, TikTok/Shopee cần quyền).
+- API feasibility sơ bộ (GenzShop gateway).
 - Security audit repo (không có credential trong working tree/history).
-- Market/consumer/competitor/growth research: **chưa thực hiện** (NOT STARTED).
+- Market/consumer/competitor/platform/growth research: **đợt 1 có dẫn chứng** (Metric 2025, TikTok/Meta/YouTube docs, báo cáo affiliate VN); dữ liệu ngành chi tiết còn thiếu.
+- Directive 004: Muse API OUT OF SCOPE; TikTok Shop/Shopee API ngoài phạm vi hiện tại.
 
 ## 7. Tính năng đã hoàn thành
 Product CRUD, CSV import/export, compare, watchlist; scoring + classification + compliance gate;
@@ -62,17 +63,19 @@ market research thật, E2E tests, packaging.
 | API | Trạng thái | Ghi chú |
 |---|---|---|
 | GenzShop Gemini gateway `/v1/messages` | Adapter xong, mock tested; live BLOCKED | Cần key mới |
-| Ollama `/api/chat` | Adapter xong; chưa cài Ollama | Local fallback |
-| TikTok Shop Open API | Chưa tích hợp | Cần quyền + OAuth |
-| Shopee Affiliate Open API | Chưa tích hợp | Cần quyền |
+| Ollama `/api/chat` | Optional adapter; chưa cài Ollama | Không bắt buộc |
+| TikTok Shop Open API | OUT OF SCOPE (hiện tại) | Theo Directive 004 |
+| Shopee Affiliate Open API | OUT OF SCOPE (hiện tại) | Theo Directive 004 |
+| Muse API | OUT OF SCOPE | Muse Studio dùng độc lập |
 
 ## 11. Chrome Extension
 Manifest V3, unpacked. Đã code: popup, side panel, options, background, capture dữ liệu công khai,
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → 19 passed. Smoke test live: health 200, tạo sản phẩm (score 65.7,
-conf 0.95, test_required), watchlist, experiment metrics (CVR 4%), AI mock analyze. Chi tiết: `docs/TEST_REPORT.md`.
+`py -m pytest tests -q` → **43 passed** (v0.2.1). Smoke test live: health 200, tạo sản phẩm (score 65.7,
+conf 0.95, test_required), watchlist, experiment metrics (CVR 4%), AI mock analyze; DPAPI roundtrip
+thật trên Windows (file mã hóa không chứa plaintext). Chi tiết: `docs/TEST_REPORT.md`.
 
 ## 13. Lỗi đã biết
 Xem `docs/KNOWN_ISSUES.md` (thiếu key, thiếu API quyền, Ollama chưa cài, extension chưa test tay).

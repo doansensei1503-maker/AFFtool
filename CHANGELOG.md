@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## [0.2.1] – 2026-12-12 (Directive 004 follow-up)
+### Fixed (P0)
+- `scoring.py`: input validation (bỏ giá trị ngoài miền, NaN, bool), confidence = độ phủ trọng số ×
+  chất lượng provenance × confidence khai báo, compliance gate chặn mock/không quyền/giá âm.
+- `profit.py`: `spend` là chi phí (không còn cộng nhầm vào doanh thu); thêm `commission_totals()`
+  chống tính trùng hoa hồng; CTR khi có impressions; sample_ok.
+- `importer.py`: chống trùng (product_id+platform hoặc name+platform+price), validation khoảng giá trị,
+  provenance, chống CSV formula injection cả import và export.
+- Local API: kiểm tra Host (chống DNS rebinding), Origin, CSRF (chỉ nhận JSON, ngoại lệ CSV import),
+  pairing token chỉ cấp cho origin của Chrome extension.
+- API key: DPAPI bắt buộc trên Windows, không còn fallback plaintext âm thầm; `data/secrets/` bị Git ignore.
+- Budget: dự toán chi phí trước request + giữ chỗ (reservation) cho request đang chạy.
+
+### Added (research)
+- Cập nhật MARKET_RESEARCH, CONSUMER_RESEARCH, COMPETITOR_ANALYSIS, PLATFORM_ALGORITHM_RESEARCH,
+  TIKTOK/FACEBOOK/YOUTUBE_GROWTH_STRATEGY, CONTENT_STRATEGY với nguồn công khai có dẫn chứng.
+
 ## [0.2.0] – 2026-12-11 (Directive 004)
 ### Changed
 - Scope: chỉ tích hợp GenzShop Gemini API. Muse API đánh dấu OUT OF SCOPE (Muse Studio dùng độc lập);

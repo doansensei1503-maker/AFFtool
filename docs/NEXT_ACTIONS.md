@@ -1,14 +1,17 @@
 # NEXT ACTIONS
 
 ## Cần chủ dự án cung cấp
-1. GenzShop API key **mới** (đặt vào `.env` local, không gửi qua chat) + link tài liệu chính thức.
-2. Quyết định có cài Ollama để có local AI hay không.
-3. Xác nhận quyền truy cập TikTok Shop / Shopee Affiliate (OAuth cần tài khoản thật).
+1. GenzShop API key **mới** (nhập trực tiếp trong Settings của app, không gửi qua chat) + link tài liệu chính thức.
+2. Cho phép chạy Test Connection live (sẽ gọi API trả phí tối thiểu).
+3. Quyết định có cài Ollama để có local AI hay không (tùy chọn).
 
 ## Việc agent tiếp tục được giao
-1. Verify GenzShop API khi có key → cập nhật `GEMINI_API_INTEGRATION.md`.
-2. Hướng dẫn/test Chrome Extension tay.
-3. Xây Content Intelligence module + tests.
-4. Viết TikTok/Shopee provider adapter (mock-first, live sau khi có quyền).
+1. Market research đợt 2: số liệu 10 ngành hàng chi tiết, đối thủ còn thiếu (AffMax, MKT Social, LongZenith).
+2. Phase D: Market / Product / Consumer Intelligence modules (backend + UI) dùng Gemini.
+3. Phase E: Content Intelligence + Muse Prompt Studio (chỉ tạo prompt).
+4. Test Chrome Extension thủ công (cần môi trường Chrome).
 5. Backup/restore UI, license/activation skeleton.
-6. Market research thật khi có dữ liệu hợp lệ.
+6. E2E tests, packaging.
+
+## Hằng ngày (chủ dự án)
+- Mở app → Daily Action Center (sau Phase D/G) / Dashboard → làm việc trên sản phẩm ưu tiên → ghi thử nghiệm.
