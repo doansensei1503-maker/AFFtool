@@ -73,9 +73,17 @@ Manifest V3, unpacked. Đã code: popup, side panel, options, background, captur
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → **43 passed** (v0.2.1). Smoke test live: health 200, tạo sản phẩm (score 65.7,
-conf 0.95, test_required), watchlist, experiment metrics (CVR 4%), AI mock analyze; DPAPI roundtrip
-thật trên Windows (file mã hóa không chứa plaintext). Chi tiết: `docs/TEST_REPORT.md`.
+`py -m pytest tests -q` → **48 passed** (v0.3.0). Smoke: dashboard 200, `/api/ai/status` (ai_active=false khi
+chưa có key), activate rỗng → 400. DPAPI roundtrip thật trên Windows (file mã hóa không chứa plaintext).
+Chi tiết: `docs/TEST_REPORT.md`.
+
+## 12b. Kích hoạt Gemini một bấm (Directive 005)
+- Settings → "Cài đặt AI": dán key → "Kiểm tra kết nối & Kích hoạt AI".
+- Backend `POST /api/ai/activate` gọi thử tối thiểu tới gateway thật; chỉ thành công mới lưu key (DPAPI),
+  lưu cấu hình, đặt `genzshop` làm provider mặc định và khởi tạo lại manager (không cần restart).
+- Thanh điều hướng hiển thị "● Gemini AI – Đã kết nối" khi `ai_active`.
+- Mọi module AI dùng chung `AIProviderManager` (không hardcode key/model). Chrome Extension dùng chung
+  Gemini qua backend, không lưu key.
 
 ## 13. Lỗi đã biết
 Xem `docs/KNOWN_ISSUES.md` (thiếu key, thiếu API quyền, Ollama chưa cài, extension chưa test tay).

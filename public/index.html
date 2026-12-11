@@ -52,6 +52,7 @@
 <body>
 <header>
   <h1><span class="brand">Món Đáng Mua</span> · Affiliate Intelligence</h1>
+  <span id="ai-indicator" class="muted" style="font-size:12px"></span>
   <nav id="nav"></nav>
 </header>
 <main id="view"></main>
@@ -201,36 +202,52 @@ const views = {
     const s = await api("/api/ai/status");
     window._aiStatus = s;
     const b = s.budget;
-    const costShown = b.cost_known ? b.cost_spent_today : "UNKNOWN";
+    const costShown = b.cost_known ? b.cost_spent_today : "Chưa xác định";
     const provRows = s.providers.map(p => `<tr><td>${esc(p.provider)}</td>
       <td>${p.available ? pill("high","available") : pill("low","unavailable")}</td>
       <td>${esc(p.circuit || "closed")}</td>
       <td class="muted">${esc(p.model || "–")} ${p.base_url ? "· " + esc(p.base_url) : ""}</td></tr>`).join("");
     const errs = await api("/api/ai/errors");
-    return `<div class="row">
-      <div class="card">
-        <h3>AI CONFIGURATION (GENZSHOP GEMINI)</h3>
-        <div class="grid" style="grid-template-columns:1fr 1fr">
-          <label class="muted">API Base URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
-          <label class="muted">Model ID<input id="cfg-model" value="${esc(s.settings.model)}"></label>
-          <label class="muted">API Key (${s.key_configured ? "đã lưu " + esc(s.key_hint) : "chưa có"})
-            <input id="cfg-key" type="password" placeholder="nhập key mới để thay thế (không hiển thị lại)"></label>
-          <label class="muted">API Protocol
-            <select id="cfg-protocol">
-              <option value="anthropic" ${s.settings.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages</option>
-              <option value="openai" ${s.settings.protocol === "openai" ? "selected" : ""}>OpenAI-compatible</option>
-            </select></label>
-          <label class="muted">Maximum Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
-          <label class="muted">Daily Cost Limit<input id="cfg-budget" type="number" step="0.1" value="${esc(s.settings.daily_cost_budget)}"></label>
-          <label class="muted">Daily Request Limit<input id="cfg-reqlimit" type="number" value="${esc(s.settings.daily_request_limit)}"></label>
-          <label class="muted">Request Timeout (s)<input id="cfg-timeout" type="number" value="${esc(s.settings.timeout)}"></label>
-        </div>
-        <div class="toolbar">
-          <button class="btn" onclick="saveAiConfig()">Lưu cấu hình</button>
-          <button class="btn ghost" onclick="testAi()">Test Connection</button>
-          <span class="muted" id="cfg-out"></span>
-        </div>
+    const usage = await api("/api/ai/usage");
+    const statusLine = s.ai_active
+      ? pill("high", "Gemini AI – Đã kết nối")
+      : (s.key_configured ? pill("monitor", "Đã lưu key – chưa kích hoạt") : pill("low", "Chưa kết nối"));
+    const usageRows = usage.slice(0, 15).map(u => `<tr><td class="muted">${esc(u.day)}</td>
+      <td>${esc(u.provider)}</td><td>${u.input_tokens}/${u.output_tokens}</td>
+      <td>${u.estimated_cost == null ? "Chưa xác định" : u.estimated_cost}</td>
+      <td>${u.ok ? pill("high","ok") : pill("reject","lỗi")}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">Chưa có lượt dùng AI.</td></tr>`;
+    return `<div class="card" style="margin-bottom:14px">
+      <h3>CÀI ĐẶT AI / GEMINI API</h3>
+      <p style="margin:6px 0">Trạng thái: ${statusLine}
+        ${s.last_check ? `<span class="muted">· kiểm tra gần nhất ${esc(s.last_check)} (${s.last_check_ok ? "OK" : "thất bại"})</span>` : ""}</p>
+      <p class="muted" style="margin:4px 0 10px">Chỉ cần dán API Key và bấm kích hoạt. Key được mã hóa bằng Windows DPAPI, không hiển thị lại sau khi lưu.</p>
+      <div class="grid" style="grid-template-columns:1fr 1fr">
+        <label class="muted">API Key ${s.key_configured ? "(" + esc(s.key_hint) + ")" : ""}
+          <span style="display:flex;gap:6px">
+            <input id="cfg-key" type="password" style="flex:1" placeholder="${s.key_configured ? "nhập key mới để thay đổi" : "dán API key từ GenzShop"}">
+            <button class="btn ghost" type="button" onclick="toggleKey()">Hiện</button>
+          </span></label>
+        <label class="muted">Base URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
+        <label class="muted">Model ID<input id="cfg-model" value="${esc(s.settings.model)}"></label>
+        <label class="muted">API Protocol
+          <select id="cfg-protocol">
+            <option value="anthropic" ${s.settings.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/v1/messages)</option>
+            <option value="openai" ${s.settings.protocol === "openai" ? "selected" : ""}>OpenAI-compatible (/v1/chat/completions)</option>
+          </select></label>
+        <label class="muted">Maximum Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
+        <label class="muted">Daily Cost Limit<input id="cfg-budget" type="number" step="0.1" value="${esc(s.settings.daily_cost_budget)}"></label>
+        <label class="muted">Daily Request Limit<input id="cfg-reqlimit" type="number" value="${esc(s.settings.daily_request_limit)}"></label>
+        <label class="muted">Request Timeout (s)<input id="cfg-timeout" type="number" value="${esc(s.settings.timeout)}"></label>
       </div>
+      <div class="toolbar" style="margin-top:10px">
+        <button class="btn" onclick="activateAi()">Kiểm tra kết nối &amp; Kích hoạt AI</button>
+        <button class="btn ghost" onclick="testAi()">Test Connection</button>
+        <button class="btn ghost" onclick="disconnectAi()">Ngắt kết nối</button>
+        <span class="muted" id="cfg-out"></span>
+      </div>
+    </div>
+    <div class="row">
       <div class="card">
         <h3>API STATUS</h3>
         <table><thead><tr><th>Provider</th><th>Trạng thái</th><th>Circuit</th><th>Model / URL</th></tr></thead>
@@ -242,6 +259,9 @@ const views = {
             <span class="muted">/ ${b.request_limit}</span></div>
         </div>
       </div>
+      <div class="card"><h3>TOKEN USAGE (GẦN NHẤT)</h3>
+        <table><thead><tr><th>Ngày</th><th>Provider</th><th>In/Out</th><th>Cost</th><th>KQ</th></tr></thead>
+        <tbody>${usageRows}</tbody></table></div>
     </div>
     <div class="row" style="margin-top:14px">
       <div class="card"><h3>ERROR HISTORY</h3>
@@ -250,7 +270,7 @@ const views = {
           <td class="muted">${esc(e.error || "")}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">Không có lỗi.</td></tr>`}
         </tbody></table></div>
       <div class="card"><h3>CHROME EXTENSION PAIRING</h3>
-        <p class="muted">Tạo token để extension kết nối với ứng dụng local.</p>
+        <p class="muted">Extension dùng chung Gemini qua backend AFFtool – không nhập API key trong extension.</p>
         <button class="btn" onclick="pairExt()">Tạo / xem token</button>
         <pre class="out hidden" id="pair-out"></pre>
         <p class="muted" style="margin-top:8px">Dán token vào Options của extension.</p>
@@ -384,6 +404,37 @@ async function saveAiConfig(){
   if (r.ok) setTimeout(() => go("settings"), 600);
 }
 
+function toggleKey(){
+  const el = $("#cfg-key");
+  el.type = el.type === "password" ? "text" : "password";
+}
+
+async function activateAi(){
+  const key = $("#cfg-key").value.trim();
+  if (!key && !(window._aiStatus && window._aiStatus.key_configured))
+    return alert("Vui lòng dán API Key");
+  const out = $("#cfg-out");
+  out.textContent = "Đang kiểm tra kết nối tới gateway…";
+  const body = {api_key: key || undefined, base_url: $("#cfg-base").value,
+    model: $("#cfg-model").value, protocol: $("#cfg-protocol").value,
+    max_tokens: $("#cfg-maxtok").value, daily_cost_budget: $("#cfg-budget").value,
+    daily_request_limit: $("#cfg-reqlimit").value, timeout: $("#cfg-timeout").value};
+  const r = await api("/api/ai/activate", {method:"POST", body: JSON.stringify(body)});
+  if (r.ok){
+    out.textContent = r.message || "Gemini AI đã được kích hoạt thành công";
+    $("#cfg-key").value = "";
+    setTimeout(() => go("settings"), 900);
+  } else {
+    out.textContent = `Kích hoạt thất bại: ${r.error_class || ""} ${r.error || ""}`;
+  }
+}
+
+async function disconnectAi(){
+  if (!confirm("Ngắt kết nối Gemini AI? API key sẽ bị xóa khỏi máy.")) return;
+  await api("/api/ai/disconnect", {method:"POST"});
+  go("settings");
+}
+
 async function testAi(){
   $("#cfg-out").textContent = "Đang kiểm tra…";
   const r = await api("/api/ai/test", {method:"POST"});
@@ -393,14 +444,29 @@ async function testAi(){
 }
 
 window.addEventListener("hashchange", () => go(location.hash.slice(1) || "dashboard", true));
+
+async function refreshAiIndicator(){
+  try {
+    const s = await api("/api/ai/status");
+    const el = $("#ai-indicator");
+    if (!el) return;
+    el.innerHTML = s.ai_active ? pill("high", "● Gemini AI – Đã kết nối")
+      : (s.key_configured ? pill("monitor", "AI chưa kích hoạt") : pill("low", "AI chưa kết nối"));
+  } catch (e) { /* indicator must never break the app */ }
+}
+
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
   const names = {dashboard:"Dashboard", products:"Sản phẩm", compare:"So sánh",
-    watchlist:"Watchlist", profit:"Profit", ai:"AI Assistant", settings:"Settings"};
+    watchlist:"Watchlist", profit:"Profit", ai:"AI Assistant", settings:"Cài đặt AI"};
   nav.innerHTML = Object.entries(names).map(([k, v]) =>
     `<button data-v="${k}" onclick="go('${k}')">${v}</button>`).join("");
   go(location.hash.slice(1) || "dashboard", true);
-  setInterval(() => { if (current === "dashboard") go("dashboard", true); }, 30000);
+  refreshAiIndicator();
+  setInterval(() => {
+    if (current === "dashboard") go("dashboard", true);
+    refreshAiIndicator();
+  }, 30000);
 });
 </script>
 </body>

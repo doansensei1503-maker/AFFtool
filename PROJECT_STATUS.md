@@ -1,7 +1,14 @@
 # PROJECT STATUS
 
 Legend: NOT STARTED · IN PROGRESS · IMPLEMENTED · TESTED · BLOCKED
-**Version: 0.2.1 (Directive 004 follow-up)** · Tests: **43 passed** (`py -m pytest tests -q`)
+**Version: 0.3.0 (Directive 005)** · Tests: **48 passed** (`py -m pytest tests -q`)
+
+| Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
+|---|---|---|---|---|---|---|
+| One-click Gemini activation | TESTED (mock/error paths) | `app/__init__.py`, `public/index.html` | 95% | 5 API tests | Live path chờ key thật | Xác nhận live khi có key |
+| AI Settings UI ("Cài đặt AI") | IMPLEMENTED | `public/index.html` | 95% | Smoke | Chưa test UI tay | UI test |
+| AI status indicator | IMPLEMENTED | `public/index.html` | 100% | Smoke | – | – |
+| Default provider routing | TESTED | `app/ai/manager.py` | 100% | 1 unit test | – | – |
 
 | Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
 |---|---|---|---|---|---|---|

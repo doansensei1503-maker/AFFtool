@@ -17,7 +17,7 @@ from app.scoring import classify, compliance_gate, score_product
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "public")
 
 AI_SETTING_KEYS = ("base_url", "model", "protocol", "max_tokens", "daily_cost_budget",
-                   "daily_request_limit", "timeout")
+                   "daily_request_limit", "timeout", "default_provider")
 AI_SETTING_DEFAULTS = {
     "base_url": "https://1gw.gwai.cloud",
     "model": "gemini-3.8-flash",
@@ -26,6 +26,7 @@ AI_SETTING_DEFAULTS = {
     "daily_cost_budget": "1.0",
     "daily_request_limit": "200",
     "timeout": "90",
+    "default_provider": "",
 }
 
 
@@ -319,7 +320,80 @@ def create_app(config: dict | None = None) -> Flask:
         status["key_configured"] = ai_secrets.has_api_key(secret_path())
         status["key_hint"] = ai_secrets.mask(ai_secrets.load_api_key(secret_path()))
         status["settings"] = {k: v for k, v in ai_settings().items()}
+        status["ai_active"] = bool(status["key_configured"]
+                                   and status["settings"].get("default_provider") == "genzshop")
+        status["last_check"] = get_setting("ai_last_check", "")
+        status["last_check_ok"] = get_setting("ai_last_check_ok", "") == "1"
         return jsonify(status)
+
+    @app.post("/api/ai/activate")
+    def ai_activate():
+        """One-click activation: validate -> minimal real request -> store.
+
+        The existing working configuration is never overwritten on failure.
+        """
+        data = request.get_json(silent=True) or {}
+        key = str(data.get("api_key") or "").strip()
+        base_url = str(data.get("base_url") or ai_settings()["base_url"]).strip().rstrip("/")
+        model = str(data.get("model") or ai_settings()["model"]).strip()
+        protocol = str(data.get("protocol") or ai_settings()["protocol"]).strip()
+        if protocol not in ("anthropic", "openai"):
+            return jsonify(ok=False, error="Protocol không hợp lệ", error_class="config"), 400
+        if not base_url.startswith(("https://", "http://")):
+            return jsonify(ok=False, error="Base URL không hợp lệ", error_class="config"), 400
+        if not model or len(model) > 100:
+            return jsonify(ok=False, error="Model ID không hợp lệ", error_class="config"), 400
+        existing_key = ai_secrets.load_api_key(secret_path())
+        if not key and not existing_key:
+            return jsonify(ok=False, error="Vui lòng nhập API Key", error_class="config"), 400
+        if not key:
+            key = existing_key
+
+        # Minimal real request with the candidate config (never mock).
+        from app.ai.manager import GenzShopProvider
+        probe = GenzShopProvider(base_url=base_url, model=model, api_key=key,
+                                 protocol=protocol, timeout=float(ai_settings()["timeout"]))
+        result = probe.complete("ping", max_tokens=16)
+
+        if not result.ok or result.mock:
+            try:
+                conn().execute("""INSERT INTO ai_usage (day, provider, model, input_tokens,
+                    output_tokens, estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""",
+                    (_now()[:10], "genzshop", model, 0, 0, -1.0, 0,
+                     f"activate:{result.error_class}:{result.error}"[:300]))
+                conn().commit()
+            except Exception:  # noqa: BLE001
+                pass
+            set_setting("ai_last_check", _now())
+            set_setting("ai_last_check_ok", "0")
+            return jsonify(ok=False, error=result.error or "Kết nối thất bại",
+                           error_class=result.error_class, status=result.status), 400
+
+        # Success: persist key + config atomically, then switch default provider.
+        try:
+            backend = ai_secrets.save_api_key(key, secret_path(),
+                                              allow_plaintext=bool(app.config.get("TESTING")))
+        except OSError as exc:
+            return jsonify(ok=False, error=f"Không lưu được key an toàn: {exc}",
+                           error_class="storage"), 500
+        set_setting("ai_base_url", base_url)
+        set_setting("ai_model", model)
+        set_setting("ai_protocol", protocol)
+        set_setting("ai_default_provider", "genzshop")
+        set_setting("ai_last_check", _now())
+        set_setting("ai_last_check_ok", "1")
+        rebuild_ai()
+        app.logger.info("Gemini AI activated (key storage: %s)", backend)
+        return jsonify(ok=True, provider="genzshop", model=model, latency_ms=result.latency_ms,
+                       message="Gemini AI đã được kích hoạt thành công")
+
+    @app.post("/api/ai/disconnect")
+    def ai_disconnect():
+        ai_secrets.delete_api_key(secret_path())
+        set_setting("ai_default_provider", "")
+        set_setting("ai_last_check_ok", "0")
+        rebuild_ai()
+        return jsonify(ok=True)
 
     @app.post("/api/ai/settings")
     def ai_settings_update():
@@ -344,6 +418,8 @@ def create_app(config: dict | None = None) -> Flask:
         """Minimal connection test - only when the user explicitly clicks."""
         manager = app.config["AI_MANAGER"]
         result = manager.complete("ping", prefer="genzshop", max_tokens=16)
+        set_setting("ai_last_check", _now())
+        set_setting("ai_last_check_ok", "1" if result.ok and not result.mock else "0")
         return jsonify({"ok": result.ok, "provider": result.provider, "model": result.model,
                         "error": result.error, "error_class": result.error_class,
                         "latency_ms": result.latency_ms, "mock": result.mock})

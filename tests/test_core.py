@@ -370,6 +370,45 @@ def test_ai_key_never_returned(client):
     client.post("/api/ai/settings", json={"clear_api_key": True})
 
 
+def test_activate_requires_key(client):
+    r = client.post("/api/ai/activate", json={})
+    assert r.status_code == 400 and r.get_json()["error_class"] == "config"
+
+
+def test_activate_failure_keeps_config(client):
+    # unreachable gateway -> activation fails, nothing is overwritten
+    r = client.post("/api/ai/activate", json={"api_key": "sk-x", "base_url": "http://127.0.0.1:9",
+                                             "model": "m", "protocol": "anthropic"})
+    body = r.get_json()
+    assert r.status_code == 400 and body["ok"] is False
+    status = client.get("/api/ai/status").get_json()
+    assert status["ai_active"] is False
+    assert status["settings"]["default_provider"] != "genzshop"
+    assert status["key_configured"] is False  # key not stored on failure
+
+
+def test_activate_never_reports_mock_success(client):
+    # No real key: activation must never claim success from mock output.
+    r = client.post("/api/ai/activate", json={"api_key": "sk-invalid",
+                                             "base_url": "http://127.0.0.1:9",
+                                             "model": "m", "protocol": "anthropic"})
+    assert r.get_json()["ok"] is False
+
+
+def test_disconnect(client):
+    client.post("/api/ai/settings", json={"api_key": "sk-disconnect-9999"})
+    assert client.get("/api/ai/status").get_json()["key_configured"] is True
+    assert client.post("/api/ai/disconnect").get_json()["ok"] is True
+    status = client.get("/api/ai/status").get_json()
+    assert status["key_configured"] is False and status["ai_active"] is False
+
+
+def test_default_provider_used_when_no_preference():
+    m = AIProviderManager(default_provider="mock")
+    m.register(MockProvider())
+    assert m.complete("hello").provider == "mock"
+
+
 def test_usage_unknown_cost_is_null(client):
     # A failed paid-provider attempt records UNKNOWN cost, exposed as null (not fake 0).
     from app.ai.manager import UsageStore

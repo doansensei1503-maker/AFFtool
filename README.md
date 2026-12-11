@@ -19,12 +19,13 @@ py run.py
 ```
 Mở http://127.0.0.1:5000
 
-## Cấu hình AI
-- Mặc định chạy **mock mode** (không cần key, không tốn tiền).
-- GenzShop Gemini: điền `GENZSHOP_API_KEY`, `GENZSHOP_BASE_URL`, `GENZSHOP_MODEL`,
-  đặt `GENZSHOP_API_MODE=live` trong `.env`. Không commit `.env`.
-- Ollama local: cài Ollama + model `qwen3:1.7b`, hệ thống tự fallback sang local khi API lỗi.
-- Có giới hạn ngân sách ngày (`GENZSHOP_DAILY_BUDGET`), retry có backoff, circuit breaker, cache.
+## Cấu hình AI (kích hoạt một bấm)
+- Mở app → **Cài đặt AI** trên sidebar → dán API Key GenzShop → bấm **"Kiểm tra kết nối & Kích hoạt AI"**.
+- Key được mã hóa bằng **Windows DPAPI**, không cần sửa `.env` hay source code.
+- Base URL / Model / Protocol điền sẵn cấu hình GenzShop (`https://1gw.gwai.cloud`, `gemini-3.8-flash`,
+  Anthropic Messages) và có thể chỉnh nếu nhà cung cấp thay đổi.
+- Không có key thì app vẫn chạy đầy đủ chức năng không cần AI (mock AI).
+- Ollama local là tùy chọn. `.env` vẫn được hỗ trợ nhưng không bắt buộc; không commit `.env`.
 
 ## Chrome Extension
 Xem `extension/README.md` (cài unpacked).

@@ -307,6 +307,7 @@ class AIProviderManager:
     min_interval: float = 1.5            # seconds between paid requests
     max_retries: int = 2
     max_concurrent: int = 1
+    default_provider: str | None = None  # used when caller does not prefer one
     usage_store: UsageStore | None = None
     price_per_1k_input: float | None = None   # only if verified
     price_per_1k_output: float | None = None
@@ -385,6 +386,7 @@ class AIProviderManager:
 
     # ---- main entry ----
     def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512) -> AIResult:
+        prefer = prefer or self.default_provider
         key = (prefer, prompt, max_tokens)
         cached = self._cache_get(key)
         if cached:
@@ -467,6 +469,7 @@ class AIProviderManager:
             out.append(h)
         return {
             "providers": out,
+            "default_provider": self.default_provider,
             "cache_size": len(self.cache),
             "budget": {
                 "cost_budget": self.daily_cost_budget,
@@ -482,12 +485,14 @@ def build_manager_from_env(env=None, api_key: str = "", usage_store=None,
                            settings: dict | None = None) -> AIProviderManager:
     env = env or os.environ
     settings = settings or {}
+    default_provider = settings.get("default_provider") or None
     manager = AIProviderManager(
         daily_cost_budget=float(settings.get("daily_cost_budget", env.get("GENZSHOP_DAILY_BUDGET", "1.0"))),
         daily_request_limit=int(settings.get("daily_request_limit", env.get("GENZSHOP_DAILY_REQUEST_LIMIT", "200"))),
         min_interval=float(settings.get("min_interval", "1.5")),
         cache_ttl=float(settings.get("cache_ttl", "300")),
         usage_store=usage_store,
+        default_provider=default_provider,
     )
     manager.register(GenzShopProvider(
         base_url=settings.get("base_url", env.get("GENZSHOP_BASE_URL", "https://1gw.gwai.cloud")),

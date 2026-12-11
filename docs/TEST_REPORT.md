@@ -1,6 +1,23 @@
 # TEST REPORT
 
-**Date:** 2026-12-11 (Directive 004) · **Command:** `py -m pytest tests -q` · **Result:** **29 passed**
+**Date:** 2026-12-12 (Directive 005) · **Command:** `py -m pytest tests -q` · **Result:** **48 passed**
+
+## Nhóm test mới (Directive 005)
+| Test | Kết quả |
+|---|---|
+| activate thiếu key → 400 (config) | ✅ |
+| activate thất bại (gateway không tới được) không ghi đè cấu hình, không lưu key | ✅ |
+| activate không bao giờ báo thành công từ mock | ✅ |
+| disconnect xóa key và bỏ provider mặc định | ✅ |
+| default_provider được dùng khi không truyền prefer | ✅ |
+
+Cùng với các nhóm trước: scoring, profit (chống trùng hoa hồng), importer (dedupe + formula injection),
+local API (Host/Origin/CSRF), DPAPI (roundtrip, từ chối plaintext), AI manager (cache TTL/LRU,
+circuit breaker theo provider, phân loại lỗi, chi phí UNKNOWN), API key không rò rỉ.
+
+## Chưa test
+- Nhánh kích hoạt live thật (cần key hợp lệ và chủ dự án bấm nút – chỉ khi đó mới gọi API trả phí).
+- Chrome Extension trong trình duyệt thật.
 
 ## Phạm vi test (`tests/test_core.py`)
 | Nhóm | Test | Kết quả |

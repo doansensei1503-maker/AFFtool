@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## [0.3.0] – 2026-12-12 (Directive 005)
+### Added
+- Kích hoạt Gemini một bấm: `POST /api/ai/activate` – validate đầu vào → gọi thử tối thiểu (ping, 16 tokens)
+  tới gateway thật → chỉ khi thành công (không phải mock) mới lưu key bằng DPAPI, lưu cấu hình,
+  đặt GenzShop làm provider mặc định và khởi tạo lại AI Manager ngay (không cần restart).
+- `POST /api/ai/disconnect` – xóa key an toàn và bỏ provider mặc định.
+- `/api/ai/status` trả thêm `ai_active`, `last_check`, `last_check_ok`.
+- Manager hỗ trợ `default_provider`: mọi module AI dùng chung một provider mặc định.
+- Giao diện "Cài đặt AI" trong sidebar: nhập key, ẩn/hiện, Base URL, Model, Protocol, nút kích hoạt,
+  test, ngắt kết nối, trạng thái, lịch sử token, hạn mức ngày, lịch sử lỗi, thời điểm kiểm tra gần nhất.
+- Chỉ báo trạng thái AI trên thanh điều hướng ("● Gemini AI – Đã kết nối" / chưa kết nối).
+- Giá trị mặc định điền sẵn: GenzShop Gateway, `https://1gw.gwai.cloud`, `gemini-3.8-flash`,
+  Anthropic Messages (`/v1/messages`), có thể sửa.
+- Không báo thành công nếu chỉ nhận phản hồi mock; lỗi kích hoạt không ghi đè cấu hình đang chạy.
+
 ## [0.2.1] – 2026-12-12 (Directive 004 follow-up)
 ### Fixed (P0)
 - `scoring.py`: input validation (bỏ giá trị ngoài miền, NaN, bool), confidence = độ phủ trọng số ×
