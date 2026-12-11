@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [0.5.3] – 2026-12-12 (Directive 014)
+### Removed
+- **Muse hoàn toàn khỏi AFFtool**: endpoint `/api/products/<id>/muse`, `muse_prompt()`, nút "Tạo Muse Prompt",
+  "Sao chép Muse Prompt", `copyMuse()`, `_lastMuse`, bucket chi phí `muse` trong nghiệp vụ mới.
+- Dữ liệu lịch sử KHÔNG bị xóa: `cost_entries.bucket='muse'` → `content_production` và
+  `content_performance.cost_muse` → `cost_production` qua data-migration có backup (tổng chi phí không đổi).
+  Cột `cost_muse` giữ lại chỉ để đọc dữ liệu cũ.
+### Fixed
+- Performance snapshot: field không gửi **kế thừa** snapshot trước; `0` là giá trị thật; thiếu dữ liệu = NULL
+  (không tự gán 0).
+- Đối soát commission: transaction nguyên tử, chống gửi lặp, dòng cũ `superseded_by=<id>`, history hiển thị cả trước và sau.
+- CSV export theo campaign: chỉ tính doanh thu/chi phí gắn với campaign; phần chưa gán vào một nhóm `unallocated`;
+  chống formula injection; `kind` không hợp lệ → HTTP 400.
+- Cost management: 404 khi PATCH/DELETE id không tồn tại; audit trail `cost_audit` cho mỗi lần sửa/xóa.
+- `content_metrics` không còn cộng trùng chi phí (spend + costs).
+
 ## [0.5.2] – 2026-12-12 (Directive 013)
 ### Security / correctness
 - API từ chối NaN/Infinity/số âm cho mọi trường tiền tệ (`app/validation.py`, HTTP 400).

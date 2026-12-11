@@ -117,22 +117,3 @@ def content_prompt(p: dict) -> str:
         "Không phóng đại. Trả lời bằng tiếng Việt."
     )
 
-
-def muse_prompt(p: dict) -> str:
-    return (
-        "Bạn là chuyên gia viết prompt cho công cụ tạo ảnh/video AI (Muse Studio).\n"
-        f"Dữ liệu sản phẩm:\n{json.dumps(product_context(p), ensure_ascii=False)}\n\n"
-        "Chỉ tạo PROMPT (không gọi API). Trả lời CHỈ bằng JSON hợp lệ:\n"
-        "{\n"
-        '  "image_prompt": "...",\n'
-        '  "video_prompt": "...",\n'
-        '  "negative_prompt": "...",\n'
-        '  "reference_image": "mô tả hình ảnh tham chiếu",\n'
-        '  "camera": {"angle": "...", "movement": "..."},\n'
-        '  "lighting": "...",\n'
-        '  "motion": "...",\n'
-        '  "timeline": [{"sec": 0, "action": "..."}]\n'
-        "}\n"
-        "Quy tắc: ưu tiên video 10 giây, tỷ lệ 9:16. Giữ chính xác hình dáng, màu sắc, bao bì và logo sản phẩm. "
-        "Trả lời bằng tiếng Việt, prompt có thể bằng tiếng Anh."
-    )

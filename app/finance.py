@@ -37,7 +37,7 @@ def product_finance(conn, product_id: int) -> dict:
     # content_performance rows are SNAPSHOTS of one video's current state:
     # for each content item only its LATEST row counts (never SUM of history,
     # which would double-count re-entered cumulative numbers).
-    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g, COALESCE(SUM(p.cost_muse),0) m,
+    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g,
                                   COALESCE(SUM(p.cost_production),0) p, COALESCE(SUM(p.orders),0) o,
                                   COALESCE(SUM(p.clicks),0) c, COALESCE(SUM(p.commission),0) comm,
                                   COALESCE(SUM(p.hours_spent),0) h
@@ -48,7 +48,6 @@ def product_finance(conn, product_id: int) -> dict:
                            (SELECT id FROM content_items WHERE product_id=?)""", (product_id,))[0]
     # Per-video costs are their own rows: add them into their buckets.
     cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
-    cost_map["muse"] = cost_map.get("muse", 0.0) + float(video["m"])
     cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
     ct = cost_totals(cost_map)
 
@@ -82,13 +81,12 @@ def portfolio_finance(conn) -> dict:
     cost_map: dict[str, float] = {}
     for row in manual:
         cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
-    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g, COALESCE(SUM(p.cost_muse),0) m,
+    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g,
                                   COALESCE(SUM(p.cost_production),0) p
                            FROM content_performance p
                            JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
                                  GROUP BY content_item_id) latest ON p.id = latest.mid""")[0]
     cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
-    cost_map["muse"] = cost_map.get("muse", 0.0) + float(video["m"])
     cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
     ct = cost_totals(cost_map)
     return {
@@ -97,6 +95,54 @@ def portfolio_finance(conn) -> dict:
         "profit_before_tax": round(totals["net_confirmed"] - ct["total"], 2),
         "warnings": _warnings(totals),
     }
+
+
+def campaign_finance(conn) -> dict:
+    """Money attributed to campaigns ONLY - never the whole product again.
+
+    A ledger row belongs to a campaign when its experiment belongs to that
+    campaign or the row itself carries campaign_id. Cost entries belong by
+    cost_entries.campaign_id. Anything not attributed is reported once in
+    'unallocated' (both sides); it is never copied into each campaign.
+    """
+    camps = _rows(conn, "SELECT id, name, status, product_id, affiliate_link_id FROM campaigns ORDER BY id")
+    exp_campaign = {r["id"]: r["campaign_id"] for r in
+                    _rows(conn, "SELECT id, campaign_id FROM experiments")}
+    campaign_exps: dict = {}
+    for exp_id, camp_id in exp_campaign.items():
+        if camp_id is not None:
+            campaign_exps.setdefault(camp_id, set()).add(exp_id)
+    ledger = _rows(conn, "SELECT * FROM commission_ledger ORDER BY id")
+    cost_rows = _rows(conn, "SELECT campaign_id, amount FROM cost_entries")
+
+    allocated_ledger: dict = {}
+    unallocated_ledger = []
+    for row in ledger:
+        camp = row.get("campaign_id")
+        if camp is None and row.get("experiment_id") in exp_campaign:
+            camp = exp_campaign[row["experiment_id"]]
+        if camp is None:
+            unallocated_ledger.append(row)
+        else:
+            allocated_ledger.setdefault(camp, []).append(row)
+
+    out = {"campaigns": [], "unallocated": {}}
+    total_cost = 0.0
+    allocated_cost = 0.0
+    for camp in camps:
+        t = commission_totals(allocated_ledger.get(camp["id"], []))
+        costs = round(sum(float(r["amount"] or 0) for r in cost_rows if r["campaign_id"] == camp["id"]), 2)
+        total_cost += costs
+        allocated_cost += costs
+        out["campaigns"].append({**camp, "commission": t, "costs": costs,
+                                 "profit_before_tax": round(t["net_confirmed"] - costs, 2)})
+    un_cost = round(sum(float(r["amount"] or 0) for r in cost_rows if r["campaign_id"] is None), 2)
+    total_cost += un_cost
+    ut = commission_totals(unallocated_ledger)
+    out["unallocated"] = {"commission": ut, "costs": un_cost,
+                          "profit_before_tax": round(ut["net_confirmed"] - un_cost, 2)}
+    out["totals"] = {"allocated_costs": round(allocated_cost, 2), "costs": round(total_cost, 2)}
+    return out
 
 
 def finance_facts(conn, product_id: int) -> dict:

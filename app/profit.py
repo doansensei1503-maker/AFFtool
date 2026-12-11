@@ -83,6 +83,10 @@ def commission_totals(ledger_rows: list) -> dict:
         cid = row.get("commission_id")
         if cid:
             latest[str(cid)] = row  # last row wins (rows are append-only history)
+        elif row.get("superseded_by"):
+            # A legacy row that was reconciled into a commission_id: its money
+            # is already represented by the new identified row - never twice.
+            continue
         else:
             anonymous.append(row)
             totals["missing_id_rows"] += 1
@@ -107,7 +111,7 @@ def commission_totals(ledger_rows: list) -> dict:
     return totals
 
 
-COST_BUCKETS = ("gemini", "muse", "sample_product", "ads", "content_production", "other")
+COST_BUCKETS = ("gemini", "sample_product", "ads", "content_production", "other")
 
 
 def cost_totals(costs: dict | None) -> dict:

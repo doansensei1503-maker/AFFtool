@@ -561,7 +561,7 @@ async function saveProduct(id){
 }
 async function snapshot(id){ await api(`/api/products/${id}/snapshot`, {method:"POST"}); alert("Đã lưu lịch sử giá/doanh số."); }
 
-// ---- AI intelligence panel (Consumer / Content / Muse / Decision) ----
+// ---- AI intelligence panel (Consumer / Content / Decision) ----
 async function openIntel(id){
   const out = $("#intel-out");
   if (!out) return;
@@ -573,12 +573,10 @@ async function openIntel(id){
     <div class="toolbar">
       <button class="btn" onclick="runIntel(${id}, 'consumer')">Phân tích khách hàng</button>
       <button class="btn" onclick="runIntel(${id}, 'content')">Tạo chiến lược nội dung</button>
-      <button class="btn" onclick="runIntel(${id}, 'muse')">Tạo Muse Prompt</button>
       <button class="btn ghost" onclick="runIntel(${id}, 'decision')">AI Decision</button>
       <span class="muted" id="intel-msg"></span>
     </div>
     <div class="toolbar">
-      <button class="btn" onclick="copyMuse()">Sao chép Muse Prompt</button>
       <button class="btn ghost" onclick="saveContentDraft()">Lưu draft nội dung</button>
     </div>
     <div class="row">
@@ -600,18 +598,9 @@ async function runIntel(id, kind){
     msg.textContent = `Xong · model ${r.model} · tokens ${r.input_tokens}/${r.output_tokens} · ${r.data_status}`;
     $("#intel-res").textContent = JSON.stringify(r.data, null, 2);
     if (kind === "content" && r.data) window._lastContent = {id, data: r.data};
-    if (kind === "muse" && r.data) window._lastMuse = {id, data: r.data};
   } else {
     msg.textContent = `Lỗi: ${r.error_class || ""} ${r.error || ""}`;
   }
-}
-
-async function copyMuse(){
-  const m = window._lastMuse;
-  if (!m) return alert("Tạo Muse Prompt trước.");
-  const text = [m.data.video_prompt, m.data.image_prompt, "NEGATIVE: " + (m.data.negative_prompt || "")].join("\n\n");
-  try { await navigator.clipboard.writeText(text); alert("Đã sao chép prompt."); }
-  catch (e) { prompt("Sao chép prompt:", text); }
 }
 
 async function saveContentDraft(){
@@ -754,7 +743,7 @@ const PERF_FIELDS = [["views","Views"],["impressions","Impressions"],["avg_watch
   ["completion_rate","Completion %"],["likes","Likes"],["comments","Comments"],["shares","Shares"],
   ["saves","Saves"],["clicks","Clicks"],["orders","Orders"],["confirmed_orders","Confirmed"],
   ["cancelled_orders","Cancelled"],["commission","Commission"],["cost_gemini","Gemini cost"],
-  ["cost_muse","Muse cost"],["cost_production","Production cost"],["hours_spent","Hours"]];
+  ["cost_production","Production cost"],["hours_spent","Hours"]];
 async function loadPerformance(){
   const id = $("#pf-item").value;
   if (!id) return;
@@ -762,19 +751,30 @@ async function loadPerformance(){
     api(`/api/content-items/${id}/performance`),
     api(`/api/content-items/${id}/metrics`).catch(() => null)]);
   const m = metrics && metrics.metrics;
+  const last = rows[0] || {};
+  // Prefill with the latest snapshot so an update does not silently blank fields.
+  const field = ([k, l]) => {
+    const v = last[k];
+    return `<label class="muted">${l}<br><input id="pf-${k}" type="number" step="any"
+      value="${v == null ? "" : v}" placeholder="${v == null ? "– (chưa có)" : ""}"/></label>`;
+  };
   $("#pf-out").innerHTML = `
-    <div class="toolbar">${PERF_FIELDS.map(([k, l]) => `<label class="muted">${l}<br><input id="pf-${k}" type="number" step="any" placeholder="–"/></label>`).join("")}</div>
+    <p class="muted">Để trống = kế thừa snapshot trước · nhập 0 = giá trị 0 thật · nguồn: ${metrics ? esc(metrics.commission_source || "") : "–"}</p>
+    <div class="toolbar">${PERF_FIELDS.map(field).join("")}</div>
     <button class="btn" onclick="addPerformance(${id})">Lưu snapshot mới</button>
-    ${m ? `<h4>Chỉ số từ snapshot mới nhất</h4><table>
+    ${m ? `<h4>Chỉ số từ snapshot mới nhất (Commission tự báo cáo – chưa đối soát)</h4><table>
       ${[["CTR", m.ctr],["CVR", m.cvr],["EPC", m.epc],["RPM", m.rpm],["ROI", m.roi],["Profit", m.profit],
          ["Profit/giờ", m.profit_per_hour],["Chi phí", m.spend]].map(([k, v]) =>
         `<tr><th>${k}</th><td>${v == null ? "– (thiếu dữ liệu)" : v}</td></tr>`).join("")}
-    </table>` : `<p class="muted">Chưa có snapshot.</p>`}
+    </table>
+    ${(metrics.missing || []).length ? `<p class="muted">Thiếu dữ liệu: ${metrics.missing.join(", ")}</p>` : ""}
+    <p class="muted">Commission trong snapshot KHÔNG được cộng vào doanh thu xác minh – doanh thu xác minh chỉ đến từ ledger đã đối soát.</p>`
+    : `<p class="muted">Chưa có snapshot.</p>`}
     <h4>Lịch sử (${rows.length})</h4>
     <table><thead><tr><th>#</th><th>Ngày</th><th>Views</th><th>Clicks</th><th>Orders</th><th>Commission</th><th>Chi phí</th></tr></thead>
-    <tbody>${rows.map(r => `<tr><td>${r.id}</td><td>${(r.recorded_at || "").slice(0, 16)}</td><td>${r.views}</td>
-      <td>${r.clicks}</td><td>${r.orders}</td><td>${vnd(r.commission)}</td>
-      <td>${vnd((r.cost_gemini || 0) + (r.cost_muse || 0) + (r.cost_production || 0))}</td></tr>`).join("")
+    <tbody>${rows.map(r => `<tr><td>${r.id}</td><td>${(r.recorded_at || "").slice(0, 16)}</td><td>${r.views ?? "–"}</td>
+      <td>${r.clicks ?? "–"}</td><td>${r.orders ?? "–"}</td><td>${vnd(r.commission)}</td>
+      <td>${vnd((r.cost_gemini || 0) + (r.cost_production || 0))}</td></tr>`).join("")
       || `<tr><td colspan="7" class="muted">Chưa có.</td></tr>`}</tbody></table>`;
 }
 async function addPerformance(id){
@@ -782,6 +782,7 @@ async function addPerformance(id){
   PERF_FIELDS.forEach(([k]) => { const v = $(`#pf-${k}`).value; if (v !== "") body[k] = Number(v); });
   const r = await api(`/api/content-items/${id}/performance`, {method:"POST", body: JSON.stringify(body)});
   if (!r.id) alert("Lỗi: " + (r.error || ""));
+  else if ((r.inherited || []).length) alert("Đã lưu. Kế thừa từ snapshot trước: " + r.inherited.join(", "));
   loadPerformance();
 }
 async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }

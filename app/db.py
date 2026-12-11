@@ -16,6 +16,20 @@ MIGRATIONS = (
     ("commission_ledger", "commission_id", "TEXT"),
     ("commission_ledger", "order_id", "TEXT"),
     ("commission_ledger", "transaction_id", "TEXT"),
+    ("commission_ledger", "superseded_by", "TEXT"),
+    ("commission_ledger", "campaign_id", "INTEGER"),
+    ("experiments", "campaign_id", "INTEGER"),
+)
+
+# One-time DATA migrations (idempotent, run after the schema exists, always
+# after a backup). Directive 014: the Muse cost bucket is retired - historical
+# money is MOVED to content_production so the total cost never changes.
+DATA_MIGRATIONS = (
+    ("muse_cost_entries",
+     "UPDATE cost_entries SET bucket='content_production' WHERE bucket='muse'"),
+    ("muse_video_costs",
+     "UPDATE content_performance SET cost_production=COALESCE(cost_production,0)+COALESCE(cost_muse,0), "
+     "cost_muse=0 WHERE COALESCE(cost_muse,0)!=0"),
 )
 
 
@@ -51,6 +65,14 @@ def init_db(path: str) -> None:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        for name, sql in DATA_MIGRATIONS:
+            marker = f"data-migration:{name}"
+            done = conn.execute("SELECT value FROM settings WHERE key=?", (marker,)).fetchone()
+            if done:
+                continue
+            conn.execute(sql)
+            conn.execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?,?,?)",
+                         (marker, "done", time.strftime("%Y-%m-%dT%H:%M:%S")))
         # Index on the identity column (NOT unique: the ledger is append-only
         # history and one commission may have several state rows).
         conn.execute("CREATE INDEX IF NOT EXISTS idx_commission_identity "

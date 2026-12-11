@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE TABLE IF NOT EXISTS experiments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
     name TEXT NOT NULL,
     channel TEXT,
     content_angle TEXT,
@@ -200,7 +201,7 @@ CREATE TABLE IF NOT EXISTS content_performance (
     cancelled_orders INTEGER DEFAULT 0,
     commission REAL DEFAULT 0,
     cost_gemini REAL DEFAULT 0,
-    cost_muse REAL DEFAULT 0,
+    cost_muse REAL DEFAULT 0,   -- LEGACY (Muse removed in Directive 014): migrated to cost_production
     cost_production REAL DEFAULT 0,
     hours_spent REAL DEFAULT 0
 );
@@ -214,6 +215,16 @@ CREATE TABLE IF NOT EXISTS cost_entries (
     amount REAL NOT NULL,
     recorded_at TEXT NOT NULL,
     note TEXT
+);
+
+-- Audit trail for cost edits/deletes (financial rows are never silently lost)
+CREATE TABLE IF NOT EXISTS cost_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cost_id INTEGER,
+    action TEXT NOT NULL,       -- update / delete
+    before_json TEXT,
+    after_json TEXT,
+    recorded_at TEXT NOT NULL
 );
 
 -- Daily Action Center task state (stable task_key across restarts)

@@ -1,6 +1,6 @@
 # PRODUCT STATUS – MÓN ĐÁNG MUA / AFFTOOL
 
-**Version:** v0.5.2 · **Tests:** 101 passed (`py -m pytest tests -q`)
+**Version:** v0.5.3 · **Tests:** 106 passed (`py -m pytest tests -q`)
 
 Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2E · Live verification · Acceptance
 
@@ -11,11 +11,11 @@ Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2
 | Consumer Research | ✅ reviews + CSV | ✅ Reviews page | ✅ | ✅ | ❌ | BLOCKED (AI) | TESTED (analysis mock) |
 | Content Calendar | ✅ | ✅ Operations | ✅ | ✅ | ❌ | – | TESTED |
 | Affiliate Links / Campaigns | ✅ | ✅ Operations | ✅ | ✅ | ❌ | – | TESTED |
-| Performance Center | ✅ | ⚠ API only | ✅ | ✅ | ❌ | – | TESTED |
+| Performance Center | ✅ snapshot inherit | ✅ Performance page | ✅ | ✅ | ❌ | – | TESTED |
 | Daily Action Center V3 | ✅ persisted tasks | ✅ Actions page | ✅ | ✅ | ❌ | – | TESTED |
 | AI Decision Engine V2 | ✅ financial facts | ✅ AI panel | ✅ | ✅ | ❌ | BLOCKED | IN PROGRESS |
 | Content Studio V2 | ⚠ | ⚠ | – | – | ❌ | BLOCKED | IN PROGRESS |
-| Muse Prompt Studio V2 | ⚠ | ⚠ | – | – | ❌ | BLOCKED | IN PROGRESS |
+| Muse Prompt Studio V2 | REMOVED (Directive 014) | – | – | – | – | – | – |
 | Viral Intelligence | ❌ | ❌ | – | – | ❌ | – | NOT STARTED |
 | Chrome Extension | ✅ (existing) | ✅ (existing) | – | – | ❌ | – | BLOCKED |
 

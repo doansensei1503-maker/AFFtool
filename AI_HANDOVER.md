@@ -46,6 +46,7 @@ docs/                  research & design documents
 - Security audit repo (không có credential trong working tree/history).
 - Market/consumer/competitor/platform/growth research: **đợt 1 có dẫn chứng** (Metric 2025, TikTok/Meta/YouTube docs, báo cáo affiliate VN); dữ liệu ngành chi tiết còn thiếu.
 - Directive 004: Muse API OUT OF SCOPE; TikTok Shop/Shopee API ngoài phạm vi hiện tại.
+- Directive 014: Muse đã bị LOẠI BỎ HOÀN TOÀN khỏi AFFtool (endpoint, prompt, UI, cost bucket mới).
 
 ## 7. Tính năng đã hoàn thành
 Product CRUD, CSV import/export, compare, watchlist; scoring + classification + compliance gate;

@@ -6,7 +6,7 @@
 | 2 | Product Hunter V2 (backend + filter UI + edit) | TESTED |
 | 3 | Consumer Research (review store, CSV, evidence levels) | TESTED (analysis mock) |
 | 4 | Content Intelligence V2 | IN PROGRESS |
-| 5 | Muse Prompt Studio V2 | IMPLEMENTED (Gemini BLOCKED) |
+| 5 | Muse Prompt Studio V2 | REMOVED (Directive 014 – chủ dự án loại bỏ Muse) |
 | 6 | Viral Intelligence MVP | NOT STARTED || 7 | Affiliate & Content Management | TESTED |
 | 8 | Performance & Profit Tracking | TESTED |
 | 9 | AI Decision Engine V2 (shared Financial Service) | TESTED |
@@ -16,6 +16,7 @@
 | 13 | Browser E2E for UI | BLOCKED (không có môi trường) |
 | 14 | Acceptance workflow | IN PROGRESS (live BLOCKED) |
 | 15 | Directive 013 – Financial integrity & stabilization | TESTED (v0.5.2) |
+| 16 | Directive 014 – Muse removal & finance hardening | TESTED (v0.5.3) |
 
 Ghi chú: trạng thái chỉ chuyển ACCEPTED khi chức năng hoạt động đúng mục tiêu nghiệp vụ
 và có bằng chứng (test + nghiệm thu live hoặc lý do BLOCKED hợp lệ).

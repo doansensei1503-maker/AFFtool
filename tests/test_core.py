@@ -391,12 +391,19 @@ def test_consumer_analysis_with_mock_ai(client, product_payload):
     assert saved[0]["data_status"] == "ai_hypothesis"
 
 
-def test_content_and_muse_analysis(client, product_payload):
+def test_content_analysis(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
     c = client.post(f"/api/products/{pid}/content").get_json()
     assert c["ok"] and "hooks" in c["data"]
-    m = client.post(f"/api/products/{pid}/muse").get_json()
-    assert m["ok"] and "video_prompt" in m["data"]
+
+
+def test_muse_endpoint_removed(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.post(f"/api/products/{pid}/muse").status_code in (404, 405)
+    import app.intelligence as intel
+    assert not hasattr(intel, "muse_prompt")
+    from app.profit import COST_BUCKETS
+    assert "muse" not in COST_BUCKETS
 
 
 def test_decision_keeps_code_facts(client, product_payload):
@@ -475,13 +482,13 @@ def test_non_finite_money_is_rejected():
                            {"commission_id": "B", "state": "paid", "amount": float("inf")},
                            {"commission_id": "C", "state": "paid", "amount": -50}])
     assert t["net_confirmed"] == 0.0
-    assert cost_totals({"muse": float("nan"), "ads": -1})["total"] == 0.0
+    assert cost_totals({"ads": float("nan"), "other": -1})["total"] == 0.0
 
 
 def test_cost_buckets():
     from app.profit import cost_totals
-    c = cost_totals({"gemini": 10, "muse": 5, "unknown_bucket": 2})
-    assert c["gemini"] == 10 and c["muse"] == 5 and c["other"] == 2 and c["total"] == 17
+    c = cost_totals({"gemini": 10, "content_production": 5, "unknown_bucket": 2})
+    assert c["gemini"] == 10 and c["content_production"] == 5 and c["other"] == 2 and c["total"] == 17
 
 
 def test_score_rejects_nan_and_infinity():
@@ -582,32 +589,115 @@ def test_finance_center_ledger_reconcile_and_export(client, product_payload):
                          json={"state": "paid", "amount": 70_000}).get_json()["id"]
     client.post(f"/api/experiments/{eid}/commissions",
                 json={"commission_id": "OK1", "state": "paid", "amount": 500_000})
-    listed = client.get("/api/commissions").get_json()
-    assert {r["commission_id"] for r in listed} == {None, "OK1"}
-    assert client.get("/api/commissions?state=paid").get_json()
+    before = client.get(f"/api/products/{pid}/profit").get_json()
+    assert before["commission"]["verified_confirmed"] == 500_000
+    assert before["commission"]["unreconciled_amount"] == 70_000
+    assert before["commission"]["missing_id_rows"] == 1
     # reconcile legacy row with a REAL user-supplied id (no invented id)
     assert client.post("/api/commissions/reconcile",
                        json={"ledger_id": legacy, "commission_id": "REAL-9"}).status_code == 201
+    # duplicate request -> 409, nothing created twice
     assert client.post("/api/commissions/reconcile",
                        json={"ledger_id": legacy, "commission_id": "X"}).status_code == 409
+    after = client.get(f"/api/products/{pid}/profit").get_json()
+    # the reconciled money is now counted ONCE as verified revenue
+    assert after["commission"]["verified_confirmed"] == 570_000
+    assert after["commission"]["unreconciled_amount"] == 0
+    assert after["commission"]["missing_id_rows"] == 0
+    # history shows both the old (superseded) and the new row
     hist = client.get("/api/commissions/REAL-9/history").get_json()
-    assert len(hist) == 1
-    old = [r for r in client.get("/api/commissions").get_json() if r["id"] == legacy][0]
-    assert "reconciled" in (old["note"] or "")  # legacy row preserved
+    assert len(hist) == 2 and hist[0]["id"] == legacy and hist[0]["superseded_by"] == "REAL-9"
+    # the reconciled legacy row no longer appears in the pending list
+    listed = client.get("/api/commissions").get_json()
+    assert legacy not in [r["id"] for r in listed if not r["commission_id"]]
     csv_text = client.get("/api/finance/export.csv?kind=summary").get_data(as_text=True)
-    assert "profit_before_tax" in csv_text
+    assert "profit_before_tax" in csv_text and "missing_id_rows" in csv_text
     assert client.get("/api/finance/export.csv").status_code == 200
-    assert client.get("/api/finance/export.csv?kind=campaigns").status_code == 200
+    assert client.get("/api/finance/export.csv?kind=bogus").status_code == 400
 
 
-def test_costs_crud(client, product_payload):
+def test_campaign_export_attributes_money_once(client, product_payload):
+    payload = {**product_payload, "permission_status": "granted"}
+    pid = client.post("/api/products", json=payload).get_json()["id"]
+    camps = [client.post("/api/campaigns", json={"name": f"C{i}", "product_id": pid}).get_json()["id"]
+             for i in range(3)]
+    eids = [client.post("/api/experiments", json={"product_id": pid, "name": f"E{i}",
+                                                  "campaign_id": c}).get_json()["id"]
+            for i, c in enumerate(camps)]
+    for i, eid in enumerate(eids):
+        client.post(f"/api/experiments/{eid}/commissions",
+                    json={"commission_id": f"CC{i}", "state": "paid", "amount": 100_000})
+    # one commission with no campaign at all
+    eid_free = client.post("/api/experiments", json={"product_id": pid, "name": "free"}).get_json()["id"]
+    client.post(f"/api/experiments/{eid_free}/commissions",
+                json={"commission_id": "FREE", "state": "paid", "amount": 50_000})
+    for c in camps:
+        client.post(f"/api/products/{pid}/costs", json={"bucket": "ads", "amount": 10_000,
+                                                         "campaign_id": c})
+    text = client.get("/api/finance/export.csv?kind=campaigns").get_data(as_text=True)
+    import csv as _csv
+    import io
+    rows = list(_csv.DictReader(io.StringIO(text)))
+    camp_rows = [r for r in rows if r["row"] == "campaign"]
+    un = [r for r in rows if r["row"] == "unallocated"][0]
+    assert len(camp_rows) == 3
+    assert sum(float(r["verified_commission"]) for r in camp_rows) == 300_000
+    assert all(float(r["verified_commission"]) == 100_000 for r in camp_rows)  # no duplication
+    assert sum(float(r["costs"]) for r in camp_rows) == 30_000
+    assert float(un["verified_commission"]) == 50_000
+    # the export never counts the same money twice
+    portfolio = client.get("/api/finance/export.csv?kind=summary").get_data(as_text=True)
+    assert "350000" in portfolio
+
+
+def test_campaign_csv_blocks_formula_injection(client, product_payload):
+    payload = {**product_payload, "permission_status": "granted"}
+    pid = client.post("/api/products", json=payload).get_json()["id"]
+    client.post("/api/campaigns", json={"name": "=HYPERLINK(\"http://x\")", "product_id": pid})
+    text = client.get("/api/finance/export.csv?kind=campaigns").get_data(as_text=True)
+    assert "'=HYPERLINK" in text and "\n=HYPERLINK" not in text.replace("\r", "")
+
+
+def test_cost_crud_audit_trail(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
-    cid = client.post(f"/api/products/{pid}/costs", json={"bucket": "muse", "amount": 100}).get_json()["id"]
+    cid = client.post(f"/api/products/{pid}/costs", json={"bucket": "ads", "amount": 100}).get_json()["id"]
     assert client.patch(f"/api/costs/{cid}", json={"amount": 250}).get_json()["amount"] == 250
     assert client.patch(f"/api/costs/{cid}", json={"amount": "NaN"}).status_code == 400
-    assert len(client.get(f"/api/products/{pid}/costs?bucket=muse").get_json()) == 1
+    assert client.patch(f"/api/costs/{cid}", json={"bucket": "bogus"}).status_code == 400
+    assert client.patch("/api/costs/99999", json={"amount": 1}).status_code == 404
+    assert len(client.get(f"/api/products/{pid}/costs?bucket=ads").get_json()) == 1
     assert client.delete(f"/api/costs/{cid}").status_code == 200
+    assert client.delete(f"/api/costs/{cid}").status_code == 404
+    audit = client.get(f"/api/costs/{cid}/audit").get_json()
+    assert [a["action"] for a in audit] == ["update", "delete"]
     assert client.get(f"/api/products/{pid}/costs").get_json() == []
+
+
+def test_muse_costs_are_migrated_without_changing_totals(tmp_path):
+    """Historical Muse money is MOVED to content_production - total unchanged."""
+    import sqlite3
+    from app import db
+    path = str(tmp_path / "old.db")
+    db.init_db(path)
+    conn = sqlite3.connect(path)
+    conn.execute("INSERT INTO products (name, source, data_status, collected_at, last_updated) "
+                 "VALUES ('P','csv','manual','x','x')")
+    conn.execute("INSERT INTO cost_entries (product_id, bucket, amount, recorded_at) VALUES (1,'muse',700,'x')")
+    conn.execute("INSERT INTO content_items (product_id, platform, created_at, updated_at) "
+                 "VALUES (1,'tiktok','x','x')")
+    conn.execute("INSERT INTO content_performance (content_item_id, recorded_at, cost_muse, cost_production) "
+                 "VALUES (1,'x',300,200)")
+    conn.execute("DELETE FROM settings WHERE key='data-migration:muse_cost_entries'")
+    conn.execute("DELETE FROM settings WHERE key='data-migration:muse_video_costs'")
+    conn.commit()
+    conn.close()
+    db.init_db(path)  # runs the data migration again (with backup)
+    conn = sqlite3.connect(path)
+    buckets = dict(conn.execute("SELECT bucket, amount FROM cost_entries").fetchall())
+    assert buckets.get("muse") is None and buckets["content_production"] == 700
+    row = conn.execute("SELECT cost_muse, cost_production FROM content_performance").fetchone()
+    assert row == (0, 500)  # 200 + 300, nothing lost
+    conn.close()
 
 
 def test_operations_crud(client, product_payload):
@@ -695,10 +785,36 @@ def test_unreconciled_commission_separated_from_verified(client, product_payload
 def test_video_cost_snapshot_not_summed(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
     cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
-    client.post(f"/api/content-items/{cid}/performance", json={"cost_muse": 1000, "views": 100})
-    client.post(f"/api/content-items/{cid}/performance", json={"cost_muse": 1500, "views": 200})
+    client.post(f"/api/content-items/{cid}/performance", json={"cost_production": 1000, "views": 100})
+    client.post(f"/api/content-items/{cid}/performance", json={"cost_production": 1500, "views": 200})
     p = client.get(f"/api/products/{pid}/profit").get_json()
-    assert p["costs"]["muse"] == 1500  # latest snapshot only, not 2500
+    assert p["costs"]["content_production"] == 1500  # latest snapshot only, not 2500
+
+
+def test_performance_snapshot_inherits_and_distinguishes_zero(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
+    # 1. first snapshot without cost -> unknown (NULL), never a fake 0
+    first = client.post(f"/api/content-items/{cid}/performance", json={"views": 100}).get_json()
+    rows = client.get(f"/api/content-items/{cid}/performance").get_json()
+    assert rows[0]["cost_gemini"] is None and rows[0]["commission"] is None
+    assert "cost_gemini" in first["inherited"]
+    # 2. next snapshot only updates views -> cost stays unknown (inherited, not 0)
+    client.post(f"/api/content-items/{cid}/performance", json={"views": 200})
+    rows = client.get(f"/api/content-items/{cid}/performance").get_json()
+    assert rows[0]["views"] == 200 and rows[0]["cost_gemini"] is None
+    # 3. explicit cost 0 is a real 0, not "missing"
+    client.post(f"/api/content-items/{cid}/performance", json={"cost_gemini": 0})
+    rows = client.get(f"/api/content-items/{cid}/performance").get_json()
+    assert rows[0]["cost_gemini"] == 0 and rows[0]["views"] == 200  # views inherited
+    # 4. commission update is kept, other fields inherit
+    client.post(f"/api/content-items/{cid}/performance", json={"commission": 50_000})
+    rows = client.get(f"/api/content-items/{cid}/performance").get_json()
+    assert rows[0]["commission"] == 50_000 and rows[0]["cost_gemini"] == 0
+    # 5. invalid values are still rejected
+    assert client.post(f"/api/content-items/{cid}/performance",
+                       json={"cost_gemini": "NaN"}).status_code == 400
+    assert client.post("/api/content-items/99999/performance", json={"views": 1}).status_code == 404
 
 
 def test_content_item_status_machine(client, product_payload):
@@ -716,15 +832,16 @@ def test_performance_metrics_and_costs(client, product_payload):
     cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
     client.post(f"/api/content-items/{cid}/performance",
                 json={"views": 10000, "clicks": 500, "orders": 12, "commission": 300000,
-                      "impressions": 50000, "cost_gemini": 5000, "cost_muse": 2000, "hours_spent": 3})
+                      "impressions": 50000, "cost_gemini": 5000, "cost_production": 2000, "hours_spent": 3})
     m = client.get(f"/api/content-items/{cid}/metrics").get_json()["metrics"]
     assert m["ctr"] == 0.01 and m["orders"] == 12
     assert m["profit"] == 300000 - 7000 and m["profit_per_hour"] is not None
     assert client.post(f"/api/products/{pid}/costs", json={"bucket": "bogus", "amount": 1}).status_code == 400
-    assert client.post(f"/api/products/{pid}/costs", json={"bucket": "muse", "amount": 1000}).status_code == 201
+    assert client.post(f"/api/products/{pid}/costs", json={"bucket": "muse", "amount": 1000}).status_code == 400
+    assert client.post(f"/api/products/{pid}/costs", json={"bucket": "content_production", "amount": 1000}).status_code == 201
     p = client.get(f"/api/products/{pid}/profit").get_json()
-    # manual 1000 + per-video muse 2000 = 3000 (two distinct real cost rows)
-    assert p["costs"]["muse"] == 3000
+    # manual 1000 + per-video 2000 = 3000 (two distinct real cost rows, same bucket)
+    assert p["costs"]["content_production"] == 3000
 
 
 def test_commission_reconciliation(client, product_payload):

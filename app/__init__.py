@@ -258,10 +258,10 @@ def create_app(config: dict | None = None) -> Flask:
         except InvalidNumber as exc:
             return jsonify(error=str(exc)), 400
         eid = db.execute(conn(), """INSERT INTO experiments
-            (product_id, name, channel, content_angle, clicks, orders, commission_earned,
+            (product_id, campaign_id, name, channel, content_angle, clicks, orders, commission_earned,
              hours_spent, status, started_at, notes)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (
-            data.get("product_id"), data["name"], data.get("channel"),
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            data.get("product_id"), data.get("campaign_id"), data["name"], data.get("channel"),
             data.get("content_angle"), clicks, orders,
             earned, hours,
             data.get("status", "running"), _now(), data.get("notes")))
@@ -792,11 +792,6 @@ def create_app(config: dict | None = None) -> Flask:
         from app.intelligence import content_prompt
         return _run_analysis(pid, "content", content_prompt)
 
-    @app.post("/api/products/<int:pid>/muse")
-    def muse_analysis(pid):
-        from app.intelligence import muse_prompt
-        return _run_analysis(pid, "muse", muse_prompt)
-
     @app.get("/api/products/<int:pid>/analyses")
     def product_analyses(pid):
         rows = db.query(conn(), """SELECT id, kind, model, content, data_status, created_at
@@ -1078,32 +1073,46 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Performance & profit ----------
     @app.post("/api/content-items/<int:cid>/performance")
     def add_performance(cid):
+        """New snapshot row. Fields NOT sent inherit the latest snapshot;
+        an explicit 0 is stored as 0; null/"" means 'unknown' and inherits
+        too (we never turn missing data into a real 0)."""
         data = request.get_json(silent=True) or {}
         from app.validation import InvalidNumber, parse_count, parse_money
+        # cost_muse is a LEGACY column (Directive 014): its historical values
+        # were migrated into cost_production. It is no longer a business bucket.
         money = {"commission", "cost_gemini", "cost_muse", "cost_production"}
         counts = {"views", "impressions", "likes", "comments", "shares", "saves", "clicks",
                   "orders", "confirmed_orders", "cancelled_orders"}
         cols = ("views impressions avg_watch_time completion_rate likes comments shares saves "
                 "clicks orders confirmed_orders cancelled_orders commission cost_gemini cost_muse "
                 "cost_production hours_spent").split()
-        values = []
+        if not db.query(conn(), "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="content item not found"), 404
+        prev = db.query(conn(), "SELECT * FROM content_performance WHERE content_item_id=? "
+                                "ORDER BY id DESC LIMIT 1", (cid,))
+        prev = prev[0] if prev else {}
+        values, sent = [], {}
         try:
             for c in cols:
-                raw = data.get(c)
-                if raw in (None, ""):
-                    values.append(0)  # not provided is fine for a first record
-                elif c in money:
-                    values.append(parse_money(raw, c))
-                elif c in counts:
-                    values.append(parse_count(raw, c))
+                if c in data and data[c] is not None and data[c] != "":
+                    raw = data[c]
+                    if c in money:
+                        v = parse_money(raw, c)
+                    elif c in counts:
+                        v = parse_count(raw, c)
+                    else:
+                        v = parse_money(raw, c)  # rates, watch time, hours
+                    sent[c] = v
                 else:
-                    values.append(parse_money(raw, c))  # rates, watch time, hours
+                    # inherit the previous snapshot; first snapshot -> NULL (unknown)
+                    v = prev.get(c) if prev else None
+                values.append(v)
         except InvalidNumber as exc:
             return jsonify(error=str(exc)), 400
         per_id = db.execute(conn(), f"""INSERT INTO content_performance (content_item_id, recorded_at,
             {', '.join(cols)}) VALUES (?,?,{', '.join('?' for _ in cols)})""",
             (cid, _now(), *values))
-        return jsonify(id=per_id), 201
+        return jsonify(id=per_id, inherited=[c for c in cols if c not in sent]), 201
 
     @app.get("/api/content-items/<int:cid>/performance")
     def list_performance(cid):
@@ -1118,12 +1127,17 @@ def create_app(config: dict | None = None) -> Flask:
         if not rows:
             return jsonify(error="no performance data"), 404
         r = rows[0]
-        m = metrics(clicks=r["clicks"], orders=r["orders"], commission_confirmed=r["commission"],
+        commission = float(r["commission"] or 0)
+        m = metrics(clicks=r["clicks"], orders=r["orders"], commission_confirmed=commission,
                     spend=0, hours=r["hours_spent"], impressions=r["impressions"],
                     revenue_views=r["views"],
-                    costs={"gemini": r["cost_gemini"], "muse": r["cost_muse"],
-                           "content_production": r["cost_production"]})
-        return jsonify(metrics=m, raw=r)
+                    costs={"gemini": r["cost_gemini"], "content_production": r["cost_production"]})
+        # Snapshot commission is SELF-REPORTED - it is never verified ledger revenue.
+        return jsonify(metrics=m, raw=r,
+                       commission_source="performance_snapshot (chưa đối soát – không phải doanh thu xác minh)",
+                       missing=[c for c in ("views", "impressions", "clicks", "orders", "commission",
+                                            "cost_gemini", "cost_production")
+                               if r.get(c) is None])
 
     @app.post("/api/products/<int:pid>/costs")
     def add_cost(pid):
@@ -1156,8 +1170,13 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.patch("/api/costs/<int:cid>")
     def update_cost(cid):
+        import json as _json
         from app.profit import COST_BUCKETS
         from app.validation import InvalidNumber, parse_money
+        rows = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        before = rows[0]
         data = request.get_json(silent=True) or {}
         fields = {}
         if data.get("bucket") is not None:
@@ -1169,25 +1188,46 @@ def create_app(config: dict | None = None) -> Flask:
                 fields["amount"] = parse_money(data["amount"], "amount")
             except InvalidNumber as exc:
                 return jsonify(error=str(exc)), 400
-        for k in ("note",):
-            if data.get(k) is not None:
-                fields[k] = data[k]
+        if data.get("note") is not None:
+            if not isinstance(data["note"], str) or len(data["note"]) > 1000:
+                return jsonify(error="note must be a string (max 1000 chars)"), 400
+            fields["note"] = data["note"]
         if not fields:
             return jsonify(error="no fields"), 400
         sets = ", ".join(f"{k}=?" for k in fields)
         db.execute(conn(), f"UPDATE cost_entries SET {sets} WHERE id=?", [*fields.values(), cid])
-        rows = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))
-        return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
+        after = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))[0]
+        db.execute(conn(), """INSERT INTO cost_audit (cost_id, action, before_json, after_json, recorded_at)
+            VALUES (?,?,?,?,?)""", (cid, "update", _json.dumps(before), _json.dumps(after), _now()))
+        return jsonify(after)
+
+    @app.get("/api/costs/<int:cid>/audit")
+    def cost_audit(cid):
+        return jsonify(db.query(conn(), "SELECT * FROM cost_audit WHERE cost_id=? ORDER BY id", (cid,)))
 
     @app.delete("/api/costs/<int:cid>")
     def delete_cost(cid):
-        db.execute(conn(), "DELETE FROM cost_entries WHERE id=?", (cid,))
-        return jsonify(ok=True)
+        import json as _json
+        rows = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        before = rows[0]
+        c = conn()
+        try:
+            with c:  # atomic: the audit row and the delete succeed or fail together
+                c.execute("DELETE FROM cost_entries WHERE id=?", (cid,))
+                c.execute("""INSERT INTO cost_audit (cost_id, action, before_json, after_json,
+                             recorded_at) VALUES (?,?,?,?,?)""",
+                          (cid, "delete", _json.dumps(before), None, _now()))
+        except Exception:
+            return jsonify(error="delete failed, nothing changed"), 500
+        return jsonify(ok=True, audit="delete recorded")
 
     # ---------- Commission ledger (Finance Center) ----------
     @app.get("/api/commissions")
     def list_commissions():
-        """Current state per commission_id (latest row), legacy rows flagged."""
+        """Current state per commission_id (latest row); legacy rows that were
+        already reconciled (superseded_by set) are excluded from the pending list."""
         args = request.args
         rows = db.query(conn(), """SELECT l.*, e.product_id, e.name AS experiment_name,
                                           p.name AS product_name, p.platform
@@ -1200,7 +1240,7 @@ def create_app(config: dict | None = None) -> Flask:
             if r["commission_id"]:
                 latest[r["commission_id"]] = r
         current = list(latest.values())
-        legacy = [r for r in rows if not r["commission_id"]]
+        legacy = [r for r in rows if not r["commission_id"] and not r["superseded_by"]]
         out = current + legacy
         if args.get("state"):
             out = [r for r in out if r["state"] == args["state"]]
@@ -1217,8 +1257,9 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/commissions/<commission_id>/history")
     def commission_history(commission_id):
-        rows = db.query(conn(), "SELECT * FROM commission_ledger WHERE commission_id=? ORDER BY id",
-                        (commission_id,))
+        """Full history for a commission id, INCLUDING rows reconciled into it."""
+        rows = db.query(conn(), """SELECT * FROM commission_ledger WHERE commission_id=?
+                                   OR superseded_by=? ORDER BY id""", (commission_id, commission_id))
         return jsonify(rows) if rows else (jsonify(error="not found"), 404)
 
     @app.post("/api/commissions/reconcile")
@@ -1226,8 +1267,8 @@ def create_app(config: dict | None = None) -> Flask:
         """Attach a stable commission_id to a legacy row - append-only audit.
 
         We never invent an id: the USER supplies the real platform id. The old
-        row is kept; a new row with the same state/amount and the id is added,
-        and the legacy row is marked by a note (never deleted).
+        row is kept and marked superseded_by=<id>; a new row with the same
+        state/amount and the id is added. Both happen in ONE transaction.
         """
         data = request.get_json(silent=True) or {}
         try:
@@ -1239,52 +1280,77 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(error="commission_id (from the platform) required"), 400
         if len(cid) > 200:
             return jsonify(error="commission_id too long"), 400
-        rows = db.query(conn(), "SELECT * FROM commission_ledger WHERE id=?", (ledger_id,))
-        if not rows:
-            return jsonify(error="not found"), 404
-        row = rows[0]
-        if row["commission_id"]:
-            return jsonify(error="row already has a commission_id"), 409
-        if "[reconciled ->" in (row["note"] or ""):
-            return jsonify(error="row already reconciled"), 409
-        existing = db.query(conn(), "SELECT id FROM commission_ledger WHERE commission_id=?", (cid,))
-        if existing:
-            return jsonify(error="commission_id already used"), 409
-        new_id = db.execute(conn(), """INSERT INTO commission_ledger (experiment_id, commission_id,
-            order_id, transaction_id, state, amount, recorded_at, note)
-            VALUES (?,?,?,?,?,?,?,?)""",
-            (row["experiment_id"], cid, row["order_id"], row["transaction_id"], row["state"],
-             row["amount"], _now(), f"reconciled from ledger #{ledger_id}"))
-        db.execute(conn(), "UPDATE commission_ledger SET note=COALESCE(note,'') || ? WHERE id=?",
-                   (f" [reconciled -> {cid}]", ledger_id))
+        c = conn()
+        try:
+            with c:  # atomic: check + insert + mark, or nothing at all
+                row = c.execute("SELECT * FROM commission_ledger WHERE id=?", (ledger_id,)).fetchone()
+                if not row:
+                    return jsonify(error="not found"), 404
+                row = dict(row)
+                if row["commission_id"]:
+                    return jsonify(error="row already has a commission_id"), 409
+                if row["superseded_by"]:
+                    return jsonify(error="row already reconciled", commission_id=row["superseded_by"]), 409
+                if c.execute("SELECT id FROM commission_ledger WHERE commission_id=?",
+                             (cid,)).fetchone():
+                    return jsonify(error="commission_id already used"), 409
+                cur = c.execute("""INSERT INTO commission_ledger (experiment_id, campaign_id,
+                    commission_id, order_id, transaction_id, state, amount, recorded_at, note)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (row["experiment_id"], row.get("campaign_id"), cid, row["order_id"],
+                     row["transaction_id"], row["state"], row["amount"], _now(),
+                     f"reconciled from ledger #{ledger_id}"))
+                new_id = cur.lastrowid
+                c.execute("""UPDATE commission_ledger SET superseded_by=?,
+                             note=COALESCE(note,'') || ? WHERE id=?""",
+                          (cid, f" [reconciled -> {cid}]", ledger_id))
+        except Exception:
+            return jsonify(error="reconcile failed, nothing changed"), 500
         return jsonify(id=new_id, reconciled_from=ledger_id, commission_id=cid), 201
 
     # ---------- Finance exports ----------
+    def _csv_safe(value):
+        """Prevent CSV/formula injection: text starting with = + - @ (or tab/CR)
+        is prefixed with an apostrophe so a spreadsheet treats it as text."""
+        if isinstance(value, str) and value and value[0] in "=+-@\t\r":
+            return "'" + value
+        return value
+
     @app.get("/api/finance/export.csv")
     def finance_export():
-        """CSV export: per-product report (default), per-campaign or summary."""
+        """CSV export: per-product (default), per-campaign or summary."""
         import csv as _csv
         import io
-        from app.finance import portfolio_finance, product_finance
+        from app.finance import campaign_finance, portfolio_finance, product_finance
         kind = request.args.get("kind", "products")
+        if kind not in ("products", "campaigns", "summary"):
+            return jsonify(error="kind must be products, campaigns or summary"), 400
         buf = io.StringIO()
         w = _csv.writer(buf)
         c = conn()
         if kind == "campaigns":
-            w.writerow(["campaign_id", "name", "status", "product_id", "affiliate_link_id",
-                        "confirmed_commission", "costs", "profit_before_tax"])
-            for camp in db.query(c, "SELECT * FROM campaigns ORDER BY id"):
-                f = product_finance(c, camp["product_id"]) if camp["product_id"] else None
-                cc = f["commission"]["net_confirmed"] if f else 0
-                cost = f["costs"]["total"] if f else 0
-                w.writerow([camp["id"], camp["name"], camp["status"], camp["product_id"],
-                            camp["affiliate_link_id"], cc, cost, round(cc - cost, 2)])
+            cf = campaign_finance(c)
+            w.writerow(["row", "campaign_id", "name", "status", "product_id", "affiliate_link_id",
+                        "verified_commission", "pending_commission", "unreconciled_commission",
+                        "costs", "profit_before_tax"])
+            for camp in cf["campaigns"]:
+                t = camp["commission"]
+                w.writerow(["campaign", camp["id"], _csv_safe(camp["name"]), camp["status"],
+                            camp["product_id"], camp["affiliate_link_id"], t["net_confirmed"],
+                            t["forecast_total"], t["unreconciled_amount"], camp["costs"],
+                            camp["profit_before_tax"]])
+            u = cf["unallocated"]
+            w.writerow(["unallocated", "", "Chưa gán chiến dịch", "", "", "",
+                        u["commission"]["net_confirmed"], u["commission"]["forecast_total"],
+                        u["commission"]["unreconciled_amount"], u["costs"],
+                        u["profit_before_tax"]])
         elif kind == "summary":
             f = portfolio_finance(c)
             w.writerow(["metric", "value"])
             for k, v in (("verified_commission", f["commission"]["net_confirmed"]),
                          ("pending_commission", f["commission"]["forecast_total"]),
                          ("unreconciled_commission", f["commission"]["unreconciled_amount"]),
+                         ("missing_id_rows", f["commission"]["missing_id_rows"]),
                          ("refunded", f["commission"]["refunded"]),
                          ("cancelled", f["commission"]["cancelled"]),
                          ("costs_total", f["costs"]["total"]),
@@ -1295,7 +1361,7 @@ def create_app(config: dict | None = None) -> Flask:
                         "pending_commission", "unreconciled_commission", "costs", "profit_before_tax"])
             for p in db.query(c, "SELECT id, name, platform, permission_status FROM products ORDER BY id"):
                 f = product_finance(c, p["id"])
-                w.writerow([p["id"], p["name"], p["platform"], p["permission_status"],
+                w.writerow([p["id"], _csv_safe(p["name"]), p["platform"], p["permission_status"],
                             f["commission"]["net_confirmed"], f["commission"]["forecast_total"],
                             f["commission"]["unreconciled_amount"], f["costs"]["total"],
                             f["profit_before_tax"]])
@@ -1447,7 +1513,7 @@ def create_app(config: dict | None = None) -> Flask:
                     classify(s["score"], s["confidence"], s["components"]) == "high_opportunity":
                 task(f"promote:{p['id']}", f"Ưu tiên quảng bá: {p['name']}", "cao",
                      "Điểm cao + quyền quảng bá đã xác minh", p["id"], 45,
-                     "Tạo chiến lược nội dung & Muse prompt", screen="content")
+                     "Tạo chiến lược nội dung", screen="content")
 
         for row in db.query(c, "SELECT id, title FROM content_drafts WHERE status='draft' ORDER BY id DESC LIMIT 5"):
             task(f"draft:{row['id']}", f"Duyệt kịch bản: {row['title'] or 'draft #' + str(row['id'])}",
