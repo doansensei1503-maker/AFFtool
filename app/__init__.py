@@ -1142,6 +1142,167 @@ def create_app(config: dict | None = None) -> Flask:
             (pid, data.get("campaign_id"), bucket, amount, _now(), data.get("note")))
         return jsonify(id=cid), 201
 
+    @app.get("/api/products/<int:pid>/costs")
+    def list_costs(pid):
+        args = request.args
+        sql, params = "SELECT * FROM cost_entries WHERE product_id=?", [pid]
+        if args.get("bucket"):
+            sql += " AND bucket=?"
+            params.append(args["bucket"])
+        if args.get("since"):
+            sql += " AND recorded_at>=?"
+            params.append(args["since"])
+        return jsonify(db.query(conn(), sql + " ORDER BY id DESC", params))
+
+    @app.patch("/api/costs/<int:cid>")
+    def update_cost(cid):
+        from app.profit import COST_BUCKETS
+        from app.validation import InvalidNumber, parse_money
+        data = request.get_json(silent=True) or {}
+        fields = {}
+        if data.get("bucket") is not None:
+            if data["bucket"] not in COST_BUCKETS:
+                return jsonify(error=f"bucket must be one of {COST_BUCKETS}"), 400
+            fields["bucket"] = data["bucket"]
+        if data.get("amount") is not None:
+            try:
+                fields["amount"] = parse_money(data["amount"], "amount")
+            except InvalidNumber as exc:
+                return jsonify(error=str(exc)), 400
+        for k in ("note",):
+            if data.get(k) is not None:
+                fields[k] = data[k]
+        if not fields:
+            return jsonify(error="no fields"), 400
+        sets = ", ".join(f"{k}=?" for k in fields)
+        db.execute(conn(), f"UPDATE cost_entries SET {sets} WHERE id=?", [*fields.values(), cid])
+        rows = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))
+        return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
+
+    @app.delete("/api/costs/<int:cid>")
+    def delete_cost(cid):
+        db.execute(conn(), "DELETE FROM cost_entries WHERE id=?", (cid,))
+        return jsonify(ok=True)
+
+    # ---------- Commission ledger (Finance Center) ----------
+    @app.get("/api/commissions")
+    def list_commissions():
+        """Current state per commission_id (latest row), legacy rows flagged."""
+        args = request.args
+        rows = db.query(conn(), """SELECT l.*, e.product_id, e.name AS experiment_name,
+                                          p.name AS product_name, p.platform
+                                   FROM commission_ledger l
+                                   LEFT JOIN experiments e ON e.id = l.experiment_id
+                                   LEFT JOIN products p ON p.id = e.product_id
+                                   ORDER BY l.id""")
+        latest = {}
+        for r in rows:
+            if r["commission_id"]:
+                latest[r["commission_id"]] = r
+        current = list(latest.values())
+        legacy = [r for r in rows if not r["commission_id"]]
+        out = current + legacy
+        if args.get("state"):
+            out = [r for r in out if r["state"] == args["state"]]
+        if args.get("product_id"):
+            out = [r for r in out if str(r["product_id"]) == args["product_id"]]
+        if args.get("platform"):
+            out = [r for r in out if (r["platform"] or "") == args["platform"]]
+        if args.get("q"):
+            q = args["q"].lower()
+            out = [r for r in out if q in str(r["commission_id"] or "").lower()
+                   or q in str(r["order_id"] or "").lower()]
+        out.sort(key=lambda r: r["id"], reverse=True)
+        return jsonify(out)
+
+    @app.get("/api/commissions/<commission_id>/history")
+    def commission_history(commission_id):
+        rows = db.query(conn(), "SELECT * FROM commission_ledger WHERE commission_id=? ORDER BY id",
+                        (commission_id,))
+        return jsonify(rows) if rows else (jsonify(error="not found"), 404)
+
+    @app.post("/api/commissions/reconcile")
+    def reconcile_commission():
+        """Attach a stable commission_id to a legacy row - append-only audit.
+
+        We never invent an id: the USER supplies the real platform id. The old
+        row is kept; a new row with the same state/amount and the id is added,
+        and the legacy row is marked by a note (never deleted).
+        """
+        data = request.get_json(silent=True) or {}
+        try:
+            ledger_id = int(data.get("ledger_id"))
+        except (TypeError, ValueError):
+            return jsonify(error="ledger_id required"), 400
+        cid = str(data.get("commission_id") or "").strip()
+        if not cid:
+            return jsonify(error="commission_id (from the platform) required"), 400
+        if len(cid) > 200:
+            return jsonify(error="commission_id too long"), 400
+        rows = db.query(conn(), "SELECT * FROM commission_ledger WHERE id=?", (ledger_id,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        row = rows[0]
+        if row["commission_id"]:
+            return jsonify(error="row already has a commission_id"), 409
+        if "[reconciled ->" in (row["note"] or ""):
+            return jsonify(error="row already reconciled"), 409
+        existing = db.query(conn(), "SELECT id FROM commission_ledger WHERE commission_id=?", (cid,))
+        if existing:
+            return jsonify(error="commission_id already used"), 409
+        new_id = db.execute(conn(), """INSERT INTO commission_ledger (experiment_id, commission_id,
+            order_id, transaction_id, state, amount, recorded_at, note)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (row["experiment_id"], cid, row["order_id"], row["transaction_id"], row["state"],
+             row["amount"], _now(), f"reconciled from ledger #{ledger_id}"))
+        db.execute(conn(), "UPDATE commission_ledger SET note=COALESCE(note,'') || ? WHERE id=?",
+                   (f" [reconciled -> {cid}]", ledger_id))
+        return jsonify(id=new_id, reconciled_from=ledger_id, commission_id=cid), 201
+
+    # ---------- Finance exports ----------
+    @app.get("/api/finance/export.csv")
+    def finance_export():
+        """CSV export: per-product report (default), per-campaign or summary."""
+        import csv as _csv
+        import io
+        from app.finance import portfolio_finance, product_finance
+        kind = request.args.get("kind", "products")
+        buf = io.StringIO()
+        w = _csv.writer(buf)
+        c = conn()
+        if kind == "campaigns":
+            w.writerow(["campaign_id", "name", "status", "product_id", "affiliate_link_id",
+                        "confirmed_commission", "costs", "profit_before_tax"])
+            for camp in db.query(c, "SELECT * FROM campaigns ORDER BY id"):
+                f = product_finance(c, camp["product_id"]) if camp["product_id"] else None
+                cc = f["commission"]["net_confirmed"] if f else 0
+                cost = f["costs"]["total"] if f else 0
+                w.writerow([camp["id"], camp["name"], camp["status"], camp["product_id"],
+                            camp["affiliate_link_id"], cc, cost, round(cc - cost, 2)])
+        elif kind == "summary":
+            f = portfolio_finance(c)
+            w.writerow(["metric", "value"])
+            for k, v in (("verified_commission", f["commission"]["net_confirmed"]),
+                         ("pending_commission", f["commission"]["forecast_total"]),
+                         ("unreconciled_commission", f["commission"]["unreconciled_amount"]),
+                         ("refunded", f["commission"]["refunded"]),
+                         ("cancelled", f["commission"]["cancelled"]),
+                         ("costs_total", f["costs"]["total"]),
+                         ("profit_before_tax", f["profit_before_tax"])):
+                w.writerow([k, v])
+        else:
+            w.writerow(["product_id", "name", "platform", "permission", "verified_commission",
+                        "pending_commission", "unreconciled_commission", "costs", "profit_before_tax"])
+            for p in db.query(c, "SELECT id, name, platform, permission_status FROM products ORDER BY id"):
+                f = product_finance(c, p["id"])
+                w.writerow([p["id"], p["name"], p["platform"], p["permission_status"],
+                            f["commission"]["net_confirmed"], f["commission"]["forecast_total"],
+                            f["commission"]["unreconciled_amount"], f["costs"]["total"],
+                            f["profit_before_tax"]])
+        resp = app.response_class(buf.getvalue(), mimetype="text/csv")
+        resp.headers["Content-Disposition"] = f"attachment; filename=afftool-{kind}.csv"
+        return resp
+
     @app.get("/api/products/<int:pid>/profit")
     def product_profit(pid):
         """Reconciliation via the shared Financial Service (single source of truth)."""

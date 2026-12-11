@@ -575,6 +575,41 @@ def test_review_permission_and_privacy(client, product_payload):
     assert n >= 1 and "912345678" not in clean
 
 
+def test_finance_center_ledger_reconcile_and_export(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E"}).get_json()["id"]
+    legacy = client.post(f"/api/experiments/{eid}/commissions",
+                         json={"state": "paid", "amount": 70_000}).get_json()["id"]
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "OK1", "state": "paid", "amount": 500_000})
+    listed = client.get("/api/commissions").get_json()
+    assert {r["commission_id"] for r in listed} == {None, "OK1"}
+    assert client.get("/api/commissions?state=paid").get_json()
+    # reconcile legacy row with a REAL user-supplied id (no invented id)
+    assert client.post("/api/commissions/reconcile",
+                       json={"ledger_id": legacy, "commission_id": "REAL-9"}).status_code == 201
+    assert client.post("/api/commissions/reconcile",
+                       json={"ledger_id": legacy, "commission_id": "X"}).status_code == 409
+    hist = client.get("/api/commissions/REAL-9/history").get_json()
+    assert len(hist) == 1
+    old = [r for r in client.get("/api/commissions").get_json() if r["id"] == legacy][0]
+    assert "reconciled" in (old["note"] or "")  # legacy row preserved
+    csv_text = client.get("/api/finance/export.csv?kind=summary").get_data(as_text=True)
+    assert "profit_before_tax" in csv_text
+    assert client.get("/api/finance/export.csv").status_code == 200
+    assert client.get("/api/finance/export.csv?kind=campaigns").status_code == 200
+
+
+def test_costs_crud(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post(f"/api/products/{pid}/costs", json={"bucket": "muse", "amount": 100}).get_json()["id"]
+    assert client.patch(f"/api/costs/{cid}", json={"amount": 250}).get_json()["amount"] == 250
+    assert client.patch(f"/api/costs/{cid}", json={"amount": "NaN"}).status_code == 400
+    assert len(client.get(f"/api/products/{pid}/costs?bucket=muse").get_json()) == 1
+    assert client.delete(f"/api/costs/{cid}").status_code == 200
+    assert client.get(f"/api/products/{pid}/costs").get_json() == []
+
+
 def test_operations_crud(client, product_payload):
     product_payload["permission_status"] = "granted"
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
