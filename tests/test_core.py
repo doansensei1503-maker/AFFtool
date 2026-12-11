@@ -172,9 +172,17 @@ class FailingProvider(BaseProvider):
         return AIResult(ok=False, provider="fail", error="HTTP 500", error_class="server")
 
 
-def test_manager_falls_back_to_mock():
+def test_manager_does_not_mask_real_failure_with_mock():
+    # A configured real provider failing must surface the error, not a mock success.
     m = AIProviderManager(max_retries=0)
     m.register(FailingProvider())
+    m.register(MockProvider())
+    r = m.complete("hello")
+    assert r.ok is False and r.provider == "fail"
+
+
+def test_manager_uses_mock_when_no_real_provider():
+    m = AIProviderManager(max_retries=0)
     m.register(MockProvider())
     r = m.complete("hello")
     assert r.ok and r.provider == "mock" and r.mock is True
@@ -217,6 +225,7 @@ def test_error_classification():
     assert classify_error(401) == "auth"
     assert classify_error(404) == "not_found"
     assert classify_error(429) == "rate_limit"
+    assert classify_error(400) == "config"
     assert classify_error(500) == "server"
     assert classify_error(None, "timed out") == "timeout"
 
@@ -270,6 +279,95 @@ def client(tmp_path):
     app = create_app({"DB_PATH": str(tmp_path / "api.db"), "EXTENSION_TOKEN": "test-token"})
     app.testing = True
     return app.test_client()
+
+
+PRODUCT_PAYLOAD = {"name": "Nồi chiên không dầu", "price": 990_000, "commission_rate": 12,
+                   "sales_volume": 3000, "rating": 4.7, "review_count": 800,
+                   "purchase_intent": 0.8, "content_opportunity": 0.7, "seller_trust": 0.85,
+                   "competition_level": 0.4, "data_status": "real", "confidence": 0.9}
+
+
+@pytest.fixture()
+def product_payload():
+    return dict(PRODUCT_PAYLOAD)
+
+
+def test_hunter_ranks_and_flags(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    client.post("/api/products", json={"name": "Mock item", "data_status": "mock", "price": 1000})
+    rows = client.get("/api/hunter").get_json()
+    assert rows[0]["id"] == pid  # best score first
+    mock = [r for r in rows if r["name"] == "Mock item"][0]
+    assert mock["compliance"]["passed"] is False
+
+
+def test_snapshot_and_history(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.post(f"/api/products/{pid}/snapshot").get_json()["ok"] is True
+    hist = client.get(f"/api/products/{pid}/history").get_json()
+    assert len(hist) == 1 and hist[0]["price"] == product_payload["price"]
+
+
+def test_compare(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    client.post("/api/products", json={**product_payload, "name": "Khác"})
+    r = client.get(f"/api/products/{pid}/compare").get_json()
+    assert r["target"]["id"] == pid and len(r["similar"]) == 1
+
+
+def test_action_center_no_fake_numbers(client):
+    r = client.get("/api/action-center").get_json()
+    assert "warnings" in r and r["products"] == 0
+    assert r["budget"]["cost_known"] in (True, False)
+
+
+def test_consumer_analysis_with_mock_ai(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    r = client.post(f"/api/products/{pid}/consumer")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True and body["data_status"] == "ai_hypothesis"
+    assert "persona" in body["data"]
+    saved = client.get(f"/api/products/{pid}/analyses").get_json()
+    assert saved[0]["kind"] == "consumer"
+    assert saved[0]["data_status"] == "ai_hypothesis"
+
+
+def test_content_and_muse_analysis(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    c = client.post(f"/api/products/{pid}/content").get_json()
+    assert c["ok"] and "hooks" in c["data"]
+    m = client.post(f"/api/products/{pid}/muse").get_json()
+    assert m["ok"] and "video_prompt" in m["data"]
+
+
+def test_decision_keeps_code_facts(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    body = client.post(f"/api/products/{pid}/decision").get_json()
+    assert body["ok"] is True
+    # facts come from code (scoring), not the AI
+    assert body["facts"]["score"] is not None and "compliance" in body["facts"]
+
+
+def test_content_draft_saved(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    r = client.post(f"/api/products/{pid}/content-drafts", json={"title": "T", "platform": "tiktok"})
+    assert r.status_code == 201
+    drafts = client.get("/api/content-drafts").get_json()
+    assert drafts[0]["title"] == "T"
+
+
+def test_ai_settings_change_invalidates_verified(client):
+    client.post("/api/ai/settings", json={"api_key": "sk-x-1234"})
+    client.post("/api/ai/settings", json={"model": "another-model"})
+    status = client.get("/api/ai/status").get_json()
+    assert status["last_check_ok"] is False
+    client.post("/api/ai/settings", json={"clear_api_key": True})
+
+
+def test_ai_settings_rejects_unapproved_host(client):
+    r = client.post("/api/ai/settings", json={"base_url": "https://evil.example.com"})
+    assert r.status_code == 400
 
 
 def test_health(client):

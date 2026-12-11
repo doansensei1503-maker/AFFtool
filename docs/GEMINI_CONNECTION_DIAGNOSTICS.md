@@ -42,6 +42,10 @@
 
 ## 7. Blocker
 - Các model khác cần quyền từ GenzShop. Không tự đổi model khác ngoài danh sách Gemini.
+- **2026-12-12 (Directive 009):** gateway trả `400 invalid_request_error: bad request` cho `gemini-4-carbon`
+  với mọi max_tokens/độ dài prompt (cả key stored và key Claude Code). `gemini-4-hydrogen` → 429.
+  Không có nội dung trả về nên không xác nhận VERIFIED. Hệ thống giữ trạng thái CONFIGURED và báo lỗi thật
+  (không còn che bằng Mock).
 
 ## 8. Hướng xử lý tiếp
 - Nếu chủ dự án được cấp quyền `gemini-4-argon`/`gemini-3.8-flash`, chỉ cần chọn model trong UI.

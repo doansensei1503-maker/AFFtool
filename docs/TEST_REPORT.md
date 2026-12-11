@@ -1,6 +1,27 @@
 # TEST REPORT
 
-**Date:** 2026-12-12 (Directive 008) · **Command:** `py -m pytest tests -q` · **Result:** **58 passed**
+**Date:** 2026-12-12 (Directive 009) · **Command:** `py -m pytest tests -q` · **Result:** **68 passed**
+
+## Nhóm test mới (Directive 009)
+Product Hunter (xếp hạng + compliance), snapshot/history, compare, action-center (không số liệu giả),
+consumer/content/muse analysis (mock AI, lưu `ai_hypothesis`), decision (facts do code tính),
+content drafts, settings đổi thông số → mất VERIFIED, settings từ chối host chưa phê duyệt.
+
+## Live check (Gemini thật)
+- Sản phẩm thật (nồi chiên): `/api/products/1/consumer` trả `ok=false`, `HTTP 400 invalid_request_error: bad request`
+  từ gateway với `gemini-4-carbon` (đã thử nhiều max_tokens/độ dài prompt, cùng key và key Claude Code đều bị).
+  `gemini-4-hydrogen` trả 429 rate_limit. Không có phản hồi nội dung → KHÔNG báo thành công.
+- Trước đó (Directive 008) cùng model đã trả 200 hợp lệ → gateway không ổn định; không tự đổi model khi chưa xác minh.
+- Đã sửa: khi provider thật lỗi, hệ thống KHÔNG còn âm thầm trả Mock như thành công.
+- Consumer/Content/Muse/Decision đã kiểm thử end-to-end bằng Mock AI (parser JSON, persistence, provenance).
+
+## Trước đó (Directive 008)
+gemini-4-carbon + Bearer → VERIFIED; gemini-4-argon/3.8-flash → 403 model_not_allowed;
+host allowlist, no-redirect, error redaction, empty content, invalid JSON...
+
+## Chưa test
+- Chrome Extension trong trình duyệt thật.
+- Thu thập đủ 100 sản phẩm thật (hiện chưa có dữ liệu thị trường thật ngoài dữ liệu người dùng nhập).
 
 ## Live verification (với key của chủ dự án, không in key)
 | Tổ hợp | Kết quả |

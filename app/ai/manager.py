@@ -89,6 +89,8 @@ def classify_error(status: int | None, message: str = "") -> str:
         return "not_found"
     if status == 429:
         return "rate_limit"
+    if status == 400:
+        return "config"
     if status and status >= 500:
         return "server"
     msg = message.lower()
@@ -138,12 +140,23 @@ class BaseProvider:
 
 class MockProvider(BaseProvider):
     name = "mock"
+    is_mock = True
 
     def available(self) -> bool:
         return True
 
     def complete(self, prompt: str, max_tokens: int = 512, timeout: float = 60) -> AIResult:
         first = prompt.strip().splitlines()[0][:80] if prompt.strip() else ""
+        if "JSON" in prompt and '"' in prompt:
+            # Echo a minimal valid JSON object so dev mode exercises the parser.
+            text = ('{"mock": true, "note": "MOCK AI - no real model configured", '
+                    '"persona": "mock", "needs": [], "pain_points": [], "hypotheses": ["mock"], '
+                    '"angles": [], "hooks": [], "scripts": {}, "storyboard": [], "titles": [], '
+                    '"keywords": [], "hashtags": [], "platforms": {}, "image_prompt": "mock", '
+                    '"video_prompt": "mock", "negative_prompt": "mock", "timeline": [], '
+                    '"recommendation": "cần thử nghiệm", "reasons": ["mock"], "risks": [], '
+                    '"uncertainty": "cao"}')
+            return AIResult(ok=True, provider="mock", model="mock-1", mock=True, text=text)
         return AIResult(ok=True, provider="mock", model="mock-1", mock=True,
                         text=f"[MOCK AI – no real model configured] Request: {first}")
 
@@ -355,6 +368,20 @@ class UsageStore:
         except Exception:  # noqa: BLE001 - usage logging must never break the app
             pass
 
+    def record_external(self, provider: str, model: str, input_tokens: int, output_tokens: int,
+                        cost: float | None, ok: bool, error: str = "") -> None:
+        """Record a billable request made outside the manager (e.g. activation probe)."""
+        try:
+            conn = self._conn_factory()
+            conn.execute(
+                """INSERT INTO ai_usage (day, provider, model, input_tokens, output_tokens,
+                   estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""",
+                (_today(), provider, model, input_tokens, output_tokens,
+                 cost if cost is not None else -1.0, 1 if ok else 0, error[:300]))
+            conn.commit()
+        except Exception:  # noqa: BLE001
+            pass
+
     def spent_today(self) -> float:
         """Sum of KNOWN costs today. Unknown-cost rows (stored as -1) are ignored."""
         try:
@@ -476,16 +503,25 @@ class AIProviderManager:
             time.sleep(min(wait, 5.0))
 
     # ---- main entry ----
-    def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512) -> AIResult:
+    def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512,
+                 use_cache: bool = True, allow_fallback: bool = True) -> AIResult:
         prefer = prefer or self.default_provider
         key = (prefer, prompt, max_tokens)
-        cached = self._cache_get(key)
-        if cached:
-            out = AIResult(**cached.__dict__)
-            out.cached = True
-            return out
+        if use_cache:
+            cached = self._cache_get(key)
+            if cached:
+                out = AIResult(**cached.__dict__)
+                out.cached = True
+                return out
 
         ordered = sorted(self.providers, key=lambda p: 0 if p.name == prefer else 1)
+        real_configured = any(p.available() and not getattr(p, "is_mock", False) for p in ordered)
+        if not allow_fallback:
+            # Only the preferred provider may be used (verification path).
+            ordered = [p for p in ordered if p.name == prefer]
+        elif real_configured:
+            # A real provider is configured: never silently mask its failure with mock.
+            ordered = [p for p in ordered if not getattr(p, "is_mock", False)]
         last = AIResult(ok=False, error="no_provider", error_class="config")
         for provider in ordered:
             if not provider.available():
@@ -507,7 +543,8 @@ class AIProviderManager:
                 result.cost = cost
                 if self.usage_store:
                     self.usage_store.record(result, cost)
-                self._cache_put(key, result)
+                if use_cache:
+                    self._cache_put(key, result)
                 return result
             if self.usage_store:
                 self.usage_store.record(result, COST_UNKNOWN)

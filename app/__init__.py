@@ -23,7 +23,7 @@ AI_SETTING_DEFAULTS = {
     "base_url": "https://1gw.gwai.cloud",
     "model": "gemini-4-carbon",
     "protocol": "anthropic",
-    "max_tokens": "1024",
+    "max_tokens": "1200",
     "daily_cost_budget": "1.0",
     "daily_request_limit": "200",
     "timeout": "90",
@@ -383,6 +383,11 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(ok=False, error="Vui lòng nhập API Key", error_class="config"), 400
         if not key:
             key = existing_key
+        # Budget check BEFORE the (billable) probe request.
+        usage_store = app.config["AI_MANAGER"].usage_store
+        if usage_store and usage_store.requests_today() >= int(ai_settings()["daily_request_limit"]):
+            return jsonify(ok=False, error="Đã đạt giới hạn request hôm nay",
+                           error_class="budget"), 429
 
         # Minimal real request with the candidate config (never mock).
         from app.ai.manager import GenzShopProvider
@@ -407,7 +412,11 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(ok=False, error=result.error or "Kết nối thất bại",
                            error_class=result.error_class, status=result.status), 400
 
-        # Success: persist key + config atomically, then switch default provider.
+        # Success: record the probe cost first (all billable requests tracked),
+        # then persist key + config atomically, then switch default provider.
+        app.config["AI_MANAGER"].usage_store.record_external(
+            "genzshop", result.model or model, result.input_tokens, result.output_tokens,
+            None, True, "activation probe")
         try:
             backend = ai_secrets.save_api_key(key, secret_path(),
                                               allow_plaintext=bool(app.config.get("TESTING")))
@@ -438,6 +447,11 @@ def create_app(config: dict | None = None) -> Flask:
         import urllib.error
         import urllib.request
         settings = ai_settings()
+        # Same allowlist + HTTPS rule as activation: never send the key elsewhere.
+        from urllib.parse import urlparse
+        parsed = urlparse(settings["base_url"])
+        if parsed.hostname not in AI_ALLOWED_HOSTS or parsed.scheme != "https":
+            return jsonify(ok=False, error="Gateway chưa được phê duyệt", models=[]), 400
         url = settings["base_url"].rstrip("/") + "/v1/models"
         req = urllib.request.Request(url, headers={
             "Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01",
@@ -464,6 +478,7 @@ def create_app(config: dict | None = None) -> Flask:
     @app.post("/api/ai/settings")
     def ai_settings_update():
         data = request.get_json(silent=True) or {}
+        connection_changed = False
         if "api_key" in data and data["api_key"]:
             try:
                 backend = ai_secrets.save_api_key(str(data["api_key"]).strip(), secret_path(),
@@ -471,19 +486,34 @@ def create_app(config: dict | None = None) -> Flask:
             except OSError as exc:
                 return jsonify(ok=False, error=f"secure storage unavailable: {exc}"), 500
             app.logger.info("API key stored using %s", backend)
+            connection_changed = True
+        if "base_url" in data and data["base_url"]:
+            from urllib.parse import urlparse
+            parsed = urlparse(str(data["base_url"]).strip())
+            if parsed.hostname not in AI_ALLOWED_HOSTS or parsed.scheme != "https":
+                return jsonify(ok=False, error="Gateway chưa được phê duyệt"), 400
         for key in AI_SETTING_KEYS:
             if key in data and data[key] is not None and str(data[key]).strip() != "":
+                if str(data[key]).strip() != get_setting(f"ai_{key}", AI_SETTING_DEFAULTS.get(key, "")):
+                    connection_changed = True
                 set_setting(f"ai_{key}", str(data[key]).strip())
         if data.get("clear_api_key"):
             ai_secrets.delete_api_key(secret_path())
+            connection_changed = True
+        if connection_changed:
+            # Any connection parameter change invalidates a previous VERIFIED state.
+            set_setting("ai_last_check_ok", "0")
         rebuild_ai()
-        return jsonify(ok=True, key_configured=ai_secrets.has_api_key(secret_path()))
+        return jsonify(ok=True, key_configured=ai_secrets.has_api_key(secret_path()),
+                       reverified=not connection_changed)
 
     @app.post("/api/ai/test")
     def ai_test():
         """Minimal connection test - only when the user explicitly clicks."""
         manager = app.config["AI_MANAGER"]
-        result = manager.complete("ping", prefer="genzshop", max_tokens=16)
+        # No cache and no fallback for verification: a fresh real call each time.
+        result = manager.complete("Reply exactly: AFFTOOL_CONNECTED", prefer="genzshop",
+                                  max_tokens=16, use_cache=False, allow_fallback=False)
         set_setting("ai_last_check", _now())
         set_setting("ai_last_check_ok", "1" if result.ok and not result.mock else "0")
         return jsonify({"ok": result.ok, "provider": result.provider, "model": result.model,
@@ -533,5 +563,179 @@ def create_app(config: dict | None = None) -> Flask:
         pid = db.execute(conn(), f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
                         [row[c] for c in cols])
         return jsonify(id=pid), 201
+
+    # ---------- Product Hunter ----------
+    @app.get("/api/hunter")
+    def hunter():
+        """Ranked opportunity list with verification status and risk flags."""
+        from app.scoring import classify, compliance_gate, score_product
+        c = conn()
+        rows = db.query(c, "SELECT * FROM products ORDER BY id DESC")
+        out = []
+        for p in rows:
+            s = score_product(p)
+            gate = compliance_gate(p)
+            out.append({**p, "opportunity_score": s["score"], "confidence": s["confidence"],
+                        "class": classify(s["score"], s["confidence"]),
+                        "compliance": gate, "score_components": s["components"]})
+        out.sort(key=lambda x: (x["opportunity_score"] or -1), reverse=True)
+        return jsonify(out)
+
+    @app.get("/api/products/<int:pid>/history")
+    def product_history(pid):
+        return jsonify(db.query(conn(), "SELECT * FROM product_history WHERE product_id=? ORDER BY recorded_at",
+                                (pid,)))
+
+    @app.post("/api/products/<int:pid>/snapshot")
+    def product_snapshot(pid):
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        p = rows[0]
+        db.execute(conn(), """INSERT INTO product_history (product_id, price, sales_volume, rating,
+            review_count, source, recorded_at) VALUES (?,?,?,?,?,?,?)""",
+            (pid, p["price"], p["sales_volume"], p["rating"], p["review_count"],
+             p["source"] or "manual", _now()))
+        return jsonify(ok=True)
+
+    @app.get("/api/products/<int:pid>/compare")
+    def product_compare(pid):
+        from app.scoring import score_product
+        c = conn()
+        rows = db.query(c, "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        target = rows[0]
+        others = db.query(c, "SELECT * FROM products WHERE id!=? AND COALESCE(category,'')=COALESCE(?,'') LIMIT 4",
+                          (pid, target["category"]))
+        def brief(p):
+            s = score_product(p)
+            return {"id": p["id"], "name": p["name"], "price": p["price"],
+                    "commission_rate": p["commission_rate"], "rating": p["rating"],
+                    "sales_volume": p["sales_volume"], "score": s["score"], "confidence": s["confidence"]}
+        return jsonify(target=brief(target), similar=[brief(o) for o in others])
+
+    # ---------- AI intelligence (Gemini) ----------
+    def _run_analysis(pid: int, kind: str, prompt_fn):
+        from app import intelligence
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        manager = app.config["AI_MANAGER"]
+        result = intelligence.analyze(manager, conn(), rows[0], kind, prompt_fn(rows[0]))
+        result["product_id"] = pid
+        result["kind"] = kind
+        return jsonify(result), (200 if result.get("ok") else 400)
+
+    @app.post("/api/products/<int:pid>/consumer")
+    def consumer_analysis(pid):
+        from app.intelligence import consumer_prompt
+        return _run_analysis(pid, "consumer", consumer_prompt)
+
+    @app.post("/api/products/<int:pid>/content")
+    def content_analysis(pid):
+        from app.intelligence import content_prompt
+        return _run_analysis(pid, "content", content_prompt)
+
+    @app.post("/api/products/<int:pid>/muse")
+    def muse_analysis(pid):
+        from app.intelligence import muse_prompt
+        return _run_analysis(pid, "muse", muse_prompt)
+
+    @app.get("/api/products/<int:pid>/analyses")
+    def product_analyses(pid):
+        rows = db.query(conn(), """SELECT id, kind, model, content, data_status, created_at
+            FROM ai_analyses WHERE product_id=? ORDER BY id DESC""", (pid,))
+        for r in rows:
+            try:
+                r["content"] = json.loads(r["content"])
+            except ValueError:
+                pass
+        return jsonify(rows)
+
+    @app.post("/api/products/<int:pid>/content-drafts")
+    def save_content_draft(pid):
+        """Persist selected content pieces from a Content Intelligence result."""
+        data = request.get_json(silent=True) or {}
+        draft_id = db.execute(conn(), """INSERT INTO content_drafts (product_id, platform, angle, hook,
+            script, caption, cta, title, keywords, hashtags, status, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (pid, data.get("platform"), data.get("angle"), data.get("hook"), data.get("script"),
+             data.get("caption"), data.get("cta"), data.get("title"),
+             json.dumps(data.get("keywords") or [], ensure_ascii=False),
+             json.dumps(data.get("hashtags") or [], ensure_ascii=False),
+             data.get("status", "draft"), _now()))
+        return jsonify(id=draft_id), 201
+
+    @app.get("/api/content-drafts")
+    def list_content_drafts():
+        return jsonify(db.query(conn(), "SELECT * FROM content_drafts ORDER BY id DESC"))
+
+    # ---------- AI Decision Engine ----------
+    @app.post("/api/products/<int:pid>/decision")
+    def decision(pid):
+        """Combine code-computed facts with an AI recommendation.
+
+        Financial arithmetic and scoring stay in code; the AI only explains.
+        """
+        from app import intelligence
+        from app.profit import metrics
+        from app.scoring import classify, compliance_gate, score_product
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        p = rows[0]
+        s = score_product(p)
+        gate = compliance_gate(p)
+        exp = db.query(conn(), "SELECT COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders, "
+                               "COALESCE(SUM(commission_earned),0) AS earned FROM experiments WHERE product_id=?",
+                        (pid,))[0]
+        m = metrics(exp["clicks"], exp["orders"], exp["earned"])
+        facts = {"score": s["score"], "confidence": s["confidence"],
+                 "class": classify(s["score"], s["confidence"]),
+                 "compliance": gate, "performance": {k: m[k] for k in
+                                                     ("clicks", "orders", "cvr", "epc", "profit", "sample_ok")}}
+        prompt = (
+            "Bạn là chuyên gia quyết định kinh doanh affiliate. DỮ LIỆU (tính toán đã làm bằng code, không tự tính lại):\n"
+            f"{json.dumps({'product': intelligence.product_context(p), 'facts': facts}, ensure_ascii=False)}\n\n"
+            "Trả lời CHỈ bằng JSON hợp lệ:\n"
+            '{"recommendation": "nên bán | cần thử nghiệm | không nên bán", "reasons": ["..."], '
+            '"risks": ["..."], "uncertainty": "thấp|trung bình|cao", "next_test": "...", '
+            '"stop_criteria": "...", "cost_estimate_note": "..."}\n'
+            "Không tự tính lại điểm số hay lợi nhuận. Nêu rõ bằng chứng, rủi ro và độ không chắc chắn. Tiếng Việt."
+        )
+        manager = app.config["AI_MANAGER"]
+        result = intelligence.analyze(manager, conn(), p, "decision", prompt)
+        result["facts"] = facts
+        return jsonify(result), (200 if result.get("ok") else 400)
+
+    # ---------- Daily Action Center ----------
+    @app.get("/api/action-center")
+    def action_center():
+        from app.scoring import classify, compliance_gate, score_product
+        c = conn()
+        products = db.query(c, "SELECT * FROM products ORDER BY id DESC")
+        scored = [(p, score_product(p)) for p in products]
+        to_research = [p["name"] for p, s in scored if s["confidence"] < 0.5][:5]
+        to_test = [p["name"] for p, s in scored if classify(s["score"], s["confidence"]) == "test_required"][:5]
+        running = db.query(c, "SELECT name FROM experiments WHERE status='running' ORDER BY id DESC LIMIT 5")
+        drafts = db.query(c, "SELECT title, platform, status FROM content_drafts WHERE status='draft' ORDER BY id DESC LIMIT 5")
+        budget = app.config["AI_MANAGER"].health().get("budget") or {}
+        warnings = []
+        if not app.config["AI_MANAGER"].health().get("providers"):
+            warnings.append("AI chưa cấu hình.")
+        blocked = [p["name"] for p, s in scored if not compliance_gate(p)["passed"]][:5]
+        if blocked:
+            warnings.append(f"{len(blocked)} sản phẩm bị chặn bởi compliance gate.")
+        return jsonify({
+            "to_research": to_research,
+            "to_test": to_test,
+            "running_experiments": [r["name"] for r in running],
+            "drafts_pending": drafts,
+            "budget": {"cost_known": budget.get("cost_known"), "cost_spent_today": budget.get("cost_spent_today"),
+                       "requests_today": budget.get("requests_today"), "request_limit": budget.get("request_limit")},
+            "warnings": warnings,
+            "products": len(products),
+        })
 
     return app

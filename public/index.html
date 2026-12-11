@@ -56,6 +56,7 @@
   <nav id="nav"></nav>
 </header>
 <main id="view"></main>
+<div id="intel-out" style="padding:0 24px 24px"></div>
 
 <script>
 const $ = (sel, el=document) => el.querySelector(sel);
@@ -124,10 +125,57 @@ const views = {
           <td>${scoreCell(p)}</td><td>${classPill(p.classification)}</td>
           <td>${esc(p.source)}</td><td>${pill(p.data_status === "real" ? "high" : "low", p.data_status)}</td>
           <td><button class="btn ghost" onclick="watch(${p.id})">Theo dõi</button>
-              <button class="btn ghost" onclick="askAi(${p.id})">Phân tích AI</button>
+              <button class="btn ghost" onclick="openIntel(${p.id})">AI Intelligence</button>
               <button class="btn ghost" onclick="del(${p.id})">✕</button></td>
         </tr>`).join("") || `<tr><td colspan="10" class="muted">Chưa có sản phẩm.</td></tr>`}</tbody></table>
       </div>`;
+  },
+
+  hunter: async () => {
+    const rows = await api("/api/hunter");
+    const q = window._hunterQ || "";
+    const filtered = rows.filter(p => !q || (p.name || "").toLowerCase().includes(q.toLowerCase()));
+    return `<div class="card">
+      <h3>PRODUCT HUNTER (${rows.length} sản phẩm)</h3>
+      <p class="muted">Xếp hạng theo điểm cơ hội. Dữ liệu có nguồn và trạng thái xác minh; "mock" không được đánh dấu đáng bán.</p>
+      <div class="toolbar">
+        <input id="hunter-q" placeholder="Tìm theo tên…" value="${esc(q)}" oninput="hunterFilter(this.value)">
+        <select id="hunter-plat" onchange="hunterPlatform(this.value)">
+          <option value="">Tất cả nền tảng</option>
+          ${[...new Set(rows.map(r => r.platform).filter(Boolean))].map(x => `<option ${window._hunterPlat === x ? "selected" : ""} value="${esc(x)}">${esc(x)}</option>`).join("")}
+        </select>
+      </div>
+      <table><thead><tr><th>#</th><th>Tên</th><th>Nền tảng</th><th>Giá</th><th>Hoa hồng</th><th>Điểm</th>
+        <th>Confidence</th><th>Phân loại</th><th>Compliance</th><th>Trạng thái dữ liệu</th><th></th></tr></thead>
+      <tbody>${filtered.map(p => `<tr>
+        <td>${p.id}</td><td>${esc(p.name)}</td><td>${esc(p.platform || "–")}</td><td>${vnd(p.price)}</td>
+        <td>${p.commission_rate != null ? p.commission_rate + "%" : "–"}</td>
+        <td>${p.opportunity_score ?? "–"}</td><td>${p.confidence}</td><td>${classPill(p.class)}</td>
+        <td>${p.compliance.passed ? pill("high", "OK") : pill("reject", p.compliance.reasons.join(", "))}</td>
+        <td>${pill(p.data_status === "real" ? "high" : "low", p.data_status)}</td>
+        <td><button class="btn ghost" onclick="openIntel(${p.id})">Phân tích</button>
+            <button class="btn ghost" onclick="snapshot(${p.id})">Lưu lịch sử</button></td>
+      </tr>`).join("") || `<tr><td colspan="11" class="muted">Chưa có sản phẩm.</td></tr>`}</tbody></table>
+    </div>`;
+  },
+
+  actions: async () => {
+    const a = await api("/api/action-center");
+    const b = a.budget || {};
+    const list = (arr) => arr.length ? arr.map(x => `<li>${esc(x)}</li>`).join("") : `<li class="muted">Không có.</li>`;
+    return `<div class="row">
+      <div class="card"><h3>ƯU TIÊN HÔM NAY</h3>
+        <h4>Sản phẩm cần nghiên cứu</h4><ul>${list(a.to_research)}</ul>
+        <h4>Sản phẩm cần thử nghiệm</h4><ul>${list(a.to_test)}</ul>
+        <h4>Nội dung cần sản xuất</h4><ul>${a.drafts_pending.length ? a.drafts_pending.map(d => `<li>${esc(d.title || "draft")} · ${esc(d.platform || "")}</li>`).join("") : `<li class="muted">Không có.</li>`}</ul>
+      </div>
+      <div class="card"><h3>HIỆU SUẤT & NGÂN SÁCH</h3>
+        <p>Thử nghiệm đang chạy: <b>${a.running_experiments.length}</b></p>
+        <p>Chi phí AI hôm nay: <b>${b.cost_known ? b.cost_spent_today : "Chưa xác định"}</b></p>
+        <p>Request AI hôm nay: <b>${b.requests_today ?? "–"}</b> / ${b.request_limit ?? "–"}</p>
+        <h4>Cảnh báo</h4><ul>${list(a.warnings)}</ul>
+      </div>
+    </div>`;
   },
 
   compare: async () => {
@@ -297,6 +345,7 @@ async function go(name, skipHistory){
   view.innerHTML = await views[name]();
   if (name === "profit") loadExps();
   if (name === "ai") loadUsage();
+  if (name !== "products" && name !== "hunter") { const io = $("#intel-out"); if (io) io.innerHTML = ""; }
 }
 window.go = go;
 
@@ -315,6 +364,76 @@ async function importCsv(){
   $("#import-msg").textContent = `Đã import ${r.imported}, lỗi ${r.errors.length}`;
   setTimeout(() => go("products"), 600);
 }
+async function del(id){ if (confirm("Xóa sản phẩm?")) { await api(`/api/products/${id}`, {method:"DELETE"}); go("products"); } }
+
+function hunterFilter(q){ window._hunterQ = q; }
+function hunterPlatform(p){ window._hunterPlat = p; go("hunter", true); }
+async function snapshot(id){ await api(`/api/products/${id}/snapshot`, {method:"POST"}); alert("Đã lưu lịch sử giá/doanh số."); }
+
+// ---- AI intelligence panel (Consumer / Content / Muse / Decision) ----
+async function openIntel(id){
+  const out = $("#intel-out");
+  if (!out) return;
+  out.innerHTML = `<p class="muted">Đang tải…</p>`;
+  const past = await api(`/api/products/${id}/analyses`);
+  out.innerHTML = `<div class="card" style="margin-top:14px">
+    <h3>AI INTELLIGENCE · sản phẩm #${id}</h3>
+    <p class="muted">Kết quả AI là giả thuyết phân tích (ai_hypothesis), không phải dữ liệu thị trường thời gian thực.</p>
+    <div class="toolbar">
+      <button class="btn" onclick="runIntel(${id}, 'consumer')">Phân tích khách hàng</button>
+      <button class="btn" onclick="runIntel(${id}, 'content')">Tạo chiến lược nội dung</button>
+      <button class="btn" onclick="runIntel(${id}, 'muse')">Tạo Muse Prompt</button>
+      <button class="btn ghost" onclick="runIntel(${id}, 'decision')">AI Decision</button>
+      <span class="muted" id="intel-msg"></span>
+    </div>
+    <div class="toolbar">
+      <button class="btn" onclick="copyMuse()">Sao chép Muse Prompt</button>
+      <button class="btn ghost" onclick="saveContentDraft()">Lưu draft nội dung</button>
+    </div>
+    <div class="row">
+      <div><h4>Kết quả</h4><pre class="out" id="intel-res">(chọn một thao tác)</pre></div>
+      <div><h4>Lịch sử phân tích</h4>
+        ${past.map(a => `<details><summary>${esc(a.kind)} · ${esc(a.created_at)} · ${esc(a.data_status)}</summary>
+          <pre class="out">${esc(JSON.stringify(a.content, null, 2)).slice(0, 4000)}</pre></details>`).join("") || `<p class="muted">Chưa có.</p>`}
+      </div>
+    </div>
+  </div>`;
+  out.scrollIntoView({behavior:"smooth"});
+}
+
+async function runIntel(id, kind){
+  const msg = $("#intel-msg");
+  msg.textContent = "Đang gọi Gemini… (có thể mất vài giây, có thể phát sinh chi phí)";
+  const r = await api(`/api/products/${id}/${kind}`, {method:"POST"});
+  if (r.ok){
+    msg.textContent = `Xong · model ${r.model} · tokens ${r.input_tokens}/${r.output_tokens} · ${r.data_status}`;
+    $("#intel-res").textContent = JSON.stringify(r.data, null, 2);
+    if (kind === "content" && r.data) window._lastContent = {id, data: r.data};
+    if (kind === "muse" && r.data) window._lastMuse = {id, data: r.data};
+  } else {
+    msg.textContent = `Lỗi: ${r.error_class || ""} ${r.error || ""}`;
+  }
+}
+
+async function copyMuse(){
+  const m = window._lastMuse;
+  if (!m) return alert("Tạo Muse Prompt trước.");
+  const text = [m.data.video_prompt, m.data.image_prompt, "NEGATIVE: " + (m.data.negative_prompt || "")].join("\n\n");
+  try { await navigator.clipboard.writeText(text); alert("Đã sao chép prompt."); }
+  catch (e) { prompt("Sao chép prompt:", text); }
+}
+
+async function saveContentDraft(){
+  const c = window._lastContent;
+  if (!c) return alert("Tạo chiến lược nội dung trước.");
+  const d = c.data;
+  await api(`/api/products/${c.id}/content-drafts`, {method:"POST", body: JSON.stringify({
+    platform: "tiktok", angle: (d.angles || [])[0], hook: (d.hooks || [])[0],
+    script: (d.scripts || {})["10s"], caption: d.caption, cta: d.cta,
+    title: (d.titles || [])[0], keywords: d.keywords, hashtags: d.hashtags})});
+  alert("Đã lưu draft nội dung.");
+}
+
 async function del(id){ if (confirm("Xóa sản phẩm?")) { await api(`/api/products/${id}`, {method:"DELETE"}); go("products"); } }
 async function watch(id){ await api("/api/watchlist", {method:"POST", body: JSON.stringify({product_id:id})}); alert("Đã thêm vào watchlist"); }
 async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }
@@ -477,11 +596,12 @@ async function refreshAiIndicator(){
 
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
-  const names = {dashboard:"Dashboard", products:"Sản phẩm", compare:"So sánh",
-    watchlist:"Watchlist", profit:"Profit", ai:"AI Assistant", settings:"Cài đặt AI"};
+  const names = {actions:"Việc hôm nay", hunter:"Product Hunter", dashboard:"Dashboard",
+    products:"Sản phẩm", compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
+    ai:"AI Assistant", settings:"Cài đặt AI"};
   nav.innerHTML = Object.entries(names).map(([k, v]) =>
     `<button data-v="${k}" onclick="go('${k}')">${v}</button>`).join("");
-  go(location.hash.slice(1) || "dashboard", true);
+  go(location.hash.slice(1) || "actions", true);
   refreshAiIndicator();
   setInterval(() => {
     if (current === "dashboard") go("dashboard", true);

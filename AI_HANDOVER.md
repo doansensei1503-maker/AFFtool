@@ -73,8 +73,23 @@ Manifest V3, unpacked. Đã code: popup, side panel, options, background, captur
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → **58 passed** (v0.3.1). Live: `gemini-4-carbon` + Anthropic Messages + Bearer → VERIFIED;
-`gemini-4-argon`/`gemini-3.8-flash` → 403 `model_not_allowed` với key hiện tại. Xem `docs/GEMINI_CONNECTION_DIAGNOSTICS.md`.
+`py -m pytest tests -q` → **69 passed** (v0.4.0). Live Gemini: trước là `gemini-4-carbon` VERIFIED (Directive 008);
+hiện gateway trả 400 bad request cho model này (không ổn định). Không tự đổi model.
+Xem `docs/GEMINI_CONNECTION_DIAGNOSTICS.md`.
+
+## 12d. Lưu ý vận hành AI
+- Khi provider thật đã cấu hình mà lỗi, hệ thống báo lỗi thật; Mock chỉ dùng khi CHƯA có provider thật.
+- Gateway GenzShop có thể đổi danh sách model/giới hạn; dùng "Làm mới danh sách Model" và `/api/ai/status`.
+- `max_tokens` mặc định 1200 (cấu hình được).
+
+## 12c. Intelligence Engine (Directive 009)
+- `app/intelligence.py`: prompt builders + `analyze()` lưu `ai_analyses` với `data_status = ai_hypothesis`
+  và evidence (dữ liệu sản phẩm đã gửi). Chỉ gửi trường liên quan (kiểm soát token).
+- Endpoint: `/api/hunter`, `/api/products/:id/{consumer,content,muse,decision,analyses,history,snapshot,compare}`,
+  `/api/content-drafts`, `/api/action-center`.
+- UI: tab "Việc hôm nay" (Daily Action Center), "Product Hunter", panel AI Intelligence trên trang sản phẩm.
+- Nguyên tắc: phép tính tài chính/điểm số do code; AI chỉ phân tích và giải thích; không coi AI là dữ liệu
+  thị trường thời gian thực.
 
 ## 12b. Kích hoạt Gemini một bấm (Directive 005)
 - Settings → "Cài đặt AI": dán key → "Kiểm tra kết nối & Kích hoạt AI".

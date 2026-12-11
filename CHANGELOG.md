@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## [0.4.0] – 2026-12-12 (Directive 009)
+### Added
+- **Product Hunter** (`/api/hunter`): xếp hạng cơ hội, compliance gate, confidence, lọc theo nền tảng/tên,
+  lịch sử giá/doanh số (`product_history`), so sánh sản phẩm cùng ngành hàng.
+- **Consumer Intelligence** (`POST /api/products/:id/consumer`): chân dung, nhu cầu, nỗi đau, rào cản,
+  ngôn ngữ khách hàng, FAQ, bằng chứng nội dung; giả thuyết AI tách riêng khỏi kết luận dữ liệu.
+- **Content Intelligence** (`POST .../content`): 5 góc, 10 hook, kịch bản 10/20/30s, storyboard, caption,
+  CTA, tiêu đề, từ khóa, hashtag, nội dung riêng TikTok/Reels/Shorts; lưu draft (`content_drafts`).
+- **Muse Prompt Studio** (`POST .../muse`): prompt ảnh/video, negative prompt, góc quay, ánh sáng,
+  chuyển động, timeline 9:16 10 giây; nút sao chép prompt. Không kết nối Muse API.
+- **AI Decision Engine** (`POST .../decision`): số liệu tài chính/điểm số do code tính, AI chỉ giải thích
+  bằng chứng/rủi ro/độ không chắc chắn.
+- **Daily Action Center** (`/api/action-center`): việc ưu tiên, cảnh báo, ngân sách; không hiển thị số liệu giả.
+- Mọi phân tích AI lưu vào `ai_analyses` với `data_status = ai_hypothesis` + evidence (dữ liệu đã gửi).
+### Fixed
+- Gateway allowlist + HTTPS cho mọi đường gửi credential (Settings, Model Discovery, Activation).
+- Kiểm tra ngân sách trước request activation; chi phí activation probe được ghi nhận.
+- Verification không dùng cache/fallback (`use_cache=False`, `allow_fallback=False`).
+- Thay đổi thông số kết nối sẽ vô hiệu hóa trạng thái VERIFIED.
+- Model discovery không còn gửi API key tới host chưa được phê duyệt.
+
 ## [0.3.1] – 2026-12-12 (Directive 008)
 ### Fixed
 - `GenzShopProvider`: authentication mode tách khỏi protocol; chỉ gửi một header xác thực

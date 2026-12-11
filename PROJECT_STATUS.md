@@ -1,7 +1,17 @@
 # PROJECT STATUS
 
 Legend: NOT STARTED · IN PROGRESS · IMPLEMENTED · TESTED · BLOCKED
-**Version: 0.3.1 (Directive 008)** · Tests: **58 passed** (`py -m pytest tests -q`)
+**Version: 0.4.0 (Directive 009)** · Tests: **68 passed** (`py -m pytest tests -q`)
+
+| Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
+|---|---|---|---|---|---|---|
+| Product Hunter | IMPLEMENTED | `app/__init__.py`, `public/index.html` | 90% | API tests | Chưa có dữ liệu 100 sản phẩm thật | Thu thập dữ liệu thật |
+| Consumer Intelligence | IMPLEMENTED | `app/intelligence.py` | 85% | API tests | Gateway trả 400 cho gemini-4-carbon lúc chạy live | Chờ gateway ổn định |
+| Content Intelligence | IMPLEMENTED | `app/intelligence.py` | 85% | API tests | Live chưa đo | Live test |
+| Muse Prompt Studio | IMPLEMENTED | `app/intelligence.py` | 85% | API tests | – | – |
+| AI Decision Engine | IMPLEMENTED | `app/__init__.py` | 85% | API test (facts từ code) | – | – |
+| Daily Action Center | IMPLEMENTED | `app/__init__.py`, `public/index.html` | 85% | API test | – | – |
+| Chrome Extension thực tế | NOT VERIFIED | `extension/` | – | – | Chưa test trình duyệt thật | Test thủ công |
 
 | Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
 |---|---|---|---|---|---|---|

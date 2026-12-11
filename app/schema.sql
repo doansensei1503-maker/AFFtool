@@ -84,3 +84,44 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT,
     updated_at TEXT NOT NULL
 );
+
+-- Price / sales history snapshots (per product, with provenance)
+CREATE TABLE IF NOT EXISTS product_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    price REAL,
+    sales_volume INTEGER,
+    rating REAL,
+    review_count INTEGER,
+    source TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+-- AI-generated analyses (consumer / content / muse / decision), with provenance
+CREATE TABLE IF NOT EXISTS ai_analyses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,          -- consumer / content / muse / decision
+    model TEXT,
+    content TEXT NOT NULL,       -- JSON result
+    evidence TEXT,               -- JSON: data used
+    data_status TEXT NOT NULL DEFAULT 'ai_hypothesis',
+    created_at TEXT NOT NULL
+);
+
+-- Content drafts produced from Content Intelligence
+CREATE TABLE IF NOT EXISTS content_drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    platform TEXT,
+    angle TEXT,
+    hook TEXT,
+    script TEXT,
+    caption TEXT,
+    cta TEXT,
+    title TEXT,
+    keywords TEXT,
+    hashtags TEXT,
+    status TEXT DEFAULT 'draft',   -- draft / scheduled / posted
+    created_at TEXT NOT NULL
+);
