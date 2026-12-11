@@ -156,8 +156,11 @@ def create_app(config: dict | None = None) -> Flask:
         scored = score_product(p)
         p["opportunity_score"] = scored["score"]
         p["confidence"] = scored["confidence"]
+        p["completeness"] = scored.get("completeness")
+        p["reliability"] = scored.get("reliability")
         p["components"] = scored["components"]
-        p["classification"] = classify(scored["score"], scored["confidence"])
+        p["score_assumptions"] = scored.get("assumptions", [])
+        p["classification"] = classify(scored["score"], scored["confidence"], scored["components"])
         p["compliance"] = compliance_gate(p)
         return p
 
@@ -477,26 +480,44 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.post("/api/ai/settings")
     def ai_settings_update():
+        """Update AI config atomically: validate EVERYTHING first, then persist.
+
+        An invalid request never changes the active credential or settings.
+        """
         data = request.get_json(silent=True) or {}
+        from urllib.parse import urlparse
+
+        # ---- 1. Validate the whole request BEFORE touching anything ----
+        candidate = {}
+        for key in AI_SETTING_KEYS:
+            if key in data and data[key] is not None and str(data[key]).strip() != "":
+                candidate[key] = str(data[key]).strip()
+        if "base_url" in candidate:
+            parsed = urlparse(candidate["base_url"])
+            if parsed.hostname not in AI_ALLOWED_HOSTS or parsed.scheme != "https":
+                return jsonify(ok=False, error="Gateway chưa được phê duyệt"), 400
+        if "protocol" in candidate and candidate["protocol"] not in ("anthropic", "openai"):
+            return jsonify(ok=False, error="Protocol không hợp lệ"), 400
+        if "auth_mode" in candidate and candidate["auth_mode"] not in ("auth_token", "api_key"):
+            return jsonify(ok=False, error="Auth mode không hợp lệ"), 400
+        new_key = str(data.get("api_key") or "").strip()
+        if new_key and len(new_key) > 500:
+            return jsonify(ok=False, error="API key không hợp lệ"), 400
+
+        # ---- 2. Persist (only now that validation passed) ----
         connection_changed = False
-        if "api_key" in data and data["api_key"]:
+        if new_key:
             try:
-                backend = ai_secrets.save_api_key(str(data["api_key"]).strip(), secret_path(),
+                backend = ai_secrets.save_api_key(new_key, secret_path(),
                                                   allow_plaintext=bool(app.config.get("TESTING")))
             except OSError as exc:
                 return jsonify(ok=False, error=f"secure storage unavailable: {exc}"), 500
             app.logger.info("API key stored using %s", backend)
             connection_changed = True
-        if "base_url" in data and data["base_url"]:
-            from urllib.parse import urlparse
-            parsed = urlparse(str(data["base_url"]).strip())
-            if parsed.hostname not in AI_ALLOWED_HOSTS or parsed.scheme != "https":
-                return jsonify(ok=False, error="Gateway chưa được phê duyệt"), 400
-        for key in AI_SETTING_KEYS:
-            if key in data and data[key] is not None and str(data[key]).strip() != "":
-                if str(data[key]).strip() != get_setting(f"ai_{key}", AI_SETTING_DEFAULTS.get(key, "")):
-                    connection_changed = True
-                set_setting(f"ai_{key}", str(data[key]).strip())
+        for key, value in candidate.items():
+            if value != get_setting(f"ai_{key}", AI_SETTING_DEFAULTS.get(key, "")):
+                connection_changed = True
+            set_setting(f"ai_{key}", value)
         if data.get("clear_api_key"):
             ai_secrets.delete_api_key(secret_path())
             connection_changed = True
@@ -567,19 +588,125 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Product Hunter ----------
     @app.get("/api/hunter")
     def hunter():
-        """Ranked opportunity list with verification status and risk flags."""
-        from app.scoring import classify, compliance_gate, score_product
+        """Ranked opportunity list with verification status and risk flags.
+
+        Server-side filters: platform, category, min/max score, min confidence,
+        promotable only, missing-data only.
+        """
+        from app.scoring import classify, compliance_gate, promotable, score_product
+        args = request.args
         c = conn()
-        rows = db.query(c, "SELECT * FROM products ORDER BY id DESC")
+        sql, params = "SELECT * FROM products WHERE 1=1", []
+        if args.get("platform"):
+            sql += " AND platform=?"
+            params.append(args["platform"])
+        if args.get("category"):
+            sql += " AND category=?"
+            params.append(args["category"])
+        q = args.get("q")
+        if q:
+            sql += " AND LOWER(name) LIKE ?"
+            params.append(f"%{q.lower()}%")
+        rows = db.query(c, sql, params)
         out = []
         for p in rows:
             s = score_product(p)
             gate = compliance_gate(p)
             out.append({**p, "opportunity_score": s["score"], "confidence": s["confidence"],
-                        "class": classify(s["score"], s["confidence"]),
-                        "compliance": gate, "score_components": s["components"]})
-        out.sort(key=lambda x: (x["opportunity_score"] or -1), reverse=True)
+                        "completeness": s["completeness"], "reliability": s["reliability"],
+                        "class": classify(s["score"], s["confidence"], s["components"]),
+                        "compliance": gate, "promotable": promotable(p, s),
+                        "missing_data": [k for k, v in s["components"].items() if v is None],
+                        "score_components": s["components"], "score_assumptions": s["assumptions"]})
+        def _num_arg(name):
+            v = args.get(name)
+            try:
+                return float(v) if v not in (None, "") else None
+            except ValueError:
+                return None
+        min_score, max_score = _num_arg("min_score"), _num_arg("max_score")
+        min_conf = _num_arg("min_confidence")
+        if min_score is not None:
+            out = [r for r in out if (r["opportunity_score"] or -1) >= min_score]
+        if max_score is not None:
+            out = [r for r in out if (r["opportunity_score"] if r["opportunity_score"] is not None else 101) <= max_score]
+        if min_conf is not None:
+            out = [r for r in out if r["confidence"] >= min_conf]
+        if args.get("promotable") == "1":
+            out = [r for r in out if r["promotable"]]
+        if args.get("missing_data") == "1":
+            out = [r for r in out if r["missing_data"]]
+        out.sort(key=lambda x: (x["opportunity_score"] is None, -(x["opportunity_score"] or 0)))
         return jsonify(out)
+
+    @app.patch("/api/products/<int:pid>")
+    def update_product(pid):
+        """Safe partial update. Empty/None values never overwrite existing data."""
+        from app.importer import EDITABLE_FIELDS
+        data = request.get_json(silent=True) or {}
+        fields = {k: v for k, v in data.items() if k in EDITABLE_FIELDS and v not in (None, "")}
+        if not fields:
+            return jsonify(error="no editable fields"), 400
+        fields["last_updated"] = _now()
+        sets = ", ".join(f"{k}=?" for k in fields)
+        db.execute(conn(), f"UPDATE products SET {sets} WHERE id=?", [*fields.values(), pid])
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        return jsonify(_enrich(rows[0])) if rows else (jsonify(error="not found"), 404)
+
+    @app.post("/api/products/upsert")
+    def upsert_product():
+        """Upsert by (platform, product_id): update if exists, else insert."""
+        from app.importer import parse_row
+        payload = request.get_json(silent=True) or {}
+        row, err = parse_row(payload)
+        if err:
+            return jsonify(error=err), 400
+        c = conn()
+        existing = db.query(c, "SELECT id FROM products WHERE platform IS ? AND product_id IS ? LIMIT 1",
+                            (row.get("platform"), row.get("product_id"))) if row.get("product_id") else []
+        if existing:
+            pid = existing[0]["id"]
+            row["last_updated"] = _now()
+            sets = ", ".join(f"{k}=?" for k in row)
+            db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*row.values(), pid])
+            return jsonify(id=pid, created=False), 200
+        cols = list(row.keys())
+        pid = db.execute(c, f"INSERT INTO products ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                         [row[k] for k in cols])
+        return jsonify(id=pid, created=True), 201
+
+    @app.get("/api/products/<int:pid>/trend")
+    def product_trend(pid):
+        """24h / 7d / 30d change from snapshots. UNKNOWN when not enough data."""
+        from datetime import datetime, timedelta, timezone
+        rows = db.query(conn(), "SELECT * FROM product_history WHERE product_id=? ORDER BY recorded_at",
+                        (pid,))
+        if not rows:
+            return jsonify(price=None, sales=None, windows={}, status="no_snapshots")
+        now = datetime.now(timezone.utc)
+        def parse(ts):
+            try:
+                return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        windows = {}
+        for label, delta in (("24h", timedelta(hours=24)), ("7d", timedelta(days=7)),
+                             ("30d", timedelta(days=30))):
+            cutoff = now - delta
+            in_window = [r for r in rows if parse(r["recorded_at"]) and parse(r["recorded_at"]) >= cutoff]
+            windows[label] = {"snapshots": len(in_window), "status":
+                              "ok" if len(in_window) >= 2 else "insufficient_snapshots"}
+        first, last = rows[0], rows[-1]
+        def change(a, b):
+            if a is None or b is None:
+                return None
+            return round(b - a, 2)
+        return jsonify(status="ok", snapshots=len(rows),
+                       price={"first": first["price"], "last": last["price"],
+                              "change": change(first["price"], last["price"])},
+                       sales={"first": first["sales_volume"], "last": last["sales_volume"],
+                              "change": change(first["sales_volume"], last["sales_volume"])},
+                       windows=windows)
 
     @app.get("/api/products/<int:pid>/history")
     def product_history(pid):
@@ -671,6 +798,227 @@ def create_app(config: dict | None = None) -> Flask:
     def list_content_drafts():
         return jsonify(db.query(conn(), "SELECT * FROM content_drafts ORDER BY id DESC"))
 
+    # ---------- Reviews (Consumer Research source data) ----------
+    @app.post("/api/products/<int:pid>/reviews")
+    def add_review(pid):
+        data = request.get_json(silent=True) or {}
+        text = str(data.get("review_text") or "").strip()
+        if not text:
+            return jsonify(error="review_text required"), 400
+        if data.get("data_status") == "mock":
+            return jsonify(error="mock reviews not accepted as real data"), 400
+        rid = db.execute(conn(), """INSERT INTO reviews (product_id, rating, review_text, source_url,
+            collected_at, data_status, permission_status) VALUES (?,?,?,?,?,?,?)""",
+            (pid, data.get("rating"), text[:5000], data.get("source_url"), _now(),
+             data.get("data_status", "manual"), data.get("permission_status", "unknown")))
+        return jsonify(id=rid), 201
+
+    @app.get("/api/products/<int:pid>/reviews")
+    def list_reviews(pid):
+        return jsonify(db.query(conn(), "SELECT * FROM reviews WHERE product_id=? ORDER BY id DESC", (pid,)))
+
+    @app.post("/api/products/<int:pid>/reviews/analyze")
+    def analyze_reviews(pid):
+        """Gemini synthesis of EXISTING reviews, labelled by evidence level."""
+        from app import intelligence
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        reviews = db.query(conn(), "SELECT rating, review_text FROM reviews WHERE product_id=? LIMIT 80",
+                           (pid,))
+        if not reviews:
+            return jsonify(ok=False, error="Chưa có review thật nào được nhập",
+                           evidence_level="no_data"), 400
+        prompt = (
+            "Bạn là chuyên gia nghiên cứu khách hàng. Dưới đây là REVIEW THẬT do người dùng cung cấp:\n"
+            f"{json.dumps(reviews, ensure_ascii=False)}\n\n"
+            "Trả lời CHỈ bằng JSON hợp lệ:\n"
+            "{\n"
+            '  "themes": [{"theme": "...", "evidence": "trích review", "level": "observed_fact|data_inference"}],\n'
+            '  "pain_points": [...], "needs": [...], "reasons_to_buy": [...], "reasons_not_to_buy": [...],\n'
+            '  "satisfaction_reasons": [...], "return_reasons": [...], "faq": [...],\n'
+            '  "customer_vocabulary": [...], "conversion_barriers": [...], "ad_evidence": [...],\n'
+            '  "ai_hypotheses": [...], "unknowns": ["điều chưa có dữ liệu để kết luận"]\n'
+            "}\n"
+            "Quy tắc: mỗi kết luận phải gắn mức bằng chứng (observed_fact = có trong review; "
+            "data_inference = suy ra từ nhiều review; ai_hypothesis = phỏng đoán; unknown = thiếu dữ liệu). "
+            "KHÔNG bịa review, KHÔNG tạo lời chứng thực giả. Tiếng Việt."
+        )
+        result = intelligence.analyze(app.config["AI_MANAGER"], conn(), rows[0], "consumer_reviews",
+                                     prompt, max_tokens=1600)
+        result["reviews_analyzed"] = len(reviews)
+        return jsonify(result), (200 if result.get("ok") else 400)
+
+    # ---------- Affiliate links & campaigns (user-supplied only) ----------
+    @app.post("/api/affiliate-links")
+    def add_affiliate_link():
+        data = request.get_json(silent=True) or {}
+        url = str(data.get("url") or "").strip()
+        if not url.startswith(("https://", "http://")):
+            return jsonify(error="invalid url"), 400
+        lid = db.execute(conn(), """INSERT INTO affiliate_links (product_id, platform, url, label, created_at)
+            VALUES (?,?,?,?,?)""", (data.get("product_id"), data.get("platform"), url,
+                                    data.get("label"), _now()))
+        return jsonify(id=lid), 201
+
+    @app.get("/api/affiliate-links")
+    def list_affiliate_links():
+        return jsonify(db.query(conn(), "SELECT * FROM affiliate_links ORDER BY id DESC"))
+
+    @app.post("/api/campaigns")
+    def create_campaign():
+        data = request.get_json(silent=True) or {}
+        if not data.get("name"):
+            return jsonify(error="name required"), 400
+        cid = db.execute(conn(), """INSERT INTO campaigns (name, product_id, affiliate_link_id, status,
+            created_at, notes) VALUES (?,?,?,?,?,?)""",
+            (data["name"], data.get("product_id"), data.get("affiliate_link_id"),
+             data.get("status", "active"), _now(), data.get("notes")))
+        return jsonify(id=cid), 201
+
+    @app.get("/api/campaigns")
+    def list_campaigns():
+        return jsonify(db.query(conn(), "SELECT * FROM campaigns ORDER BY id DESC"))
+
+    # ---------- Content calendar ----------
+    CONTENT_STATUSES = ("idea", "researching", "draft", "approved", "generating",
+                        "ready", "published", "measuring", "archived")
+
+    @app.post("/api/content-items")
+    def create_content_item():
+        data = request.get_json(silent=True) or {}
+        cid = db.execute(conn(), """INSERT INTO content_items (campaign_id, product_id, draft_id, platform,
+            title, hook, script, cta, video_id, status, publish_date, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (data.get("campaign_id"), data.get("product_id"), data.get("draft_id"),
+             data.get("platform"), data.get("title"), data.get("hook"), data.get("script"),
+             data.get("cta"), data.get("video_id"), data.get("status", "idea"),
+             data.get("publish_date"), _now(), _now()))
+        return jsonify(id=cid), 201
+
+    @app.patch("/api/content-items/<int:cid>")
+    def update_content_item(cid):
+        data = request.get_json(silent=True) or {}
+        fields = {}
+        if data.get("status") is not None:
+            if data["status"] not in CONTENT_STATUSES:
+                return jsonify(error="invalid status"), 400
+            fields["status"] = data["status"]
+        for k in ("title", "hook", "script", "cta", "video_id", "publish_date", "platform"):
+            if data.get(k) not in (None, ""):
+                fields[k] = data[k]
+        if not fields:
+            return jsonify(error="no fields"), 400
+        fields["updated_at"] = _now()
+        sets = ", ".join(f"{k}=?" for k in fields)
+        db.execute(conn(), f"UPDATE content_items SET {sets} WHERE id=?", [*fields.values(), cid])
+        rows = db.query(conn(), "SELECT * FROM content_items WHERE id=?", (cid,))
+        return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
+
+    @app.get("/api/content-items")
+    def list_content_items():
+        args = request.args
+        sql, params = "SELECT * FROM content_items WHERE 1=1", []
+        if args.get("status"):
+            sql += " AND status=?"
+            params.append(args["status"])
+        if args.get("platform"):
+            sql += " AND platform=?"
+            params.append(args["platform"])
+        return jsonify(db.query(conn(), sql + " ORDER BY id DESC", params))
+
+    # ---------- Performance & profit ----------
+    @app.post("/api/content-items/<int:cid>/performance")
+    def add_performance(cid):
+        data = request.get_json(silent=True) or {}
+        cols = ("views impressions avg_watch_time completion_rate likes comments shares saves "
+                "clicks orders confirmed_orders cancelled_orders commission cost_gemini cost_muse "
+                "cost_production hours_spent").split()
+        values = [data.get(c, 0) or 0 for c in cols]
+        per_id = db.execute(conn(), f"""INSERT INTO content_performance (content_item_id, recorded_at,
+            {', '.join(cols)}) VALUES (?,?,{', '.join('?' for _ in cols)})""",
+            (cid, _now(), *values))
+        return jsonify(id=per_id), 201
+
+    @app.get("/api/content-items/<int:cid>/metrics")
+    def content_metrics(cid):
+        from app.profit import metrics
+        rows = db.query(conn(), "SELECT * FROM content_performance WHERE content_item_id=? ORDER BY id DESC LIMIT 1",
+                        (cid,))
+        if not rows:
+            return jsonify(error="no performance data"), 404
+        r = rows[0]
+        m = metrics(clicks=r["clicks"], orders=r["orders"], commission_confirmed=r["commission"],
+                    spend=0, hours=r["hours_spent"], impressions=r["impressions"],
+                    revenue_views=r["views"],
+                    costs={"gemini": r["cost_gemini"], "muse": r["cost_muse"],
+                           "content_production": r["cost_production"]})
+        return jsonify(metrics=m, raw=r)
+
+    @app.post("/api/products/<int:pid>/costs")
+    def add_cost(pid):
+        data = request.get_json(silent=True) or {}
+        from app.profit import COST_BUCKETS
+        bucket = data.get("bucket")
+        if bucket not in COST_BUCKETS:
+            return jsonify(error=f"bucket must be one of {COST_BUCKETS}"), 400
+        try:
+            amount = float(data.get("amount"))
+        except (TypeError, ValueError):
+            return jsonify(error="invalid amount"), 400
+        if amount < 0:
+            return jsonify(error="amount must be >= 0"), 400
+        cid = db.execute(conn(), """INSERT INTO cost_entries (product_id, campaign_id, bucket, amount,
+            recorded_at, note) VALUES (?,?,?,?,?,?)""",
+            (pid, data.get("campaign_id"), bucket, amount, _now(), data.get("note")))
+        return jsonify(id=cid), 201
+
+    @app.get("/api/products/<int:pid>/profit")
+    def product_profit(pid):
+        """Reconciliation: confirmed commission minus all recorded costs, by code."""
+        from app.profit import commission_totals, cost_totals, metrics
+        c = conn()
+        ledger = db.query(c, "SELECT * FROM commission_ledger WHERE experiment_id IN "
+                             "(SELECT id FROM experiments WHERE product_id=?)", (pid,))
+        costs = db.query(c, "SELECT bucket, amount FROM cost_entries WHERE product_id=?", (pid,))
+        cost_map = {}
+        for row in costs:
+            cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0) + row["amount"]
+        totals = commission_totals(ledger)
+        ct = cost_totals(cost_map)
+        ai_cost = db.query(c, "SELECT COALESCE(SUM(estimated_cost),0) AS s FROM ai_usage WHERE estimated_cost>=0")[0]["s"]
+        m = metrics(clicks=0, orders=0, commission_confirmed=totals["net_confirmed"],
+                    commission_pending=totals["forecast_total"], spend=0, costs=cost_map)
+        m["cost_detail"]["gemini_recorded"] = round(ai_cost, 2)
+        m["commission"] = totals
+        m["costs"] = ct
+        return jsonify(m)
+
+    @app.post("/api/experiments/<int:eid>/commissions")
+    def add_commission(eid):
+        from app.profit import valid_transition
+        data = request.get_json(silent=True) or {}
+        state = str(data.get("state") or "").lower()
+        if state not in ("forecast", "pending", "confirmed", "paid", "adjusted", "cancelled", "refunded"):
+            return jsonify(error="invalid state"), 400
+        try:
+            amount = float(data.get("amount"))
+        except (TypeError, ValueError):
+            return jsonify(error="invalid amount"), 400
+        if amount < 0:
+            return jsonify(error="amount must be >= 0"), 400
+        commission_id = data.get("commission_id")
+        if commission_id:
+            prev = db.query(conn(), "SELECT state FROM commission_ledger WHERE commission_id=? "
+                                    "ORDER BY id DESC LIMIT 1", (commission_id,))
+            if prev and not valid_transition(prev[0]["state"], state):
+                return jsonify(error=f"invalid transition {prev[0]['state']} -> {state}"), 400
+        lid = db.execute(conn(), """INSERT INTO commission_ledger (experiment_id, commission_id, order_id,
+            transaction_id, state, amount, recorded_at, note) VALUES (?,?,?,?,?,?,?,?)""",
+            (eid, commission_id, data.get("order_id"), data.get("transaction_id"), state,
+             amount, _now(), data.get("note")))
+        return jsonify(id=lid), 201
+
     # ---------- AI Decision Engine ----------
     @app.post("/api/products/<int:pid>/decision")
     def decision(pid):
@@ -692,7 +1040,7 @@ def create_app(config: dict | None = None) -> Flask:
                         (pid,))[0]
         m = metrics(exp["clicks"], exp["orders"], exp["earned"])
         facts = {"score": s["score"], "confidence": s["confidence"],
-                 "class": classify(s["score"], s["confidence"]),
+                 "class": classify(s["score"], s["confidence"], s["components"]),
                  "compliance": gate, "performance": {k: m[k] for k in
                                                      ("clicks", "orders", "cvr", "epc", "profit", "sample_ok")}}
         prompt = (
@@ -712,30 +1060,75 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Daily Action Center ----------
     @app.get("/api/action-center")
     def action_center():
-        from app.scoring import classify, compliance_gate, score_product
+        """Daily operations home. Works with code logic only (no Gemini needed).
+
+        Each task: name, priority, reason, product, est_minutes, deadline,
+        done, next_action. Compliance-blocked products never enter test/promote.
+        """
+        from app.scoring import classify, compliance_gate, promotable, score_product
         c = conn()
         products = db.query(c, "SELECT * FROM products ORDER BY id DESC")
         scored = [(p, score_product(p)) for p in products]
-        to_research = [p["name"] for p, s in scored if s["confidence"] < 0.5][:5]
-        to_test = [p["name"] for p, s in scored if classify(s["score"], s["confidence"]) == "test_required"][:5]
-        running = db.query(c, "SELECT name FROM experiments WHERE status='running' ORDER BY id DESC LIMIT 5")
-        drafts = db.query(c, "SELECT title, platform, status FROM content_drafts WHERE status='draft' ORDER BY id DESC LIMIT 5")
+        tasks = []
+
+        def task(name, priority, reason, product=None, minutes=15, next_action="", deadline=None):
+            tasks.append({"name": name, "priority": priority, "reason": reason,
+                          "product": product, "est_minutes": minutes, "deadline": deadline,
+                          "done": False, "next_action": next_action})
+
+        for p, s in scored:
+            gate = compliance_gate(p)
+            if not gate["passed"]:
+                continue  # blocked products never enter test/promote tasks
+            missing = [k for k, v in s["components"].items() if v is None]
+            if missing:
+                task(f"Nghiên cứu: {p['name']}", "cao" if s["score"] else "trung bình",
+                     f"Thiếu dữ liệu: {', '.join(missing[:3])}", p["id"], 20,
+                     "Bổ sung dữ liệu sản phẩm (giá, hoa hồng, đánh giá...)")
+            elif classify(s["score"], s["confidence"], s["components"]) == "test_required":
+                task(f"Thử nghiệm: {p['name']}", "cao", f"Điểm {s['score']} nhưng cần kiểm chứng",
+                     p["id"], 30, "Tạo nội dung thử và đo kết quả")
+            if s["confidence"] and s["confidence"] >= 0.6 and promotable(p, s) and \
+                    classify(s["score"], s["confidence"], s["components"]) == "high_opportunity":
+                task(f"Ưu tiên quảng bá: {p['name']}", "cao", "Điểm cao + quyền quảng bá đã xác minh",
+                     p["id"], 45, "Tạo chiến lược nội dung & Muse prompt")
+
+        for row in db.query(c, "SELECT id, title FROM content_drafts WHERE status='draft' ORDER BY id DESC LIMIT 5"):
+            task(f"Duyệt kịch bản: {row['title'] or 'draft #' + str(row['id'])}", "trung bình",
+                 "Bản nháp chờ duyệt", None, 10, "Mở Content Studio để duyệt")
+        for row in db.query(c, "SELECT id, title FROM content_items WHERE status='ready' ORDER BY id DESC LIMIT 5"):
+            task(f"Đăng video: {row['title'] or row['id']}", "cao", "Video đã sẵn sàng để đăng", None, 15,
+                 "Đăng và cập nhật trạng thái published")
+        for row in db.query(c, "SELECT id, title FROM content_items WHERE status='published' ORDER BY id DESC LIMIT 5"):
+            task(f"Đo lường: {row['title'] or row['id']}", "trung bình", "Video đã đăng cần nhập số liệu",
+                 None, 10, "Nhập views/clicks/orders")
+        for row in db.query(c, "SELECT id, commission_id FROM commission_ledger WHERE state='pending' LIMIT 5"):
+            task(f"Đối soát hoa hồng #{row['commission_id'] or row['id']}", "trung bình",
+                 "Hoa hồng đang chờ xác nhận", None, 10, "Kiểm tra trạng thái từ nền tảng")
+
         budget = app.config["AI_MANAGER"].health().get("budget") or {}
         warnings = []
         if not app.config["AI_MANAGER"].health().get("providers"):
             warnings.append("AI chưa cấu hình.")
-        blocked = [p["name"] for p, s in scored if not compliance_gate(p)["passed"]][:5]
+        ai_ok = app.config.get("AI_LAST_OK")
+        if ai_ok is False:
+            warnings.append("Gemini API đang lỗi – một số tác vụ AI tạm không dùng được.")
+        blocked = [p["name"] for p, s in scored if not compliance_gate(p)["passed"]]
         if blocked:
             warnings.append(f"{len(blocked)} sản phẩm bị chặn bởi compliance gate.")
+        if budget.get("request_limit") and budget.get("requests_today", 0) >= budget["request_limit"] * 0.8:
+            warnings.append("Đã dùng ≥80% giới hạn request AI hôm nay.")
+
+        pri_rank = {"cao": 0, "trung bình": 1, "thấp": 2}
+        tasks.sort(key=lambda t: pri_rank.get(t["priority"], 3))
         return jsonify({
-            "to_research": to_research,
-            "to_test": to_test,
-            "running_experiments": [r["name"] for r in running],
-            "drafts_pending": drafts,
-            "budget": {"cost_known": budget.get("cost_known"), "cost_spent_today": budget.get("cost_spent_today"),
-                       "requests_today": budget.get("requests_today"), "request_limit": budget.get("request_limit")},
-            "warnings": warnings,
-            "products": len(products),
+            "tasks": tasks,
+            "budget": {"cost_known": budget.get("cost_known"),
+                       "cost_spent_today": budget.get("cost_spent_today"),
+                       "requests_today": budget.get("requests_today"),
+                       "request_limit": budget.get("request_limit")},
+            "warnings": warnings, "products": len(products),
+            "ai_available": bool(app.config["AI_MANAGER"].health().get("providers")),
         })
 
     return app

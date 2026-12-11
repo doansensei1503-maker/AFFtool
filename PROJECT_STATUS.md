@@ -1,17 +1,21 @@
 # PROJECT STATUS
 
 Legend: NOT STARTED · IN PROGRESS · IMPLEMENTED · TESTED · BLOCKED
-**Version: 0.4.0 (Directive 009)** · Tests: **68 passed** (`py -m pytest tests -q`)
+**Version: 0.5.0 (Directive 011)** · Tests: **86 passed** (`py -m pytest tests -q`)
 
-| Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
-|---|---|---|---|---|---|---|
-| Product Hunter | IMPLEMENTED | `app/__init__.py`, `public/index.html` | 90% | API tests | Chưa có dữ liệu 100 sản phẩm thật | Thu thập dữ liệu thật |
-| Consumer Intelligence | IMPLEMENTED | `app/intelligence.py` | 85% | API tests | Gateway trả 400 cho gemini-4-carbon lúc chạy live | Chờ gateway ổn định |
-| Content Intelligence | IMPLEMENTED | `app/intelligence.py` | 85% | API tests | Live chưa đo | Live test |
-| Muse Prompt Studio | IMPLEMENTED | `app/intelligence.py` | 85% | API tests | – | – |
-| AI Decision Engine | IMPLEMENTED | `app/__init__.py` | 85% | API test (facts từ code) | – | – |
-| Daily Action Center | IMPLEMENTED | `app/__init__.py`, `public/index.html` | 85% | API test | – | – |
-| Chrome Extension thực tế | NOT VERIFIED | `extension/` | – | – | Chưa test trình duyệt thật | Test thủ công |
+| Module | Trạng thái | Bằng chứng |
+|---|---|---|
+| Product Scoring | TESTED | NaN/Infinity, return_risk, completeness/reliability |
+| Profit Analytics | TESTED | state machine, chống trùng, cost buckets, migration có backup |
+| Product Hunter V2 | TESTED | filter server-side, upsert, PATCH, trend |
+| Consumer Research | TESTED (analysis mock) | reviews + mức bằng chứng |
+| Affiliate Operations | TESTED | links, campaigns, calendar, performance, reconciliation |
+| Daily Action Center V2 | TESTED | task object, loại blocked |
+| Gemini live connection | **BLOCKED** | gateway 400 cho gemini-4-carbon (claude model cùng request → 200) |
+| Chrome Extension E2E | NOT STARTED | chưa test trình duyệt thật |
+
+Chi tiết đầy đủ: `docs/DIRECTIVE_011_EXECUTION_PLAN.md`, `docs/E2E_ACCEPTANCE_REPORT.md`,
+`docs/INDEPENDENT_AUDIT_RESPONSE.md`.
 
 | Module | Trạng thái | File | Hoàn thành | Test | Lỗi | Tiếp theo |
 |---|---|---|---|---|---|---|

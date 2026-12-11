@@ -162,18 +162,22 @@ const views = {
   actions: async () => {
     const a = await api("/api/action-center");
     const b = a.budget || {};
-    const list = (arr) => arr.length ? arr.map(x => `<li>${esc(x)}</li>`).join("") : `<li class="muted">Không có.</li>`;
+    const pri = (p) => pill(p === "cao" ? "reject" : p === "trung bình" ? "test" : "low", p);
+    const tasks = (a.tasks || []).map(t => `<tr>
+        <td>${pri(t.priority)}</td><td>${esc(t.name)}${t.product ? ` <span class="muted">(#${t.product})</span>` : ""}</td>
+        <td>${esc(t.reason)}</td><td>${t.est_minutes}′</td><td>${esc(t.next_action)}</td></tr>`).join("");
     return `<div class="row">
-      <div class="card"><h3>ƯU TIÊN HÔM NAY</h3>
-        <h4>Sản phẩm cần nghiên cứu</h4><ul>${list(a.to_research)}</ul>
-        <h4>Sản phẩm cần thử nghiệm</h4><ul>${list(a.to_test)}</ul>
-        <h4>Nội dung cần sản xuất</h4><ul>${a.drafts_pending.length ? a.drafts_pending.map(d => `<li>${esc(d.title || "draft")} · ${esc(d.platform || "")}</li>`).join("") : `<li class="muted">Không có.</li>`}</ul>
+      <div class="card" style="flex:2"><h3>VIỆC HÔM NAY (${(a.tasks || []).length})</h3>
+        <p class="muted">Hoạt động độc lập với Gemini – dựa trên logic code và dữ liệu đã lưu.</p>
+        <table><thead><tr><th>Ưu tiên</th><th>Công việc</th><th>Lý do</th><th>Phút</th><th>Hành động tiếp</th></tr></thead>
+        <tbody>${tasks || `<tr><td colspan="5" class="muted">Không có việc.</td></tr>`}</tbody></table>
       </div>
-      <div class="card"><h3>HIỆU SUẤT & NGÂN SÁCH</h3>
-        <p>Thử nghiệm đang chạy: <b>${a.running_experiments.length}</b></p>
+      <div class="card"><h3>NGÂN SÁCH & CẢNH BÁO</h3>
+        <p>Sản phẩm: <b>${a.products}</b></p>
+        <p>AI khả dụng: <b>${a.ai_available ? "Có" : "Không"}</b></p>
         <p>Chi phí AI hôm nay: <b>${b.cost_known ? b.cost_spent_today : "Chưa xác định"}</b></p>
         <p>Request AI hôm nay: <b>${b.requests_today ?? "–"}</b> / ${b.request_limit ?? "–"}</p>
-        <h4>Cảnh báo</h4><ul>${list(a.warnings)}</ul>
+        <h4>Cảnh báo</h4><ul>${(a.warnings || []).length ? a.warnings.map(w => `<li>${esc(w)}</li>`).join("") : `<li class="muted">Không có.</li>`}</ul>
       </div>
     </div>`;
   },

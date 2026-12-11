@@ -32,6 +32,9 @@ NUMERIC = set(NUMERIC_RANGES)
 INTEGERS = {"sales_volume", "review_count"}
 MAX_TEXT = 2000
 
+# Fields a user may edit via PATCH (provenance/timestamps are server-owned).
+EDITABLE_FIELDS = set(FIELDS) - {"source"} | {"notes"}
+
 # Characters that make a spreadsheet treat a cell as a formula.
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 

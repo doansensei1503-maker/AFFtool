@@ -49,10 +49,15 @@ CREATE TABLE IF NOT EXISTS experiments (
     notes TEXT
 );
 
+-- Commission ledger: state machine with identity fields so the same commission
+-- moving confirmed -> paid is never counted twice.
 CREATE TABLE IF NOT EXISTS commission_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     experiment_id INTEGER REFERENCES experiments(id) ON DELETE CASCADE,
-    state TEXT NOT NULL,     -- forecast / pending / confirmed / paid
+    commission_id TEXT,          -- provider commission id (dedupe key)
+    order_id TEXT,
+    transaction_id TEXT,
+    state TEXT NOT NULL,     -- forecast / pending / confirmed / paid / cancelled / refunded / adjusted
     amount REAL NOT NULL,
     recorded_at TEXT NOT NULL,
     note TEXT
@@ -124,4 +129,89 @@ CREATE TABLE IF NOT EXISTS content_drafts (
     hashtags TEXT,
     status TEXT DEFAULT 'draft',   -- draft / scheduled / posted
     created_at TEXT NOT NULL
+);
+
+-- Customer reviews (provenance kept, personal info stripped before storage)
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    rating REAL,
+    review_text TEXT NOT NULL,
+    source_url TEXT,
+    collected_at TEXT NOT NULL,
+    data_status TEXT NOT NULL DEFAULT 'manual',   -- real / manual / mock
+    permission_status TEXT DEFAULT 'unknown'
+);
+
+-- Affiliate links the USER supplies (never generated)
+CREATE TABLE IF NOT EXISTS affiliate_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    platform TEXT,
+    url TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- Campaigns group content + links for one product push
+CREATE TABLE IF NOT EXISTS campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    affiliate_link_id INTEGER REFERENCES affiliate_links(id) ON DELETE SET NULL,
+    status TEXT DEFAULT 'active',   -- active / paused / done
+    created_at TEXT NOT NULL,
+    notes TEXT
+);
+
+-- Content calendar items + per-video performance
+CREATE TABLE IF NOT EXISTS content_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    draft_id INTEGER REFERENCES content_drafts(id) ON DELETE SET NULL,
+    platform TEXT,
+    title TEXT,
+    hook TEXT,
+    script TEXT,
+    cta TEXT,
+    video_id TEXT,
+    status TEXT DEFAULT 'idea',   -- idea/researching/draft/approved/generating/ready/published/measuring/archived
+    publish_date TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS content_performance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_item_id INTEGER REFERENCES content_items(id) ON DELETE CASCADE,
+    recorded_at TEXT NOT NULL,
+    views INTEGER DEFAULT 0,
+    impressions INTEGER DEFAULT 0,
+    avg_watch_time REAL DEFAULT 0,
+    completion_rate REAL DEFAULT 0,
+    likes INTEGER DEFAULT 0,
+    comments INTEGER DEFAULT 0,
+    shares INTEGER DEFAULT 0,
+    saves INTEGER DEFAULT 0,
+    clicks INTEGER DEFAULT 0,
+    orders INTEGER DEFAULT 0,
+    confirmed_orders INTEGER DEFAULT 0,
+    cancelled_orders INTEGER DEFAULT 0,
+    commission REAL DEFAULT 0,
+    cost_gemini REAL DEFAULT 0,
+    cost_muse REAL DEFAULT 0,
+    cost_production REAL DEFAULT 0,
+    hours_spent REAL DEFAULT 0
+);
+
+-- Manual cost entries (Muse, sample product, ads...) per product/campaign
+CREATE TABLE IF NOT EXISTS cost_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+    bucket TEXT NOT NULL,   -- gemini/muse/sample_product/ads/content_production/other
+    amount REAL NOT NULL,
+    recorded_at TEXT NOT NULL,
+    note TEXT
 );

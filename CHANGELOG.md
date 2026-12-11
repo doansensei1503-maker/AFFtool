@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## [0.5.0] – 2026-12-12 (Directive 011)
+### Fixed (P0)
+- `scoring.py`: từ chối NaN/Infinity; `return_risk` ngoài 0–1 không bị ép ngầm; tách
+  `completeness` và `reliability`; `high_opportunity` cần dữ liệu thiết yếu; promotion cần quyền đã xác minh.
+- `/api/ai/settings`: validate toàn bộ trước khi lưu; request lỗi không đổi credential đang hoạt động.
+- `profit.py`: state machine (forecast/pending/confirmed/paid/adjusted/cancelled/refunded);
+  chống cộng trùng theo `commission_id`; bucket chi phí; lợi nhuận trước thuế.
+- `db.py`: migration cộng dồn có backup, không xóa dữ liệu.
+### Added
+- Product Hunter V2: bộ lọc server-side, `PATCH /api/products/:id`, `POST /api/products/upsert`,
+  `GET /api/products/:id/trend`.
+- Consumer Research: `reviews`, phân tích review theo mức bằng chứng.
+- Affiliate operations: `affiliate_links`, `campaigns`, `content_items`, `content_performance`, `cost_entries`.
+- Commission reconciliation API + `/api/products/:id/profit`.
+- Daily Action Center V2: task object (ưu tiên, lý do, phút, hành động tiếp), loại sản phẩm bị chặn.
+### Investigated
+- Gemini HTTP 400: cùng request, `claude-haiku-4-5`→200 nhưng `gemini-4-carbon`→400 ⇒ lỗi phía gateway
+  định tuyến model. **BLOCKED**, không đổi model. Xem `docs/INDEPENDENT_AUDIT_RESPONSE.md`.
+
 ## [0.4.0] – 2026-12-12 (Directive 009)
 ### Added
 - **Product Hunter** (`/api/hunter`): xếp hạng cơ hội, compliance gate, confidence, lọc theo nền tảng/tên,

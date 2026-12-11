@@ -9,12 +9,20 @@ Weights (initial, to be validated against real data):
     seller/product trust .. 10%
     commission stability ... 5%
 
+Assumptions (explicit, not hidden):
+- return_risk is a 0..1 fraction of orders that come back. When it is missing
+  we assume 0.2 (20%) for scoring ONLY - the assumption is reported in
+  `assumptions` so it is never mistaken for verified data.
+
 Missing inputs are NOT invented: each missing component is skipped and the
-remaining weights are renormalised. `confidence` is a data-quality factor
-(0..1): it combines weight coverage with provenance quality, so a product
-scored from mock or low-quality data is clearly less certain.
+remaining weights are renormalised. Two separate quality factors are reported:
+- `completeness` (0..1): how much of the total weight had data.
+- `reliability`  (0..1): provenance quality x stated confidence.
+`confidence` = completeness x reliability.
 """
 from __future__ import annotations
+
+import math
 
 WEIGHTS = {
     "profit": 0.25,
@@ -28,17 +36,23 @@ WEIGHTS = {
 
 REQUIRED = ("name",)
 
+# Essential evidence before a product may be labelled high_opportunity.
+ESSENTIAL_FOR_HIGH = ("profit", "demand", "trust")
+
+DEFAULT_RETURN_RISK = 0.2
+
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return max(lo, min(hi, x))
 
 
 def _num(value):
+    """Finite float or None. Rejects None, bool, NaN, Infinity, non-numeric."""
     try:
         if value is None or isinstance(value, bool):
             return None
         v = float(value)
-        if v != v:  # NaN
+        if not math.isfinite(v):  # NaN or +/-Infinity
             return None
         return v
     except (TypeError, ValueError):
@@ -51,12 +65,20 @@ def _norm01(value):
     return v if v is not None and 0.0 <= v <= 1.0 else None
 
 
-def profit_component(price, commission_rate, commission_amount, return_risk):
+def _norm_risk(value):
+    """Return risk in 0..1 or None. Out-of-range values are NOT silently clamped
+    to a 'safe' value: a 1.5 return_risk is treated as missing (unknown)."""
+    v = _num(value)
+    if v is None or not (0.0 <= v <= 1.0):
+        return None
+    return v
+
+
+def profit_component(price, commission_rate, commission_amount, return_risk, assumptions=None):
     """Normalised profit potential: expected commission per sale after risk."""
     price = _num(price)
     commission_rate = _num(commission_rate)
     commission_amount = _num(commission_amount)
-    return_risk = _num(return_risk)
     if price is not None and price < 0:
         price = None
     if commission_rate is not None and not (0 <= commission_rate <= 100):
@@ -69,7 +91,11 @@ def profit_component(price, commission_rate, commission_amount, return_risk):
         per_sale = price * commission_rate / 100.0
     else:
         return None
-    risk = _norm01(return_risk) if return_risk is not None else 0.2
+    risk = _norm_risk(return_risk)
+    if risk is None:
+        risk = DEFAULT_RETURN_RISK
+        if assumptions is not None:
+            assumptions.append(f"return_risk_missing_assumed_{DEFAULT_RETURN_RISK}")
     expected = per_sale * (1 - risk)
     # 200k VND expected per sale ~= strong; saturates above that.
     return _clamp(expected / 200_000.0)
@@ -95,12 +121,13 @@ DATA_STATUS_QUALITY = {"real": 1.0, "manual": 0.8, "mock": 0.25}
 
 
 def score_product(p: dict) -> dict:
-    """Return {'score': float|None, 'confidence': float, 'components': {...}}."""
+    """Return {'score', 'confidence', 'completeness', 'reliability', 'components', 'assumptions'}."""
+    assumptions: list[str] = []
     competition = _num(p.get("competition_level"))
 
     components = {
         "profit": profit_component(p.get("price"), p.get("commission_rate"),
-                                   p.get("commission_amount"), p.get("return_risk")),
+                                   p.get("commission_amount"), p.get("return_risk"), assumptions),
         "demand": demand_component(p.get("sales_volume"), p.get("review_count"), p.get("rating")),
         "conversion": _norm01(p.get("purchase_intent")),
         "content": _norm01(p.get("content_opportunity")),
@@ -112,22 +139,28 @@ def score_product(p: dict) -> dict:
 
     available = {k: v for k, v in components.items() if v is not None}
     if not available:
-        return {"score": None, "confidence": 0.0, "components": components}
+        return {"score": None, "confidence": 0.0, "completeness": 0.0, "reliability": 0.0,
+                "components": components, "assumptions": assumptions}
 
     total_weight = sum(WEIGHTS[k] for k in available)
     raw = sum(components[k] * WEIGHTS[k] for k in available) / total_weight
 
-    # Confidence = weight coverage x provenance quality x stated confidence.
+    # Two distinct quality factors.
+    completeness = total_weight  # how much of the weight had data
     status = (p.get("data_status") or "manual").lower()
     provenance = DATA_STATUS_QUALITY.get(status, 0.6)
     stated = _norm01(p.get("confidence"))
     stated = 0.5 if stated is None else stated
-    confidence = total_weight * provenance * stated
+    reliability = provenance * stated
+    confidence = completeness * reliability
 
     return {
         "score": round(raw * 100, 1),
         "confidence": round(_clamp(confidence), 3),
+        "completeness": round(_clamp(completeness), 3),
+        "reliability": round(_clamp(reliability), 3),
         "components": {k: (round(v, 3) if v is not None else None) for k, v in components.items()},
+        "assumptions": assumptions,
     }
 
 
@@ -138,16 +171,23 @@ LABELS = (
 )
 
 
-def classify(score, confidence) -> str:
-    if score is None or confidence < 0.3:
+def classify(score, confidence, components=None) -> str:
+    """Classify a score. high_opportunity requires essential evidence."""
+    if score is None or confidence is None or confidence < 0.3:
         return "insufficient_data"
+    essential_ok = True
+    if components is not None:
+        essential_ok = all(components.get(k) is not None for k in ESSENTIAL_FOR_HIGH)
     for threshold, label in LABELS:
         if score >= threshold:
+            if label == "high_opportunity" and not essential_ok:
+                return "test_required"  # downgrade: missing essential evidence
             return label
     return "reject"
 
 
 PERMISSION_BLOCKED = {"denied", "prohibited", "revoked", "expired"}
+PERMISSION_OK = {"granted", "allowed", "approved", "affiliate"}
 
 
 def compliance_gate(p: dict) -> dict:
@@ -165,4 +205,16 @@ def compliance_gate(p: dict) -> dict:
     rate = _num(p.get("commission_rate"))
     if rate is not None and not (0 <= rate <= 100):
         reasons.append("invalid_commission_rate")
-    return {"passed": not reasons, "reasons": reasons}
+    return {"passed": not reasons, "reasons": reasons,
+            "permission_verified": permission in PERMISSION_OK}
+
+
+def promotable(p: dict, score_result: dict | None = None) -> bool:
+    """True only if compliance passes AND promotion permission is verified."""
+    gate = compliance_gate(p)
+    if not gate["passed"] or not gate["permission_verified"]:
+        return False
+    if score_result is not None:
+        return classify(score_result["score"], score_result["confidence"],
+                        score_result["components"]) != "insufficient_data"
+    return True

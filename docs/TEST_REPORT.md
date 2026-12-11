@@ -1,6 +1,24 @@
 # TEST REPORT
 
-**Date:** 2026-12-12 (Directive 009) · **Command:** `py -m pytest tests -q` · **Result:** **68 passed**
+**Date:** 2026-12-12 (Directive 011) · **Command:** `py -m pytest tests -q` · **Result:** **86 passed**
+
+## Nhóm test mới (Directive 011)
+- Scoring: NaN/Infinity, return_risk ngoài khoảng, high_opportunity cần dữ liệu thiết yếu, missing≠verified,
+  promotion cần quyền.
+- Settings: request lỗi giữ credential cũ; host chưa phê duyệt.
+- Profit: state machine chống trùng (confirmed→paid), refund giảm net, cost buckets, reconciliation qua API.
+- Product Hunter V2: filter server-side, upsert idempotent, PATCH không ghi đè bằng rỗng, trend thiếu snapshot.
+- Operations: reviews (từ chối mock), affiliate links/campaign, content status machine,
+  performance metrics, costs, commission transitions.
+- Daily Action Center V2: loại sản phẩm bị chặn, đủ trường task.
+- Migration: backup + ADD COLUMN, dữ liệu cũ giữ nguyên (kiểm tra trên `data/affiliate.db` thật).
+
+## Gemini live
+`gemini-4-carbon` → HTTP 400 (gateway). Cùng request với `claude-haiku-4-5` → 200. **BLOCKED**.
+
+## Chưa test
+- Chrome Extension trong trình duyệt thật.
+- Live acceptance của Consumer/Content/Muse (phụ thuộc Gemini).
 
 ## Nhóm test mới (Directive 009)
 Product Hunter (xếp hạng + compliance), snapshot/history, compare, action-center (không số liệu giả),

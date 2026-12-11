@@ -299,6 +299,35 @@ def test_hunter_ranks_and_flags(client, product_payload):
     assert rows[0]["id"] == pid  # best score first
     mock = [r for r in rows if r["name"] == "Mock item"][0]
     assert mock["compliance"]["passed"] is False
+    # server-side filters
+    only_ok = client.get("/api/hunter?promotable=1").get_json()
+    assert all(r["promotable"] for r in only_ok)
+    by_q = client.get("/api/hunter?q=nồi").get_json()
+    assert len(by_q) == 1 and by_q[0]["id"] == pid
+    missing = client.get("/api/hunter?missing_data=1").get_json()
+    assert all(r["missing_data"] for r in missing)
+
+
+def test_update_and_upsert(client):
+    pid = client.post("/api/products", json={"name": "A", "price": 1000}).get_json()["id"]
+    r = client.patch(f"/api/products/{pid}", json={"price": 2000, "source": "hacked"})
+    body = r.get_json()
+    assert body["price"] == 2000 and body["source"] != "hacked"
+    up = client.post("/api/products/upsert", json={"name": "A2", "platform": "tiktok",
+                                                   "product_id": "X1", "price": 5000})
+    assert up.status_code == 201 and up.get_json()["created"] is True
+    up2 = client.post("/api/products/upsert", json={"name": "A3", "platform": "tiktok",
+                                                    "product_id": "X1", "price": 6000})
+    assert up2.status_code == 200 and up2.get_json()["created"] is False
+    assert up2.get_json()["id"] == up.get_json()["id"]
+
+
+def test_trend_reports_insufficient_data(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.get(f"/api/products/{pid}/trend").get_json()["status"] == "no_snapshots"
+    client.post(f"/api/products/{pid}/snapshot")
+    t = client.get(f"/api/products/{pid}/trend").get_json()
+    assert t["status"] == "ok" and t["windows"]["24h"]["status"] == "insufficient_snapshots"
 
 
 def test_snapshot_and_history(client, product_payload):
@@ -317,8 +346,19 @@ def test_compare(client, product_payload):
 
 def test_action_center_no_fake_numbers(client):
     r = client.get("/api/action-center").get_json()
-    assert "warnings" in r and r["products"] == 0
+    assert "warnings" in r and "tasks" in r and r["products"] == 0
     assert r["budget"]["cost_known"] in (True, False)
+
+
+def test_action_center_excludes_blocked_and_has_task_fields(client, product_payload):
+    client.post("/api/products", json=product_payload)
+    client.post("/api/products", json={"name": "Mock item", "data_status": "mock", "price": 1000})
+    r = client.get("/api/action-center").get_json()
+    names = [t["name"] for t in r["tasks"]]
+    assert all("Mock item" not in n for n in names)  # blocked never listed
+    for t in r["tasks"]:
+        assert {"name", "priority", "reason", "product", "est_minutes",
+                "deadline", "done", "next_action"}.issubset(set(t))
 
 
 def test_consumer_analysis_with_mock_ai(client, product_payload):
@@ -365,9 +405,150 @@ def test_ai_settings_change_invalidates_verified(client):
     client.post("/api/ai/settings", json={"clear_api_key": True})
 
 
+def test_commission_state_machine_no_double_count():
+    from app.profit import commission_totals, valid_transition
+    # same commission moves confirmed -> paid: counted ONCE, in the latest bucket
+    rows = [
+        {"commission_id": "C1", "state": "confirmed", "amount": 100_000},
+        {"commission_id": "C1", "state": "paid", "amount": 100_000},
+        {"commission_id": "C2", "state": "pending", "amount": 50_000},
+    ]
+    t = commission_totals(rows)
+    assert t["confirmed_total"] == 100_000 and t["paid"] == 100_000 and t["confirmed"] == 0
+    assert t["forecast_total"] == 50_000
+    assert valid_transition("confirmed", "paid") is True
+    assert valid_transition("paid", "pending") is False
+    assert valid_transition("cancelled", "paid") is False
+
+
+def test_commission_refund_reduces_net():
+    from app.profit import commission_totals
+    rows = [{"commission_id": "C1", "state": "paid", "amount": 200_000},
+            {"commission_id": "C1", "state": "refunded", "amount": 200_000}]
+    t = commission_totals(rows)
+    assert t["net_confirmed"] == 0.0
+
+
+def test_cost_buckets():
+    from app.profit import cost_totals
+    c = cost_totals({"gemini": 10, "muse": 5, "unknown_bucket": 2})
+    assert c["gemini"] == 10 and c["muse"] == 5 and c["other"] == 2 and c["total"] == 17
+
+
+def test_score_rejects_nan_and_infinity():
+    from app.scoring import score_product
+    s = score_product({"name": "X", "price": float("nan"), "sales_volume": float("inf"),
+                       "rating": 4.5, "purchase_intent": 0.7})
+    assert s["score"] is not None  # other components still usable
+    s2 = score_product({"name": "X", "price": float("nan"), "sales_volume": float("inf"),
+                        "rating": float("nan"), "purchase_intent": float("inf")})
+    assert s2["score"] is None
+
+
+def test_return_risk_out_of_range_is_not_clamped():
+    from app.scoring import profit_component
+    a = []
+    profit_component(100_000, 10, None, 1.5, a)  # out of range -> treated as missing
+    assert "return_risk_missing_assumed_0.2" in a
+    b = []
+    profit_component(100_000, 10, None, 0.5, b)
+    assert b == []
+
+
+def test_high_opportunity_requires_essential_evidence():
+    from app.scoring import classify
+    assert classify(90, 0.9, {"profit": 0.9, "demand": None, "trust": 0.8}) == "test_required"
+    assert classify(90, 0.9, {"profit": 0.9, "demand": 0.8, "trust": 0.8}) == "high_opportunity"
+
+
+def test_missing_data_is_not_verified():
+    from app.scoring import score_product
+    s = score_product({"name": "X", "price": 100_000, "commission_rate": 10})
+    assert s["completeness"] < 1.0
+    assert "return_risk_missing_assumed_0.2" in s["assumptions"]
+
+
+def test_promotion_requires_permission():
+    from app.scoring import promotable
+    assert promotable({"name": "X", "data_status": "real", "permission_status": "granted"}) is True
+    assert promotable({"name": "X", "data_status": "real", "permission_status": "unknown"}) is False
+    assert promotable({"name": "X", "data_status": "real", "permission_status": "denied"}) is False
+
+
+def test_settings_invalid_request_keeps_active_credential(client):
+    client.post("/api/ai/settings", json={"api_key": "sk-good-key-1111"})
+    # invalid base_url -> whole request rejected, key must remain
+    r = client.post("/api/ai/settings", json={"api_key": "sk-new-2222", "base_url": "https://evil.example.com"})
+    assert r.status_code == 400
+    status = client.get("/api/ai/status").get_json()
+    assert status["key_configured"] is True and status["key_hint"].endswith("1111")
+    client.post("/api/ai/settings", json={"clear_api_key": True})
+
+
 def test_ai_settings_rejects_unapproved_host(client):
     r = client.post("/api/ai/settings", json={"base_url": "https://evil.example.com"})
     assert r.status_code == 400
+
+
+def test_review_rejects_mock_and_analyze_requires_data(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.post(f"/api/products/{pid}/reviews",
+                       json={"review_text": "x", "data_status": "mock"}).status_code == 400
+    assert client.post(f"/api/products/{pid}/reviews/analyze").status_code == 400  # no reviews yet
+    r = client.post(f"/api/products/{pid}/reviews",
+                    json={"review_text": "Tốt nhưng giao chậm", "rating": 4, "data_status": "real"})
+    assert r.status_code == 201
+    assert len(client.get(f"/api/products/{pid}/reviews").get_json()) == 1
+
+
+def test_affiliate_link_and_campaign(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.post("/api/affiliate-links", json={"url": "not-a-url"}).status_code == 400
+    lid = client.post("/api/affiliate-links",
+                      json={"url": "https://shopee.vn/x", "product_id": pid}).get_json()["id"]
+    cid = client.post("/api/campaigns", json={"name": "Camp 1", "product_id": pid,
+                                              "affiliate_link_id": lid}).get_json()["id"]
+    assert cid
+
+
+def test_content_item_status_machine(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid, "platform": "tiktok",
+                                                   "title": "V1"}).get_json()["id"]
+    assert client.patch(f"/api/content-items/{cid}", json={"status": "published"}).status_code == 200
+    assert client.patch(f"/api/content-items/{cid}", json={"status": "bogus"}).status_code == 400
+    items = client.get("/api/content-items?status=published").get_json()
+    assert items[0]["id"] == cid
+
+
+def test_performance_metrics_and_costs(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
+    client.post(f"/api/content-items/{cid}/performance",
+                json={"views": 10000, "clicks": 500, "orders": 12, "commission": 300000,
+                      "impressions": 50000, "cost_gemini": 5000, "cost_muse": 2000, "hours_spent": 3})
+    m = client.get(f"/api/content-items/{cid}/metrics").get_json()["metrics"]
+    assert m["ctr"] == 0.01 and m["orders"] == 12
+    assert m["profit"] == 300000 - 7000 and m["profit_per_hour"] is not None
+    assert client.post(f"/api/products/{pid}/costs", json={"bucket": "bogus", "amount": 1}).status_code == 400
+    assert client.post(f"/api/products/{pid}/costs", json={"bucket": "muse", "amount": 1000}).status_code == 201
+    p = client.get(f"/api/products/{pid}/profit").get_json()
+    assert p["costs"]["muse"] == 1000
+
+
+def test_commission_reconciliation(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E1"}).get_json()["id"]
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "C1", "state": "confirmed", "amount": 100000})
+    # confirmed -> paid allowed, no double count
+    assert client.post(f"/api/experiments/{eid}/commissions",
+                       json={"commission_id": "C1", "state": "paid", "amount": 100000}).status_code == 201
+    # paid -> pending forbidden
+    assert client.post(f"/api/experiments/{eid}/commissions",
+                       json={"commission_id": "C1", "state": "pending", "amount": 100000}).status_code == 400
+    p = client.get(f"/api/products/{pid}/profit").get_json()
+    assert p["commission"]["confirmed_total"] == 100000
 
 
 def test_health(client):

@@ -73,9 +73,16 @@ Manifest V3, unpacked. Đã code: popup, side panel, options, background, captur
 pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
 
 ## 12. Kiểm thử thực tế
-`py -m pytest tests -q` → **69 passed** (v0.4.0). Live Gemini: trước là `gemini-4-carbon` VERIFIED (Directive 008);
-hiện gateway trả 400 bad request cho model này (không ổn định). Không tự đổi model.
-Xem `docs/GEMINI_CONNECTION_DIAGNOSTICS.md`.
+`py -m pytest tests -q` → **86 passed** (v0.5.0). Xem `docs/E2E_ACCEPTANCE_REPORT.md`.
+
+## 12e. Directive 011 (2026-12-12)
+- P0: scoring (NaN/Infinity, return_risk, completeness/reliability), settings atomic validate,
+  profit state machine + reconciliation, migration có backup.
+- Product Hunter V2 (filters/upsert/PATCH/trend), Consumer Research (reviews), Affiliate Operations
+  (links/campaigns/calendar/performance/costs), Daily Action Center V2.
+- Gemini: **BLOCKED** – cùng request, `claude-haiku-4-5`→200 nhưng `gemini-4-carbon`→400 ⇒ lỗi gateway
+  định tuyến model. Không đổi model, không retry 400.
+- Kế hoạch & báo cáo: `docs/DIRECTIVE_011_EXECUTION_PLAN.md`, `docs/INDEPENDENT_AUDIT_RESPONSE.md`.
 
 ## 12d. Lưu ý vận hành AI
 - Khi provider thật đã cấu hình mà lỗi, hệ thống báo lỗi thật; Mock chỉ dùng khi CHƯA có provider thật.
