@@ -1,0 +1,105 @@
+# AI_HANDOVER
+
+> Dành cho chuyên gia AI độc lập (ChatGPT, agent khác) đọc để hiểu toàn bộ dự án mà không cần giải thích lại.
+
+## 1. Tổng quan
+**AFFILIATE INTELLIGENCE & PROFIT SYSTEM** – sản phẩm local-first cho người làm affiliate,
+thương hiệu **Món Đáng Mua**. Giúp chọn sản phẩm đáng bán, hiểu khách hàng, tính lợi nhuận,
+theo dõi thử nghiệm và phân tích bằng AI.
+Repo: https://github.com/doansensei1503-maker/AFFtool · Version 0.1.0
+
+## 2. Mục tiêu kinh doanh
+A. Affiliate marketing (ưu tiên): tìm sản phẩm, tạo nội dung, tối ưu click/đơn/hoa hồng thực nhận.
+B. Thương mại hóa phần mềm (sau): license/subscription khi đã chứng minh giá trị.
+
+## 3. Phạm vi
+Product research, product intelligence, profit analytics, written content assistant,
+Chrome companion. **Không** làm: video AI, avatar, clone video, bot spam, tương tác giả,
+scraping trái điều khoản, tự đăng khi chưa có API chính thức.
+
+## 4. Công nghệ
+- Backend: Python 3.13 + Flask 3.1, SQLite.
+- Frontend: HTML/CSS/vanilla JS SPA (`public/index.html`).
+- Extension: Chrome Manifest V3, JavaScript thuần.
+- AI: provider adapter – GenzShop Gemini gateway (Anthropic Messages protocol), Ollama local, Mock.
+- Test: pytest (19 tests).
+
+## 5. Cấu trúc mã nguồn
+```
+run.py                 entry point (loads .env, create_app)
+app/__init__.py        Flask factory + REST API + static serving
+app/db.py              SQLite helpers
+app/schema.sql         DB schema
+app/scoring.py         opportunity score, classification, compliance gate
+app/profit.py          profit metrics, break-even
+app/importer.py        CSV import/export, validation
+app/ai/manager.py      AI providers + router/retry/breaker/cache/budget
+public/index.html      dashboard SPA
+extension/             MV3 popup, side panel, options, background, common.js
+tests/test_core.py     unit + API tests
+docs/                  research & design documents
+```
+
+## 6. Nghiên cứu đã hoàn thành
+- Project audit (workspace trống, env Windows/Python/Node, Ollama chưa có).
+- API feasibility sơ bộ (GenzShop gateway, TikTok/Shopee cần quyền).
+- Security audit repo (không có credential trong working tree/history).
+- Market/consumer/competitor/growth research: **chưa thực hiện** (NOT STARTED).
+
+## 7. Tính năng đã hoàn thành
+Product CRUD, CSV import/export, compare, watchlist; scoring + classification + compliance gate;
+profit calculator; experiment tracker + commission ledger; AI assistant API + usage log;
+dashboard; extension capture/analysis/pairing; 19 tests pass; smoke test live.
+
+## 8. Đang phát triển
+Không có hạng mục dở dang trong code – phase tiếp theo chưa bắt đầu.
+
+## 9. Chưa bắt đầu
+Content Intelligence nâng cao, TikTok/Shopee connectors, license/activation, backup UI,
+market research thật, E2E tests, packaging.
+
+## 10. API đang tích hợp (không credential)
+| API | Trạng thái | Ghi chú |
+|---|---|---|
+| GenzShop Gemini gateway `/v1/messages` | Adapter xong, mock tested; live BLOCKED | Cần key mới |
+| Ollama `/api/chat` | Adapter xong; chưa cài Ollama | Local fallback |
+| TikTok Shop Open API | Chưa tích hợp | Cần quyền + OAuth |
+| Shopee Affiliate Open API | Chưa tích hợp | Cần quyền |
+
+## 11. Chrome Extension
+Manifest V3, unpacked. Đã code: popup, side panel, options, background, capture dữ liệu công khai,
+pairing token, origin validation, timeout. **Chưa test tay trong Chrome.**
+
+## 12. Kiểm thử thực tế
+`py -m pytest tests -q` → 19 passed. Smoke test live: health 200, tạo sản phẩm (score 65.7,
+conf 0.95, test_required), watchlist, experiment metrics (CVR 4%), AI mock analyze. Chi tiết: `docs/TEST_REPORT.md`.
+
+## 13. Lỗi đã biết
+Xem `docs/KNOWN_ISSUES.md` (thiếu key, thiếu API quyền, Ollama chưa cài, extension chưa test tay).
+
+## 14. Rủi ro kỹ thuật
+- Gateway GenzShop không tài liệu chính thức, có thể đổi protocol / giới hạn quota (429).
+- Điều khoản reseller gateway có thể cấm chia sẻ lại API → cần BYOK hoặc nhà cung cấp khác.
+- Scoring dùng trọng số khởi tạo chưa hiệu chỉnh bằng dữ liệu thật.
+- 8 GB RAM: không thêm dependency nặng.
+
+## 15. Giả định kinh doanh chưa kiểm chứng
+- Affiliate khác sẵn sàng trả tiền cho tool.
+- Local-first đủ hấp dẫn (không cần cloud).
+- BYOK khả thi về điều khoản.
+
+## 16. Quyết định kiến trúc & lý do
+Xem `docs/DECISION_LOG.md`. Tóm tắt: Flask+SQLite (nhẹ), provider adapter (không khóa vendor),
+scoring tính khi đọc (luôn mới), extension localhost-only (bảo mật), không tài liệu giả (trung thực).
+
+## 17. Vấn đề cần chuyên gia AI phản biện
+1. Trọng số scoring có hợp lý? Có nên dùng dữ liệu thật để hiệu chỉnh bằng regression?
+2. Confidence = tổng trọng số có dữ liệu – có đủ chặt chẽ về mặt thống kê?
+3. `sample_ok = orders ≥ 10` – ngưỡng có đủ để kết luận?
+4. Kiến trúc local-first có mở rộng được sang multi-user SaaS?
+5. Cách phân biệt commission forecast/pending/confirmed/paid đã đúng nghiệp vụ chưa?
+6. Rủi ro pháp lý khi dùng dữ liệu từ gateway reseller AI?
+
+## 18. Công việc ưu tiên tiếp theo
+Xem `docs/NEXT_ACTIONS.md`: verify GenzShop key mới, test extension tay, Content Intelligence,
+TikTok/Shopee adapters, backup/license, market research.

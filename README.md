@@ -44,9 +44,10 @@ data/           SQLite database (tự tạo, không commit)
 ```
 
 ## Tài liệu
-- `PROJECT_AUDIT.md` – audit ban đầu
-- `API_RESEARCH.md`, `DATA_FEASIBILITY_MATRIX.md` – khả thi API
-- `PRD.md`, `SYSTEM_ARCHITECTURE.md`, `DATABASE_SCHEMA.md`, `PRODUCT_SCORING.md`
+- [`AI_HANDOVER.md`](AI_HANDOVER.md) – bàn giao cho chuyên gia AI độc lập
+- [`PROJECT_STATUS.md`](PROJECT_STATUS.md) – trạng thái từng module
+- [`CHANGELOG.md`](CHANGELOG.md)
+- `docs/` – master plan, audit, API research, PRD, kiến trúc, schema, scoring, security, test report…
 
 ## Backup / Restore
 Database là file `data/affiliate.db`. Sao lưu = copy file. Restore = chép đè khi app đã tắt.
