@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## [directive-018 checkpoint] – 2026-12-13 (Master Directive 018)
+### Fixed (P0 — product acceptance failure)
+- Root cause of infinite "Đang tải…" confirmed and fixed: centralized `api()` now validates
+  HTTP status/content-type/JSON, and `go()` is a state machine (INITIAL/LOADING/READY/EMPTY/
+  ERROR/CANCELLED) with try/catch, 15s hard timeout, generation guard and retry UI.
+- API client adds timeout, AbortController, cancellation, error classification (400/401/403/
+  404/409/415/422/429/500/503), request ID, idempotency headers for writes, controlled GET retry.
+- Commission `adjusted` is now an EVENT, not a settlement state: pending 100k → adjusted 80k
+  stays pending (verified revenue 0); a paid 200k → adjusted 150k stays verified 150k.
+- EXE bundle now includes `schema.sql`; frozen app writes DB to `%LOCALAPPDATA%\AFFtool`.
+
+### Added
+- Native desktop shell (`scripts/desktop_app.py`, PyWebView/WebView2 + waitress), Win32 named
+  mutex single instance, geometry memory, allowlisted native bridge.
+- Buildable `AFFtool.exe` via `scripts/build_desktop.py` + SHA256SUMS; real screenshots.
+- UI shell: collapsible grouped sidebar, light/dark themes, breadcrumb, focus states.
+- Code-first evidence-grounded product decision report (no "nên bán" without evidence).
+- Watchlist add control + full CRUD/offline E2E; 4 router regression specs.
+
 ## [1.0.0-rc1] – 2026-12-12 (Master Directive 017)
 ### Fixed (P0 — financial integrity)
 - Split the single "commission" number into three distinct truths: **Position** (latest state
