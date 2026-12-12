@@ -45,6 +45,15 @@ class _HealthProbeRollback(Exception):
 
 __version__ = "0.8.0"
 
+
+def _norm_ts(dt) -> str:
+    """Normalize a datetime to UTC ISO with offset (naive input = UTC)."""
+    from app.timeutil import iso
+    from datetime import timezone as _tz
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_tz.utc)
+    return iso(dt)
+
 # Analysis thresholds are CONFIG, not hidden magic numbers (Directive 017 §7.3).
 GOOD_VIDEO_MIN_VIEWS = int(os.environ.get("AFFTOOL_GOOD_VIDEO_VIEWS", "1000"))
 MIN_SAMPLE_ORDERS = int(os.environ.get("AFFTOOL_MIN_SAMPLE_ORDERS", "10"))
@@ -1535,6 +1544,85 @@ def create_app(config: dict | None = None) -> Flask:
             db.execute(conn(), "UPDATE content_versions SET status=? WHERE id=?", (status, vid))
         return jsonify(db.query(conn(), "SELECT * FROM content_versions WHERE id=?", (vid,))[0])
 
+    # ---------- production checklist (Phase 6/9) ----------
+    CHECKLIST_STEPS = ("hook", "script", "caption", "cta", "thumbnail", "caption_tracking_link",
+                       "compliance_check", "recording", "editing", "review", "publish", "measure")
+
+    def _ensure_checklist(c, cid: int) -> None:
+        for step in CHECKLIST_STEPS:
+            c.execute("""INSERT OR IGNORE INTO production_checklist (content_item_id, step, done, created_at)
+                         VALUES (?,?,0,?)""", (cid, step, _now()))
+
+    @app.get("/api/content-items/<int:cid>/checklist")
+    def get_checklist(cid):
+        c = conn()
+        if not db.query(c, "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="content item not found"), 404
+        with c:
+            _ensure_checklist(c, cid)
+        rows = db.query(c, "SELECT * FROM production_checklist WHERE content_item_id=? ORDER BY id", (cid,))
+        done = sum(1 for r in rows if r["done"])
+        return jsonify(items=rows, done=done, total=len(rows),
+                       complete=bool(rows) and done == len(rows))
+
+    @app.patch("/api/content-items/<int:cid>/checklist/<step>")
+    def set_checklist_step(cid, step):
+        data = request.get_json(silent=True) or {}
+        done = data.get("done")
+        if not isinstance(done, bool):
+            return jsonify(error="done phải là true/false"), 400
+        if step not in CHECKLIST_STEPS:
+            return jsonify(error=f"step phải là một trong {list(CHECKLIST_STEPS)}"), 400
+        c = conn()
+        if not db.query(c, "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="content item not found"), 404
+        with c:
+            _ensure_checklist(c, cid)
+            c.execute("""UPDATE production_checklist SET done=?, done_at=?
+                         WHERE content_item_id=? AND step=?""",
+                      (1 if done else 0, _now() if done else None, cid, step))
+        rows = db.query(c, "SELECT * FROM production_checklist WHERE content_item_id=? ORDER BY id", (cid,))
+        done_n = sum(1 for r in rows if r["done"])
+        return jsonify(items=rows, done=done_n, total=len(rows),
+                       complete=bool(rows) and done_n == len(rows))
+
+    # ---------- content assets (user-supplied references only) ----------
+    ASSET_KINDS = ("reference", "script_file", "image_ref", "video_ref", "note")
+
+    @app.post("/api/content-items/<int:cid>/assets")
+    def add_asset(cid):
+        data = request.get_json(silent=True) or {}
+        label = str(data.get("label") or "").strip()
+        if not label or len(label) > 200:
+            return jsonify(error="label bắt buộc (tối đa 200 ký tự)"), 400
+        kind = data.get("kind") or "reference"
+        if kind not in ASSET_KINDS:
+            return jsonify(error=f"kind phải là một trong {list(ASSET_KINDS)}"), 400
+        url = data.get("url")
+        if url and not str(url).startswith(("http://", "https://")):
+            return jsonify(error="url phải là http(s)"), 400
+        c = conn()
+        if not db.query(c, "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="content item not found"), 404
+        # never store media itself - only a reference the user supplies
+        aid = db.execute(c, """INSERT INTO content_assets (content_item_id, product_id, kind, label,
+            url, note, created_at) VALUES (?,?,?,?,?,?,?)""",
+            (cid, data.get("product_id"), kind, label, url or None, data.get("note"), _now()))
+        return jsonify(id=aid), 201
+
+    @app.get("/api/content-items/<int:cid>/assets")
+    def list_assets(cid):
+        return jsonify(db.query(conn(), "SELECT * FROM content_assets WHERE content_item_id=? "
+                                        "ORDER BY id DESC", (cid,)))
+
+    @app.delete("/api/assets/<int:aid>")
+    def delete_asset(aid):
+        if not db.query(conn(), "SELECT id FROM content_assets WHERE id=?", (aid,)):
+            return jsonify(error="not found"), 404
+        db.execute(conn(), "DELETE FROM content_assets WHERE id=?", (aid,))
+        return jsonify(ok=True)
+
+
     # ---------- cost events (the ONLY cost source) ----------
     def _cost_payload(data: dict) -> tuple[dict | None, tuple | None]:
         """Validate cost-event fields. Returns (fields, error_response)."""
@@ -1772,7 +1860,7 @@ def create_app(config: dict | None = None) -> Flask:
             activity_type, started_at, ended_at, duration_minutes, notes, created_at)
             VALUES (?,?,?,?,?,?,?,?,?)""",
             (data.get("product_id"), data.get("campaign_id"), data.get("content_item_id"),
-             data.get("activity_type"), s.isoformat(timespec="seconds"), e.isoformat(timespec="seconds"),
+             data.get("activity_type"), _norm_ts(s), _norm_ts(e),
              minutes, data.get("notes"), _now()))
         return jsonify(id=wid, duration_minutes=minutes), 201
 
@@ -1798,6 +1886,33 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(error="not found"), 404
         db.execute(conn(), "DELETE FROM work_sessions WHERE id=?", (wid,))
         return jsonify(ok=True)
+
+    @app.get("/api/work-sessions/summary")
+    def work_session_summary():
+        """Hours + sessions per activity, using the SAME overlap split as finance."""
+        from app.finance import hours_in_period, undated_hours
+        from app.timeutil import overlap_minutes, resolve_period
+        try:
+            since, until = resolve_period(request.args.get("period", "week"))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        c = conn()
+        rows = db.query(c, "SELECT * FROM work_sessions WHERE started_at < ? AND ended_at > ? "
+                           "ORDER BY started_at DESC", (until, since))
+        by_activity: dict = {}
+        for r in rows:
+            mins = overlap_minutes(r["started_at"], r["ended_at"], since, until)
+            key = r["activity_type"] or "other"
+            by_activity[key] = round(by_activity.get(key, 0.0) + mins, 1)
+        return jsonify(window={"since": since, "until": until},
+                       hours=hours_in_period(c, since, until),
+                       undated_hours=undated_hours(c),
+                       minutes_by_activity=by_activity,
+                       sessions=[{**r,
+                                  "minutes_in_period": round(overlap_minutes(r["started_at"],
+                                                                             r["ended_at"],
+                                                                             since, until), 1)}
+                                 for r in rows])
 
     # ---------- Commission ledger (Finance Center) ----------
     @app.get("/api/commissions")

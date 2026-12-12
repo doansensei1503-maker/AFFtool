@@ -489,6 +489,86 @@ const views = {
       </div></div>`;
   },
 
+  worklog: async () => {
+    const [summary, list] = await Promise.all([
+      api("/api/work-sessions/summary?period=week"), api("/api/work-sessions?period=week"),
+    ]);
+    window._products = window._products || await api("/api/products");
+    const prodOpts = window._products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+    const byAct = Object.entries(summary.minutes_by_activity || {})
+      .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${(v / 60).toFixed(2)} giờ</td></tr>`).join("")
+      || `<tr><td colspan="2" class="muted">Chưa ghi giờ trong tuần này.</td></tr>`;
+    const rows = (summary.sessions || []).map(s => `<tr>
+      <td>#${s.id}</td><td>${esc((s.activity_type || "–"))}</td>
+      <td class="muted">${esc((s.started_at || "").slice(0, 16))}</td>
+      <td class="muted">${esc((s.ended_at || "").slice(0, 16))}</td>
+      <td>${s.minutes_in_period} phút</td>
+      <td><button class="btn ghost" onclick="delSession(${s.id})">Xóa</button></td></tr>`).join("")
+      || `<tr><td colspan="6" class="muted">Chưa có phiên làm việc.</td></tr>`;
+    return `<div class="row">
+      <div class="card"><h3>WORK LOG · TUẦN NÀY</h3>
+        <div class="big">${summary.hours ?? 0} giờ</div>
+        <div class="muted">Tổng giờ trong tuần (phiên qua nửa đêm được chia đúng ngày).</div>
+        ${summary.undated_hours ? `<p class="muted">⚠ ${summary.undated_hours} giờ cũ không có ngày – không tính vào báo cáo kỳ.</p>` : ""}
+        <table style="margin-top:10px"><thead><tr><th>Hoạt động</th><th>Thời lượng</th></tr></thead><tbody>${byAct}</tbody></table>
+      </div>
+      <div class="card"><h3>GHI PHIÊN LÀM VIỆC</h3>
+        <div class="grid" style="grid-template-columns:1fr 1fr">
+          <select id="ws-prod"><option value="">– sản phẩm –</option>${prodOpts}</select>
+          <select id="ws-act"><option value="research">research</option><option value="content">content</option>
+            <option value="production">production</option><option value="ops">ops</option><option value="other">other</option></select>
+          <input id="ws-start" type="datetime-local" title="Bắt đầu"/>
+          <input id="ws-end" type="datetime-local" title="Kết thúc"/>
+        </div>
+        <div class="toolbar"><button class="btn" onclick="addSession()">Lưu phiên</button>
+          <button class="btn ghost" onclick="startTimer()">Bắt đầu đồng hồ</button>
+          <button class="btn ghost" onclick="stopTimer()">Dừng &amp; lưu</button>
+          <span class="muted" id="ws-timer"></span></div>
+        <div class="muted" id="ws-out"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>PHIÊN ĐÃ GHI (tuần)</h3>
+      <table><thead><tr><th>#</th><th>Loại</th><th>Bắt đầu</th><th>Kết thúc</th><th>Trong kỳ</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+  },
+
+  studio: async () => {
+    const [items, drafts, products] = await Promise.all([
+      api("/api/content-items"), api("/api/content-drafts"), api("/api/products")]);
+    window._products = products;
+    const prodOpts = products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+    return `<div class="row">
+      <div class="card"><h3>CONTENT DRAFT</h3>
+        <div class="toolbar">
+          <select id="st-prod"><option value="">– sản phẩm –</option>${prodOpts}</select>
+          <input id="st-title" placeholder="Tên bản nháp"/>
+          <button class="btn" onclick="newDraft()">+ Bản nháp</button>
+        </div>
+        <table><thead><tr><th>#</th><th>Tên</th><th>Sản phẩm</th><th>Phiên bản</th><th></th></tr></thead>
+        <tbody>${drafts.map(d => `<tr><td>${d.id}</td><td>${esc(d.title || "–")}</td>
+          <td>${d.product_id ?? "–"}</td><td class="muted">—</td>
+          <td><button class="btn ghost" onclick="openVersions(${d.id})">Phiên bản</button></td></tr>`).join("")
+          || `<tr><td colspan="5" class="muted">Chưa có bản nháp.</td></tr>`}</tbody></table>
+        <div id="st-versions"></div>
+      </div>
+      <div class="card"><h3>VIDEO &amp; SẢN XUẤT</h3>
+        <div class="toolbar">
+          <select id="st-item" onchange="loadChecklist()"><option value="">– chọn video –</option>
+            ${items.map(i => `<option value="${i.id}">#${i.id} ${esc(i.title || "")}</option>`).join("")}</select>
+          <button class="btn ghost" onclick="loadChecklist()">Tải checklist</button>
+        </div>
+        <div id="st-checklist"><p class="muted">Chọn video để xem checklist sản xuất.</p></div>
+        <h4>ASSETS (tham chiếu do bạn cung cấp)</h4>
+        <div class="toolbar">
+          <input id="st-asset-label" placeholder="Nhãn"/>
+          <input id="st-asset-url" placeholder="https://… (tuỳ chọn)"/>
+          <button class="btn ghost" onclick="addAsset()">+ Asset</button>
+        </div>
+        <div id="st-assets"></div>
+      </div>
+    </div>`;
+  },
+
   ai: async () => {
     const list = await api("/api/products");
     window._products = list;
@@ -1031,6 +1111,111 @@ async function revokeExt(){
   out.classList.remove("hidden");
 }
 
+// ---------- work log ----------
+window._timerStart = null;
+function localNowInput(d = new Date()){
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function startTimer(){
+  window._timerStart = new Date();
+  $("#ws-start").value = localNowInput(window._timerStart);
+  $("#ws-end").value = "";
+  $("#ws-timer").textContent = "Đang chạy…";
+  window._timerTick = setInterval(() => {
+    const s = Math.floor((Date.now() - window._timerStart) / 1000);
+    $("#ws-timer").textContent = `Đang chạy ${Math.floor(s/60)}m ${s%60}s`;
+  }, 1000);
+}
+async function stopTimer(){
+  if (!window._timerStart) return setText("#ws-out", "Đồng hồ chưa chạy.");
+  clearInterval(window._timerTick);
+  $("#ws-end").value = localNowInput(new Date());
+  $("#ws-timer").textContent = "";
+  await addSession();
+  window._timerStart = null;
+}
+async function addSession(){
+  const start = $("#ws-start").value, end = $("#ws-end").value;
+  if (!start || !end) return setText("#ws-out", "Chọn thời gian bắt đầu và kết thúc.");
+  // datetime-local is VN local time -> send as UTC ISO
+  const toIso = v => new Date(v).toISOString();
+  const body = {started_at: toIso(start), ended_at: toIso(end),
+    product_id: $("#ws-prod").value || null, activity_type: $("#ws-act").value};
+  const r = await api("/api/work-sessions", {method:"POST", body: JSON.stringify(body)});
+  if (r.id) { setText("#ws-out", `Đã lưu ${r.duration_minutes} phút.`); go("worklog", true); }
+  else setText("#ws-out", r.error || "Lưu thất bại.");
+}
+async function delSession(id){
+  await api(`/api/work-sessions/${id}`, {method:"DELETE"});
+  go("worklog", true);
+}
+
+// ---------- content studio ----------
+async function newDraft(){
+  const pid = $("#st-prod").value, title = $("#st-title").value.trim();
+  if (!pid || !title) return alert("Chọn sản phẩm và nhập tên bản nháp.");
+  const r = await api(`/api/products/${pid}/content-drafts`, {method:"POST", body: JSON.stringify({title})});
+  if (r.id) go("studio", true); else alert(r.error || "Lỗi tạo bản nháp");
+}
+async function openVersions(did){
+  const vs = await api(`/api/content-drafts/${did}/versions`);
+  const box = $("#st-versions");
+  box.innerHTML = `<h4>Phiên bản của bản nháp #${did}</h4>`
+    + `<div class="toolbar"><input id="v-hook" placeholder="Hook mới"><button class="btn" onclick="addVersion(${did})">+ Lưu phiên bản</button></div>`
+    + `<table><thead><tr><th>v</th><th>Hook</th><th>Trạng thái</th><th></th></tr></thead><tbody>`
+    + (vs.map(v => `<tr><td>${v.version}</td><td>${esc(v.hook || "–")}</td><td>${esc(v.status)}</td>
+        <td><button class="btn ghost" onclick="restoreVersion(${did}, ${v.version})">Khôi phục</button>
+        <button class="btn ghost" onclick="approveVersion(${v.id})">Duyệt</button></td></tr>`).join("")
+       || `<tr><td colspan="4" class="muted">Chưa có phiên bản.</td></tr>`)
+    + `</tbody></table>`;
+}
+async function addVersion(did){
+  const hook = $("#v-hook").value;
+  await api(`/api/content-drafts/${did}/versions`, {method:"POST", body: JSON.stringify({hook})});
+  openVersions(did);
+}
+async function restoreVersion(did, version){
+  await api(`/api/content-drafts/${did}/versions/${version}/restore`, {method:"POST"});
+  openVersions(did);
+}
+async function approveVersion(vid){
+  await api(`/api/content-versions/${vid}`, {method:"PATCH", body: JSON.stringify({status:"approved"})});
+  go("studio", true);
+}
+async function loadChecklist(){
+  const cid = $("#st-item").value;
+  if (!cid) return;
+  const [cl, assets] = await Promise.all([
+    api(`/api/content-items/${cid}/checklist`), api(`/api/content-items/${cid}/assets`)]);
+  $("#st-checklist").innerHTML = `<div class="muted">${cl.done}/${cl.total} bước hoàn thành</div>`
+    + cl.items.map(it => `<label style="display:block;margin-top:6px">
+        <input type="checkbox" ${it.done ? "checked" : ""} onchange="toggleStep(${cid}, '${it.step}', this.checked)">
+        ${esc(it.step)}</label>`).join("");
+  $("#st-assets").innerHTML = (assets.map(a => `<div style="margin-top:6px">
+      <b>${esc(a.label)}</b> <span class="muted">${esc(a.kind)}</span>
+      ${a.url ? ` · <span class="muted">${esc(a.url.slice(0,60))}</span>` : ""}
+      <button class="btn ghost" onclick="delAsset(${a.id}, ${cid})">Xóa</button></div>`).join("")
+      || `<p class="muted">Chưa có asset.</p>`);
+}
+async function toggleStep(cid, step, done){
+  await api(`/api/content-items/${cid}/checklist/${step}`, {method:"PATCH", body: JSON.stringify({done})});
+  loadChecklist();
+}
+async function addAsset(){
+  const cid = $("#st-item").value;
+  if (!cid) return alert("Chọn video trước.");
+  const label = $("#st-asset-label").value.trim();
+  if (!label) return alert("Nhập nhãn asset.");
+  const r = await api(`/api/content-items/${cid}/assets`, {method:"POST",
+    body: JSON.stringify({label, url: $("#st-asset-url").value.trim() || null})});
+  if (r.error) alert(r.error); else loadChecklist();
+}
+async function delAsset(aid, cid){
+  await api(`/api/assets/${aid}`, {method:"DELETE"});
+  loadChecklist();
+}
+
 async function saveAiConfig(){
   const body = {
     base_url: $("#cfg-base").value, model: $("#cfg-model").value,
@@ -1113,6 +1298,7 @@ window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
   const names = {actions:"Việc hôm nay", operator:"AI Operator", hunter:"Product Hunter",
     dashboard:"Command Center", products:"Sản phẩm", operations:"Vận hành",
+    studio:"Content Studio", worklog:"Work Log",
     performance:"Hiệu suất", calendar:"Lịch nội dung", viral:"Viral", reviews:"Reviews",
     compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
     ai:"AI Assistant", settings:"Cài đặt AI"};

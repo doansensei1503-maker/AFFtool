@@ -40,39 +40,147 @@ function parsePrice(text) {
 
 function setText(sel, value) { const el = $(sel); if (el) el.textContent = value == null ? "" : String(value); }
 
+// ---- platform adapters (Directive 017 Phase 3) ----
+// Each adapter reads ONLY public DOM/meta the user is already viewing. If a
+// selector is missing we return null (unknown) - never invent a value.
+const platformAdapters = {
+  tiktok: {
+    // TikTok Shop product pages expose JSON-LD Product schema / og meta.
+    productId(href, doc) {
+      const m = new URL(href).pathname.match(/\/(?:product|p)\/(\d{6,})/) ||
+                new URL(href).pathname.match(/(\d{15,})/);
+      if (m) return m[1];
+      const ld = readJsonLd(doc);
+      return ld && ld.sku ? String(ld.sku) : "";
+    },
+    price(doc) {
+      const ld = readJsonLd(doc);
+      if (ld && ld.offers) {
+        const o = Array.isArray(ld.offers) ? ld.offers[0] : ld.offers;
+        if (o && o.price != null) return String(o.price);
+      }
+      return meta(doc, 'meta[property="product:price:amount"]') || "";
+    },
+    seller(doc) {
+      return meta(doc, 'meta[property="og:site_name"]') || "";
+    },
+  },
+  shopee: {
+    productId(href) {
+      // shopee.vn/<slug>-i.<shopid>.<itemid>
+      const m = new URL(href).pathname.match(/-i\.(\d+)\.(\d+)/);
+      return m ? `${m[1]}.${m[2]}` : "";
+    },
+    price(doc) {
+      // Shopee renders prices with a "₫" suffix inside data attributes.
+      const el = doc.querySelector('[data-testid="product-price"], .pdp-product-price, .price');
+      return el ? (el.getAttribute("data-price") || el.textContent || "") : "";
+    },
+    seller(doc) {
+      const el = doc.querySelector('[data-testid="shop-name"], .shop-name');
+      return el ? (el.textContent || "").trim() : "";
+    },
+  },
+  lazada: {
+    productId(href) {
+      // lazada.vn/products/<slug>-i<itemid>-s<sellerid>.html
+      const m = new URL(href).pathname.match(/-i(\d+)-s(\d+)/) || new URL(href).pathname.match(/\/products\/[^/]*?-i(\d+)/);
+      return m ? m[1] : "";
+    },
+    price(doc) {
+      const ld = readJsonLd(doc);
+      if (ld && ld.offers) {
+        const o = Array.isArray(ld.offers) ? ld.offers[0] : ld.offers;
+        if (o && o.price != null) return String(o.price);
+      }
+      const el = doc.querySelector('[class*="price"], .pdp-price');
+      return el ? (el.textContent || "") : "";
+    },
+    seller(doc) {
+      const el = doc.querySelector('[class*="seller"], .seller-name');
+      return el ? (el.textContent || "").trim() : "";
+    },
+  },
+  other: {
+    productId() { return ""; },
+    price(doc) {
+      return meta(doc, '[itemprop="price"]') || meta(doc, 'meta[property="product:price:amount"]') || "";
+    },
+    seller(doc) { return meta(doc, 'meta[property="og:site_name"]') || ""; },
+  },
+};
+
+function meta(doc, selector) {
+  const el = doc.querySelector(selector);
+  return el ? (el.getAttribute("content") || el.textContent || "").trim() : "";
+}
+
+function readJsonLd(doc) {
+  const scripts = Array.from(doc.querySelectorAll('script[type="application/ld+json"]'));
+  for (const s of scripts) {
+    try {
+      const data = JSON.parse(s.textContent || "{}");
+      const items = Array.isArray(data) ? data : [data];
+      for (const item of items) {
+        if (item && (item["@type"] === "Product" || item["@type"] === "product")) return item;
+      }
+    } catch { /* malformed JSON-LD: skip, never throw */ }
+  }
+  return null;
+}
+
 // Read only PUBLIC page data the user is looking at. No cookies, no tokens.
 async function scrapeActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.url) return null;
   if (tab.url.startsWith("chrome-extension://") || tab.url.startsWith("chrome:")) return null;
 
-  let title = tab.title || "", price = "", ogTitle = "", ogDesc = "", productId = "";
+  const platform = detectPlatform(tab.url);
+  const adapter = platformAdapters[platform] || platformAdapters.other;
+  let title = tab.title || "", price = "", ogTitle = "", ogDesc = "", productId = "", seller = "";
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: () => {
         const g = (s) => { const e = document.querySelector(s); return e ? (e.content || e.textContent || "").trim() : ""; };
+        const ldScripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+        let ld = null;
+        for (const s of ldScripts) {
+          try { const d = JSON.parse(s.textContent || "{}"); const arr = Array.isArray(d) ? d : [d];
+            for (const it of arr) if (it && (it["@type"] === "Product" || it["@type"] === "product")) ld = it;
+          } catch { /* skip */ }
+        }
         return {
           title: g('meta[property="og:title"]') || document.title,
           price: g('[itemprop="price"]') || g('meta[property="product:price:amount"]') ||
-                 g('meta[property="og:price:amount"]') || g('[class*="price"]'),
+                 g('meta[property="og:price:amount"]'),
           desc: g('meta[property="og:description"]') || g('meta[name="description"]'),
-          productId: (location.pathname.match(/(\d{6,})/) || [])[1] || "",
+          priceLd: ld && ld.offers ? String((Array.isArray(ld.offers) ? ld.offers[0] : ld.offers)?.price ?? "") : "",
+          sku: ld && ld.sku ? String(ld.sku) : "",
+          seller: g('meta[property="og:site_name"]'),
         };
       },
     });
     const r = results?.[0]?.result || {};
-    title = r.title || title; price = r.price || ""; ogTitle = r.title || ""; ogDesc = r.desc || "";
-    productId = r.productId || "";
+    title = r.title || title; ogTitle = r.title || ""; ogDesc = r.desc || "";
+    price = r.priceLd || r.price || "";
+    seller = r.seller || "";
+    if (platform === "other" || !r.sku) {
+      // adapter-specific id extraction from URL (no page access needed)
+      try { productId = adapter.productId(tab.url) || r.sku || ""; } catch { productId = r.sku || ""; }
+    } else {
+      productId = adapter.productId(tab.url) || r.sku;
+    }
   } catch { /* page may block injection; user enters manually */ }
 
   return {
     name: (ogTitle || title || "").slice(0, 200),
     price: parsePrice(price),           // null = not readable -> user types it
     price_source: price || null,
-    platform: detectPlatform(tab.url),
+    platform,
     product_url: tab.url,
     product_id: productId || "",
+    shop_name: seller || "",
     notes: ogDesc ? ogDesc.slice(0, 500) : "",
   };
 }

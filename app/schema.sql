@@ -321,6 +321,29 @@ CREATE TABLE IF NOT EXISTS operator_decisions (
     created_at TEXT NOT NULL
 );
 
+-- Production checklist per content item (Directive 017 Phase 6/9)
+CREATE TABLE IF NOT EXISTS production_checklist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_item_id INTEGER NOT NULL REFERENCES content_items(id) ON DELETE CASCADE,
+    step TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0,
+    done_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(content_item_id, step)
+);
+
+-- Content assets: user-supplied references only (never scraped/uploaded media)
+CREATE TABLE IF NOT EXISTS content_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_item_id INTEGER REFERENCES content_items(id) ON DELETE CASCADE,
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL DEFAULT 'reference',  -- reference / script_file / image_ref / video_ref / note
+    label TEXT NOT NULL,
+    url TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
 -- Extension pairing: short-lived one-time codes (never stored in plaintext)
 CREATE TABLE IF NOT EXISTS extension_pairing_codes (
     code_hash TEXT PRIMARY KEY,
