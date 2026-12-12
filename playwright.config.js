@@ -6,6 +6,8 @@ const os = require("os");
 const path = require("path");
 
 const dbPath = path.join(os.tmpdir(), `afftool-e2e-${process.pid}.db`);
+// 'py' is the Windows launcher; Linux CI has 'python' only.
+const PY = process.platform === "win32" ? "py" : "python";
 
 module.exports = defineConfig({
   testDir: "./tests/e2e",
@@ -24,7 +26,7 @@ module.exports = defineConfig({
     { name: "extension", use: { ...devices["Desktop Chrome"] }, testMatch: /extension\.spec\.js/ },
   ],
   webServer: {
-    command: "py tests/e2e/serve_e2e.py",
+    command: `${PY} tests/e2e/serve_e2e.py`,
     url: "http://127.0.0.1:5177/api/health",
     reuseExistingServer: false,
     timeout: 60_000,
