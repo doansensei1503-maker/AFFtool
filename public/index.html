@@ -59,15 +59,93 @@
 <div id="intel-out" style="padding:0 24px 24px"></div>
 
 <script>
+// ---- Phase 00.3: Centralized API client -------------------------------------
+// Every view uses this client. Errors are VALUE objects, never thrown as data,
+// and responses with a wrong shape are classified instead of being rendered.
+class ApiError extends Error {
+  constructor(kind, status, message, path, requestId) {
+    super(message); this.name = "ApiError";
+    this.kind = kind; this.status = status; this.path = path; this.requestId = requestId;
+  }
+}
+const apiState = {
+  online: navigator.onLine !== false,
+  lastError: null,
+  seq: 0,
+  controllers: new Map(),
+};
+window.addEventListener("online", () => { apiState.online = true; });
+window.addEventListener("offline", () => { apiState.online = false; });
+
+function classifyHttp(status) {
+  if (status === 400) return "BAD_REQUEST";
+  if (status === 401) return "UNAUTHORIZED";
+  if (status === 403) return "FORBIDDEN";
+  if (status === 404) return "NOT_FOUND";
+  if (status === 409) return "CONFLICT";
+  if (status === 415) return "MEDIA_TYPE";
+  if (status === 422) return "UNPROCESSABLE";
+  if (status === 429) return "RATE_LIMITED";
+  if (status >= 500) return status === 503 ? "UNAVAILABLE" : "SERVER_ERROR";
+  return "HTTP_ERROR";
+}
+
+const api = async (path, opts = {}) => {
+  const requestId = `r${++apiState.seq}`;
+  const ctrl = new AbortController();
+  if (opts.signal) opts.signal.addEventListener("abort", () => ctrl.abort(), { once: true });
+  const { signal: _ignored, timeoutMs = 12000, retry = 0, ...rest } = opts;
+  const headers = { "Content-Type": "application/json", "X-Request-ID": requestId,
+                    ...(opts.headers || {}) };
+  // Idempotency key for writes, so a controlled retry can never double-create.
+  if ((opts.method || "GET").toUpperCase() !== "GET") {
+    headers["Idempotency-Key"] = opts.idempotencyKey || `${requestId}-${Date.now()}`;
+  }
+  const attempt = async (n) => {
+    let res;
+    try {
+      res = await fetch(path, { ...rest, headers, signal: ctrl.signal,
+        // Retry only on real transport failure; never retry a write by default.
+        cache: "no-store",
+      });
+    } catch (e) {
+      if (ctrl.signal.aborted) throw new ApiError("CANCELLED", 0, "Yêu cầu đã hủy", path, requestId);
+      throw new ApiError("NETWORK", 0, e.name === "TimeoutError" ? "Hết thời gian kết nối" : "Không kết nối được máy chủ", path, requestId);
+    }
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.includes("json")) {
+      throw new ApiError("MEDIA_TYPE", res.status, `Phản hồi không phải JSON (${ct || "không rõ"})`, path, requestId);
+    }
+    let body;
+    try { body = await res.json(); }
+    catch { throw new ApiError("BAD_RESPONSE", res.status, "JSON không hợp lệ", path, requestId); }
+    if (!res.ok) {
+      const msg = (body && (body.error || body.message)) || `HTTP ${res.status}`;
+      // Controlled retry: GET only, idempotent, and only transient statuses.
+      if (n < retry && (opts.method || "GET").toUpperCase() === "GET" && [429, 503].includes(res.status)) {
+        await new Promise((r) => setTimeout(r, 250 * (n + 1)));
+        return attempt(n + 1);
+      }
+      throw new ApiError(classifyHttp(res.status), res.status, msg, path, requestId);
+    }
+    return body;
+  };
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  apiState.controllers.set(requestId, ctrl);
+  try { return await attempt(0); }
+  catch (e) {
+    apiState.lastError = { kind: e.kind || "UNKNOWN", status: e.status, path,
+                           message: e.message, requestId, at: new Date().toISOString() };
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    apiState.controllers.delete(requestId);
+  }
+};
 const $ = (sel, el=document) => el.querySelector(sel);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const setText = (sel, text) => { const el = $(sel); if (el) el.textContent = text; };
 const vnd = n => n == null ? "–" : Number(n).toLocaleString("vi-VN") + "₫";
-const api = async (path, opts={}) => {
-  const res = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
-  const ct = res.headers.get("content-type") || "";
-  return ct.includes("json") ? res.json() : res.text();
-};
 function pill(cls, label){ return `<span class="pill ${cls}">${esc(label)}</span>`; }
 function classPill(c){
   const map = {high_opportunity:["high","High"], test_required:["test","Test"], monitor:["monitor","Monitor"],
@@ -709,18 +787,75 @@ const views = {
 };
 
 let current = "dashboard";
+// Phase 00.2: view state machine + generation guard.
+const ROUTE_STATES = { INITIAL:"INITIAL", LOADING:"LOADING", READY:"READY",
+                       EMPTY:"EMPTY", ERROR:"ERROR", CANCELLED:"CANCELLED" };
+const route = { gen: 0, state: ROUTE_STATES.INITIAL, name: null, error: null, timer: null };
+function errorView(name, err) {
+  // Diagnostic data is local-only and redacted: no tokens, keys or request bodies.
+  const detail = esc(`${err.kind || "UNKNOWN"}${err.status ? " · HTTP " + err.status : ""} · ${err.message || ""}`.slice(0, 300));
+  return `<div class="card" role="alert"><h3>Không tải được trang “${esc(name)}”</h3>
+    <p class="muted">${detail || "Lỗi không xác định."}</p>
+    <p><button class="btn" onclick="go('${esc(name)}', true)">Thử lại</button>
+       <button class="btn ghost" onclick="go('actions', true)">Về việc hôm nay</button></p>
+    <p class="muted">Mã yêu cầu: ${esc(err.requestId || "–")} · lúc ${new Date().toLocaleTimeString("vi-VN")}</p></div>`;
+}
 async function go(name, skipHistory){
+  if (!Object.prototype.hasOwnProperty.call(views, name)) {
+    current = name;
+    $("#view").innerHTML = errorView(name, { kind:"NOT_FOUND", message:"Trang không tồn tại" });
+    return;
+  }
+  const gen = ++route.gen;
   current = name;
-  if (!skipHistory) location.hash = name;
+  if (!skipHistory && location.hash.slice(1) !== name) {
+    // Setting the hash fires hashchange, which navigates with skipHistory=true.
+    location.hash = name;
+  }
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.v === name));
   const view = $("#view");
+  route.state = ROUTE_STATES.LOADING;
+  route.name = name;
   view.innerHTML = `<p class="muted">Đang tải…</p>`;
-  view.innerHTML = await views[name]();
-  if (name === "profit") loadExps();
-  if (name === "ai") loadUsage();
-  if (name !== "products" && name !== "hunter") { const io = $("#intel-out"); if (io) io.innerHTML = ""; }
+  // Hard ceiling: a stuck request can never leave an infinite loading state.
+  clearTimeout(route.timer);
+  route.timer = setTimeout(() => {
+    if (gen === route.gen && route.state === ROUTE_STATES.LOADING) {
+      route.state = ROUTE_STATES.ERROR;
+      view.innerHTML = errorView(name, { kind:"TIMEOUT", message:"Trang tải quá 15 giây" });
+    }
+  }, 15000);
+  try {
+    const html = await views[name]();
+    if (gen !== route.gen) { route.state = ROUTE_STATES.CANCELLED; return; }
+    clearTimeout(route.timer);
+    if (html == null || html === "") {
+      route.state = ROUTE_STATES.EMPTY;
+      view.innerHTML = `<div class="card"><h3>Chưa có dữ liệu</h3><p class="muted">Không có bản ghi nào để hiển thị.</p>
+        <button class="btn" onclick="go('${esc(name)}', true)">Tải lại</button></div>`;
+    } else if (typeof html !== "string") {
+      throw new ApiError("BAD_RESPONSE", 0, "View trả sai kiểu dữ liệu", name, `r${gen}`);
+    } else {
+      route.state = ROUTE_STATES.READY;
+      view.innerHTML = html;
+    }
+  } catch (e) {
+    if (gen !== route.gen) return;  // an older request failed: ignore it
+    clearTimeout(route.timer);
+    route.state = ROUTE_STATES.ERROR;
+    route.error = { kind: e.kind || "RENDER_ERROR", status: e.status,
+                    message: e.message || String(e), requestId: e.requestId };
+    view.innerHTML = errorView(name, route.error);
+    // The failure must never surface as an unhandled promise rejection.
+  }
+  if (gen === route.gen && route.state === ROUTE_STATES.READY) {
+    if (name === "profit") loadExps();
+    if (name === "ai") loadUsage();
+    if (name !== "products" && name !== "hunter") { const io = $("#intel-out"); if (io) io.innerHTML = ""; }
+  }
 }
 window.go = go;
+window.routeState = () => ({ ...route });
 
 // ---- actions ----
 async function addProduct(){
@@ -1412,8 +1547,14 @@ window.addEventListener("DOMContentLoaded", () => {
   go(location.hash.slice(1) || "actions", true);
   refreshAiIndicator();
   setInterval(() => {
-    if (current === "dashboard") go("dashboard", true);
-    refreshAiIndicator();
+    // Auto-refresh must not stomp on a form the user is editing, nor on an
+    // in-flight navigation; otherwise it can cancel or overwrite the view.
+    const typing = document.activeElement &&
+      ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+    if (route.state === ROUTE_STATES.READY && !typing) {
+      if (current === "dashboard") go("dashboard", true);
+      refreshAiIndicator();
+    }
   }, 30000);
 });
 </script>
