@@ -907,6 +907,47 @@ def test_calendar_day_week_month(client, product_payload):
     assert client.patch(f"/api/content-items/{c1}", json={"publish_date": "2026-12-20"}).status_code == 200
 
 
+def test_business_workflow_end_to_end(client, product_payload):
+    """Directive 016 Phase 9: product -> link -> campaign -> content -> performance
+    -> commission -> cost -> profit stays consistent end to end."""
+    payload = {**product_payload, "permission_status": "granted"}
+    pid = client.post("/api/products", json=payload).get_json()["id"]
+    lid = client.post("/api/affiliate-links", json={"product_id": pid, "platform": "tiktok",
+                                                    "url": "https://vt.tiktok.com/x"}).get_json()["id"]
+    camp = client.post("/api/campaigns", json={"name": "C1", "product_id": pid,
+                                               "affiliate_link_id": lid}).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E1",
+                                               "campaign_id": camp}).get_json()["id"]
+    item = client.post("/api/content-items", json={"product_id": pid, "campaign_id": camp,
+                                                   "title": "V1", "platform": "tiktok",
+                                                   "publish_date": "2026-12-12"}).get_json()["id"]
+    client.post(f"/api/content-items/{item}/performance",
+                json={"views": 10000, "clicks": 200, "orders": 8, "commission": 240000,
+                      "cost_gemini": 3000, "cost_production": 2000})
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "TIK123", "state": "paid", "amount": 240000})
+    client.post(f"/api/products/{pid}/costs", json={"bucket": "ads", "amount": 10000, "campaign_id": camp})
+    # product view links everything
+    p = client.get(f"/api/products/{pid}/profit").get_json()
+    assert p["commission"]["net_confirmed"] == 240000
+    assert p["costs"]["total"] == 15000
+    assert p["profit_before_tax"] == 225000
+    # campaign export attributes only this campaign's money, no duplication
+    text = client.get("/api/finance/export.csv?kind=campaigns").get_data(as_text=True)
+    import csv as _csv, io
+    rows = [r for r in _csv.DictReader(io.StringIO(text)) if r["row"] == "campaign"]
+    mine = [r for r in rows if r["campaign_id"] == str(camp)][0]
+    assert float(mine["verified_commission"]) == 240000 and float(mine["costs"]) == 10000
+    # dashboard reflects it, and the content appears in the calendar
+    d = client.get("/api/dashboard?period=all").get_json()
+    assert d["finance"]["confirmed_commission"] >= 240000
+    cal = client.get("/api/calendar?view=day&date=2026-12-12").get_json()
+    assert item in [r["id"] for r in cal["days"]["2026-12-12"]]
+    # everything is traceable: history and audit
+    assert client.get("/api/commissions/TIK123/history").get_json()[0]["amount"] == 240000
+    assert client.get(f"/api/products/{pid}/costs").get_json()[0]["campaign_id"] == camp
+
+
 def test_operations_crud(client, product_payload):
     product_payload["permission_status"] = "granted"
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
