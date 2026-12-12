@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [master, directive-016]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Unit + integration tests (pytest)
+        run: python -m pytest tests -q
+        env:
+          AI_ALLOW_MOCK: "1"
+          EXTENSION_TOKEN: ci-test-token
+      - name: Extension helper tests (node)
+        run: node tests/extension_common.test.js
+      - name: JavaScript syntax check
+        run: |
+          node --check extension/common.js
+          node --check extension/background.js
+          python - <<'PY'
+          import re
+          html = open('public/index.html', encoding='utf-8').read()
+          m = re.search(r'<script>(.*)</script>', html, re.S)
+          open('/tmp/ui.js', 'w', encoding='utf-8').write(m.group(1))
+          PY
+          node --check /tmp/ui.js
