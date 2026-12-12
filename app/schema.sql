@@ -240,6 +240,41 @@ CREATE TABLE IF NOT EXISTS viral_references (
     created_at TEXT NOT NULL
 );
 
+-- Content versions: every edit is a NEW row; old content is never overwritten
+CREATE TABLE IF NOT EXISTS content_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    draft_id INTEGER NOT NULL REFERENCES content_drafts(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    hook TEXT,
+    script TEXT,
+    caption TEXT,
+    cta TEXT,
+    title TEXT,
+    keywords TEXT,
+    hashtags TEXT,
+    ai_model TEXT,
+    change_summary TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',   -- draft / approved / archived
+    created_at TEXT NOT NULL,
+    UNIQUE(draft_id, version)
+);
+
+-- Working time log (Directive 016). Profit per hour uses these DATED sessions,
+-- scoped to the same period as revenue/costs. Legacy experiments.hours_spent is
+-- preserved but treated as undated (excluded from period reports).
+CREATE TABLE IF NOT EXISTS work_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
+    content_item_id INTEGER REFERENCES content_items(id) ON DELETE SET NULL,
+    activity_type TEXT,          -- research / content / production / ops / other
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    notes TEXT,
+    created_at TEXT NOT NULL
+);
+
 -- Audit trail for cost edits/deletes (financial rows are never silently lost)
 CREATE TABLE IF NOT EXISTS cost_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

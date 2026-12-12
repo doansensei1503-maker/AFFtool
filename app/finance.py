@@ -23,6 +23,30 @@ def _rows(conn, sql, params=()):
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
+def _row(conn, sql, params=()):
+    r = conn.execute(sql, params).fetchone()
+    return dict(r) if r else {}
+
+
+def hours_in_period(conn, since: str | None, until: str | None = None) -> float:
+    """DATED working hours inside the period, as decimal hours.
+
+    Only work_sessions count (they have real timestamps). Legacy
+    experiments.hours_spent has no date, so it is excluded from period
+    reports rather than being silently attributed to an arbitrary window.
+    """
+    sql = "SELECT COALESCE(SUM(duration_minutes),0) m FROM work_sessions WHERE 1=1"
+    params: list = []
+    if since:
+        sql += " AND started_at>=?"
+        params.append(since)
+    if until:
+        sql += " AND started_at<?"
+        params.append(until)
+    minutes = _row(conn, sql, params).get("m") or 0
+    return round(float(minutes) / 60.0, 4)
+
+
 def product_finance(conn, product_id: int) -> dict:
     """Full financial picture for one product, computed in code."""
     ledger = _rows(conn, "SELECT * FROM commission_ledger WHERE experiment_id IN "
@@ -73,47 +97,55 @@ def _warnings(totals: dict) -> list[str]:
     return out
 
 
-def portfolio_finance(conn, since: str | None = None) -> dict:
+def portfolio_finance(conn, since: str | None = None, until: str | None = None) -> dict:
     """Totals across all products (for dashboard / action center).
 
-    since (ISO timestamp) scopes BOTH sides to the same window: ledger rows
-    recorded since then and cost rows recorded since then. Foreign-keyed video
-    costs are counted by their snapshot timestamp too. Nothing is estimated.
+    since/until (ISO timestamps) scope BOTH sides to the same window: ledger
+    rows and cost rows recorded inside it, and DATED work sessions. Nothing is
+    estimated; legacy undated hours are never attributed to a window.
     """
-    where_l = " WHERE recorded_at>=?" if since else ""
-    params = (since,) if since else ()
-    all_ledger = _rows(conn, f"SELECT * FROM commission_ledger{where_l} ORDER BY id", params)
+    conds, params = [], []
+    if since:
+        conds.append("recorded_at>=?")
+        params.append(since)
+    if until:
+        conds.append("recorded_at<?")
+        params.append(until)
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    all_ledger = _rows(conn, f"SELECT * FROM commission_ledger{where} ORDER BY id", tuple(params))
     totals = commission_totals(all_ledger)
-    where_c = " WHERE recorded_at>=?" if since else ""
-    manual = _rows(conn, f"SELECT bucket, amount FROM cost_entries{where_c}", params)
+    manual = _rows(conn, f"SELECT bucket, amount FROM cost_entries{where}", tuple(params))
     cost_map: dict[str, float] = {}
     for row in manual:
         cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
-    video = _rows(conn, f"""SELECT COALESCE(SUM(p.cost_gemini),0) g,
+    vconds = ([f"p.{c}" for c in conds]) if conds else []
+    vwhere = (" WHERE " + " AND ".join(vconds)) if vconds else ""
+    video = _row(conn, f"""SELECT COALESCE(SUM(p.cost_gemini),0) g,
                                   COALESCE(SUM(p.cost_production),0) p
                            FROM content_performance p
                            JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
                                  GROUP BY content_item_id) latest ON p.id = latest.mid
-                           {('WHERE p.recorded_at>=?' if since else '')}""", params)[0]
+                           {vwhere}""", tuple(params))
     cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
     cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
     ct = cost_totals(cost_map)
     profit = round(totals["net_confirmed"] - ct["total"], 2)
-    hours = _rows(conn, "SELECT COALESCE(SUM(hours_spent),0) h FROM experiments")[0]["h"]
+    hours = hours_in_period(conn, since, until)
     return {
         "commission": totals,
         "costs": ct,
         "profit_before_tax": profit,
-        "hours_logged": float(hours),
-        "profit_per_hour": round(profit / float(hours), 2) if hours else None,
+        "hours_logged": hours,
+        "hours_source": "work_sessions",
+        "profit_per_hour": round(profit / hours, 2) if hours else None,
         "warnings": _warnings(totals),
     }
 
 
 def period_start(period: str) -> str | None:
-    """ISO start for day/week/month/all. None means 'all time'."""
+    """ISO start (Asia/Ho_Chi_Minh) for day/week/month/all. None means all time."""
     from datetime import datetime, timedelta, timezone
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone(timedelta(hours=7)))
     if period == "day":
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     elif period == "week":
@@ -123,6 +155,22 @@ def period_start(period: str) -> str | None:
     else:
         return None
     return start.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def period_bounds(period: str) -> tuple[str | None, str | None]:
+    """(since, until) for a named period or 'YYYY-MM-DD..YYYY-MM-DD' custom range."""
+    from datetime import datetime, timedelta, timezone
+    tz = timezone(timedelta(hours=7))
+    if period and ".." in period:
+        a, b = period.split("..", 1)
+        try:
+            start = datetime.strptime(a, "%Y-%m-%d").replace(tzinfo=tz)
+            end = datetime.strptime(b, "%Y-%m-%d").replace(tzinfo=tz) + timedelta(days=1)
+            return start.strftime("%Y-%m-%dT%H:%M:%S"), end.strftime("%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            return None, None
+    since = period_start(period)
+    return since, None
 
 
 def campaign_finance(conn) -> dict:

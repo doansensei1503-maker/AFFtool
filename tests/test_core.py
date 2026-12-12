@@ -702,14 +702,29 @@ def test_muse_costs_are_migrated_without_changing_totals(tmp_path):
 
 def test_dashboard_period_scope_and_profit_per_hour(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
-    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E", "hours_spent": 5}).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E"}).get_json()["id"]
     client.post(f"/api/experiments/{eid}/commissions",
                 json={"commission_id": "D1", "state": "paid", "amount": 100_000})
+    # legacy undated hours never count for a period
+    d0 = client.get("/api/dashboard?period=day").get_json()
+    assert d0["finance"]["profit_per_hour"] is None
+    # a dated work session (today) does count
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone(timedelta(hours=7)))
+    r = client.post("/api/work-sessions", json={
+        "product_id": pid, "activity_type": "content",
+        "started_at": (now - timedelta(hours=5)).isoformat(timespec="seconds"),
+        "ended_at": now.isoformat(timespec="seconds")})
+    assert r.status_code == 201 and r.get_json()["duration_minutes"] == 300
     d = client.get("/api/dashboard?period=day").get_json()
     assert d["period"] == "day" and d["since"]
     assert d["finance"]["confirmed_commission"] == 100_000
     assert d["finance"]["profit_per_hour"] == 20_000  # 100k profit / 5h
     assert "campaigns_active" in d and "performance" in d
+    # custom date range is supported
+    today = now.strftime("%Y-%m-%d")
+    dc = client.get(f"/api/dashboard?period={today}..{today}").get_json()
+    assert dc["since"] and dc["until"] and dc["finance"]["confirmed_commission"] == 100_000
 
 
 def test_operator_daily_and_weekly(client, product_payload):
@@ -752,6 +767,124 @@ def test_content_diagnosis_code_findings(client, product_payload):
     assert "views→clicks" in stages and "cost" in stages
     assert d["data_source"] == "performance_snapshot"
     assert client.get("/api/content-items/99999/diagnosis").status_code == 404
+
+
+def test_financial_acceptance_ledger_states_and_period(client, product_payload):
+    """Directive 016 4.7: revenue once per commission, refunds, period scoping."""
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E"}).get_json()["id"]
+
+    def add(**kw):
+        return client.post(f"/api/experiments/{eid}/commissions", json=kw)
+
+    # pending -> confirmed -> paid: revenue counted ONCE, never twice
+    add(commission_id="A", state="pending", amount=100_000)
+    assert client.get(f"/api/products/{pid}/profit").get_json()["commission"]["net_confirmed"] == 0
+    add(commission_id="A", state="confirmed", amount=100_000)
+    assert client.get(f"/api/products/{pid}/profit").get_json()["commission"]["net_confirmed"] == 100_000
+    add(commission_id="A", state="paid", amount=100_000)
+    assert client.get(f"/api/products/{pid}/profit").get_json()["commission"]["net_confirmed"] == 100_000
+    # paid -> refunded: excluded from revenue, reported separately
+    add(commission_id="A", state="refunded", amount=100_000)
+    c = client.get(f"/api/products/{pid}/profit").get_json()["commission"]
+    assert c["net_confirmed"] == 0 and c["refunded"] == 100_000
+    # partial refund: new row with the REMAINING amount
+    add(commission_id="B", state="paid", amount=200_000)
+    add(commission_id="B", state="adjusted", amount=150_000)
+    assert client.get(f"/api/products/{pid}/profit").get_json()["commission"]["net_confirmed"] == 150_000
+    # duplicate identity: the latest row wins, no double count
+    add(commission_id="B", state="paid", amount=150_000)
+    assert client.get(f"/api/products/{pid}/profit").get_json()["commission"]["net_confirmed"] == 150_000
+    # missing id: unreconciled, never verified revenue
+    add(state="paid", amount=70_000)
+    c = client.get(f"/api/products/{pid}/profit").get_json()["commission"]
+    assert c["net_confirmed"] == 150_000 and c["unreconciled_amount"] == 70_000
+    # costs and hours OUTSIDE the day period are not counted in that period
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone(timedelta(hours=7)))
+    cost_id = client.post(f"/api/products/{pid}/costs", json={"bucket": "ads", "amount": 20_000}).get_json()["id"]
+    day = client.get("/api/dashboard?period=day").get_json()
+    assert day["finance"]["costs_total"] >= 20_000
+    old = (now - timedelta(days=40)).isoformat(timespec="seconds")
+    client.post("/api/work-sessions", json={"product_id": pid, "started_at": old,
+                                            "ended_at": (now - timedelta(days=40, hours=-2)).isoformat(timespec="seconds")})
+    assert client.get("/api/dashboard?period=day").get_json()["finance"]["hours_logged"] == 0
+    # 100k revenue, 20k cost, 4h -> 20k profit/hour
+    client.post("/api/work-sessions", json={
+        "product_id": pid,
+        "started_at": (now - timedelta(hours=4)).isoformat(timespec="seconds"),
+        "ended_at": now.isoformat(timespec="seconds")})
+    d = client.get("/api/dashboard?period=day").get_json()
+    assert d["finance"]["hours_logged"] == 4
+    assert d["finance"]["profit_per_hour"] == round(d["finance"]["profit_before_tax"] / 4, 2)
+    assert client.delete(f"/api/costs/{cost_id}").status_code == 200
+
+
+def test_work_session_validation(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.post("/api/work-sessions", json={}).status_code == 400
+    assert client.post("/api/work-sessions", json={"started_at": "x", "ended_at": "y"}).status_code == 400
+    assert client.post("/api/work-sessions", json={"started_at": "2026-01-02T10:00:00",
+                                                   "ended_at": "2026-01-02T09:00:00"}).status_code == 400
+    assert client.post("/api/work-sessions", json={"started_at": "2026-01-02T09:00:00",
+                                                   "ended_at": "2026-01-02T10:00:00",
+                                                   "product_id": 99999}).status_code == 404
+    wid = client.post("/api/work-sessions", json={"product_id": pid, "started_at": "2026-01-02T09:00:00",
+                                                  "ended_at": "2026-01-02T10:30:00"}).get_json()["id"]
+    assert client.get(f"/api/work-sessions?product_id={pid}").get_json()[0]["duration_minutes"] == 90
+    assert client.delete(f"/api/work-sessions/{wid}").status_code == 200
+    assert client.delete(f"/api/work-sessions/{wid}").status_code == 404
+
+
+def test_health_and_pairing_persistence(client):
+    h = client.get("/api/health").get_json()
+    assert h["status"] == "ok" and h["database"]["writable"] is True
+    assert "version" in h and h["extension"]["pairing_token_configured"] in (True, False)
+    assert len(str(h.get("extension", {}))) < 60  # status flag only, never the token
+    # pairing only from extension origin; token persists across app instances
+    assert client.post("/api/extension/pair").status_code == 403
+    origin = {"Origin": "chrome-extension://abc"}
+    t1 = client.post("/api/extension/pair", headers=origin).get_json()["token"]
+    t2 = client.post("/api/extension/pair", headers=origin).get_json()["token"]
+    assert t1 == t2 and len(t1) > 5  # stable across calls (persisted)
+    assert client.get("/api/extension/pairing-status").get_json()["configured"] is True
+    new = client.post("/api/extension/revoke").get_json()
+    assert new["rotated"] is True
+    t3 = client.post("/api/extension/pair", headers=origin).get_json()["token"]
+    assert t3 != t1
+
+
+def test_extension_capture_dedupes_and_requires_token(client, product_payload):
+    origin = {"Origin": "chrome-extension://abc"}
+    payload = {**product_payload, "platform": "tiktok", "product_id": "TT123",
+               "product_url": "https://tiktok.com/x"}
+    assert client.post("/api/extension/capture", json=payload, headers=origin).status_code == 401
+    token = client.post("/api/extension/pair", headers=origin).get_json()["token"]
+    h = {**origin, "X-Extension-Token": token}
+    r1 = client.post("/api/extension/capture", json=payload, headers=h)
+    assert r1.status_code == 201 and r1.get_json()["created"] is True
+    r2 = client.post("/api/extension/capture", json=payload, headers=h)
+    assert r2.status_code == 200 and r2.get_json()["created"] is False
+    assert r2.get_json()["id"] == r1.get_json()["id"]
+    assert len([p for p in client.get("/api/products").get_json()
+                if p["product_id"] == "TT123"]) == 1
+
+
+def test_content_versioning_keeps_history(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    did = client.post(f"/api/products/{pid}/content-drafts", json={"title": "T"}).get_json()["id"]
+    v1 = client.post(f"/api/content-drafts/{did}/versions", json={"hook": "H1", "script": "S1"}).get_json()
+    v2 = client.post(f"/api/content-drafts/{did}/versions", json={"hook": "H2"}).get_json()
+    assert (v1["version"], v2["version"]) == (1, 2)
+    vs = client.get(f"/api/content-drafts/{did}/versions").get_json()
+    assert [v["version"] for v in vs] == [2, 1] and vs[1]["hook"] == "H1"  # old kept
+    r = client.post(f"/api/content-drafts/{did}/versions/1/restore").get_json()
+    assert r["version"] == 3 and r["restored_from"] == 1
+    assert client.get(f"/api/content-drafts/{did}/versions").get_json()[0]["hook"] == "H1"
+    vid = v2["id"]
+    assert client.patch(f"/api/content-versions/{vid}", json={"status": "approved"}).get_json()["status"] == "approved"
+    assert client.patch(f"/api/content-versions/{vid}", json={"status": "bogus"}).status_code == 400
+    assert client.post("/api/content-drafts/99999/versions", json={}).status_code == 404
 
 
 def test_operations_crud(client, product_payload):

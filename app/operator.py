@@ -72,26 +72,35 @@ def daily_plan(conn, tasks: list, finance: dict) -> dict:
             "ai_available": None}
 
 
-def weekly_review(conn, since: str | None) -> dict:
-    """Real week-over-week facts. Missing data stays None - never faked."""
+def weekly_review(conn, since: str | None, until: str | None = None) -> dict:
+    """Real period facts. Missing data stays None - never faked.
+
+    Content ranking is scoped to snapshots recorded INSIDE the period, so a
+    video is never labelled 'best of the week' from all-time data.
+    """
     from app.finance import portfolio_finance
-    cur = portfolio_finance(conn, since)
+    cur = portfolio_finance(conn, since, until)
     profit = cur["profit_before_tax"]
     hours = cur["hours_logged"]
-    best_content = _rows(conn, """SELECT p.content_item_id, p.views, p.clicks, p.orders, p.commission
-                                 FROM content_performance p
-                                 JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                       GROUP BY content_item_id) latest ON p.id = latest.mid
-                                 ORDER BY p.commission DESC LIMIT 5""")
-    worst_content = _rows(conn, """SELECT p.content_item_id, p.views, p.clicks, p.orders, p.commission
-                                  FROM content_performance p
-                                  JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                        GROUP BY content_item_id) latest ON p.id = latest.mid
-                                  ORDER BY p.commission ASC LIMIT 5""")
+    conds, params = [], []
+    if since:
+        conds.append("p.recorded_at>=?")
+        params.append(since)
+    if until:
+        conds.append("p.recorded_at<?")
+        params.append(until)
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    base = f"""SELECT p.content_item_id, p.views, p.clicks, p.orders, p.commission
+               FROM content_performance p
+               JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                     GROUP BY content_item_id) latest ON p.id = latest.mid{where}"""
+    best_content = _rows(conn, base + " ORDER BY p.commission DESC LIMIT 5", tuple(params))
+    worst_content = _rows(conn, base + " ORDER BY p.commission ASC LIMIT 5", tuple(params))
     decisions = _rows(conn, "SELECT product_id, kind, data_status, created_at FROM ai_analyses "
                             "ORDER BY id DESC LIMIT 10")
     return {
         "period_since": since,
+        "content_scoped_to_period": bool(since),
         "profit_before_tax": profit,
         "verified_commission": cur["commission"]["net_confirmed"],
         "pending_commission": cur["commission"]["forecast_total"],

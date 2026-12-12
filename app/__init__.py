@@ -38,6 +38,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+__version__ = "0.7.0"
+
+
 def create_app(config: dict | None = None) -> Flask:
     config = config or {}
     app = Flask(__name__, static_folder=None)
@@ -150,7 +153,29 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- health ----------
     @app.get("/api/health")
     def health():
-        return jsonify(status="ok", version="0.1.0", time=_now())
+        import os
+        from app import __version__ as _v
+        c = conn()
+        db_ok, db_writable = True, True
+        try:
+            c.execute("SELECT 1").fetchone()
+            c.execute("CREATE TEMP TABLE IF NOT EXISTS _health_probe (x INTEGER)")
+            c.execute("INSERT INTO _health_probe VALUES (1)")
+            c.execute("DROP TABLE _health_probe")
+        except Exception:  # noqa: BLE001
+            db_ok, db_writable = False, False
+        manager = app.config["AI_MANAGER"]
+        h = manager.health()
+        return jsonify(status="ok" if db_ok else "degraded", version=_v, time=_now(),
+                       database={"status": "ok" if db_ok else "error",
+                                 "writable": bool(db_writable),
+                                 "path": os.path.basename(app.config["DB_PATH"])},
+                       ai={"providers": [p.get("provider") for p in h.get("providers", [])],
+                           "active": app.config.get("AI_ACTIVE_PROVIDER"),
+                           "mock_only": all(p.get("provider") == "mock" for p in h.get("providers", []))
+                           if h.get("providers") else True},
+                       extension={"pairing_token_configured": bool(app.config.get("EXTENSION_TOKEN"))},
+                       runtime={"platform": os.name, "pid": os.getpid()})
 
     # ---------- products ----------
     def _enrich(p: dict) -> dict:
@@ -557,14 +582,14 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Dashboard ----------
     @app.get("/api/dashboard")
     def dashboard():
-        from app.finance import period_start, portfolio_finance
+        from app.finance import period_bounds, portfolio_finance
         period = request.args.get("period", "all")
-        since = period_start(period)
+        since, until = period_bounds(period)
         c = conn()
         total = db.query(c, "SELECT COUNT(*) AS n FROM products")[0]["n"]
         by_platform = db.query(c, "SELECT COALESCE(platform,'?') AS platform, COUNT(*) AS n FROM products GROUP BY platform")
         exps = db.query(c, "SELECT COUNT(*) AS n, COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders FROM experiments")[0]
-        fin = portfolio_finance(c, since)
+        fin = portfolio_finance(c, since, until)
         # Command Center stage counts - real status columns, never invented
         st = db.query(c, "SELECT data_status AS s, COUNT(*) AS n FROM products GROUP BY data_status")
         content_st = db.query(c, "SELECT status, COUNT(*) AS n FROM content_items GROUP BY status")
@@ -577,7 +602,7 @@ def create_app(config: dict | None = None) -> Flask:
                                        JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
                                              GROUP BY content_item_id) latest ON p.id = latest.mid""")
         good = [r for r in views_by_item if (r["views"] or 0) >= 1000]
-        return jsonify(period=period, since=since, products=total, by_platform=by_platform,
+        return jsonify(period=period, since=since, until=until, products=total, by_platform=by_platform,
                        data_status={r["s"]: r["n"] for r in st},
                        content_status={r["status"]: r["n"] for r in content_st},
                        experiments=exps,
@@ -601,22 +626,47 @@ def create_app(config: dict | None = None) -> Flask:
                                 "warnings": fin["warnings"]})
 
     # ---------- extension pairing ----------
+    PAIR_KEY = "extension_pairing_token"
+
+    def _pairing_token() -> str:
+        """Persisted pairing secret: survives restarts, readable only locally.
+
+        Stored in the local SQLite settings table (the DB file is local and
+        never exposed). It is never logged or returned by /api/health.
+        """
+        tok = app.config.get("EXTENSION_TOKEN") or ""
+        if not tok:
+            tok = get_setting(PAIR_KEY, "")
+        if not tok:
+            tok = secrets.token_urlsafe(24)
+            set_setting(PAIR_KEY, tok)
+        app.config["EXTENSION_TOKEN"] = tok
+        return tok
+
     @app.post("/api/extension/pair")
     def pair_extension():
         # Pairing is only allowed from the extension's own origin.
         origin = request.headers.get("Origin", "")
         if not origin.startswith("chrome-extension://"):
             return jsonify(error="pairing allowed only from chrome extension"), 403
-        token = app.config["EXTENSION_TOKEN"]
-        if not token:
-            token = secrets.token_urlsafe(24)
-            app.config["EXTENSION_TOKEN"] = token
-        return jsonify(token=token)
+        return jsonify(token=_pairing_token())
+
+    @app.get("/api/extension/pairing-status")
+    def pairing_status():
+        return jsonify(configured=bool(app.config.get("EXTENSION_TOKEN") or get_setting(PAIR_KEY, "")))
+
+    @app.post("/api/extension/revoke")
+    def revoke_pairing():
+        """Rotate the pairing token: old extension installs are disconnected."""
+        new = secrets.token_urlsafe(24)
+        set_setting(PAIR_KEY, new)
+        app.config["EXTENSION_TOKEN"] = new
+        return jsonify(ok=True, rotated=True)
 
     @app.post("/api/extension/capture")
     def extension_capture():
         token = request.headers.get("X-Extension-Token", "")
-        expected = app.config["EXTENSION_TOKEN"]
+        expected = _pairing_token()
         if not expected or not secrets.compare_digest(token, expected):
             return jsonify(error="unauthorized"), 401
         origin = request.headers.get("Origin", "")
@@ -628,11 +678,27 @@ def create_app(config: dict | None = None) -> Flask:
         row, err = parse_row(payload, default_source="extension")
         if err:
             return jsonify(error=err), 400
+        c = conn()
+        # Same identity rules as the product service: never INSERT blindly.
+        existing = []
+        if row.get("product_id"):
+            existing = db.query(c, "SELECT id, data_status FROM products WHERE platform IS ? "
+                                   "AND product_id IS ? LIMIT 1",
+                                (row.get("platform"), row["product_id"]))
+        if not existing and row.get("product_url"):
+            existing = db.query(c, "SELECT id, data_status FROM products WHERE product_url=? LIMIT 1",
+                                (row["product_url"],))
+        if existing:
+            pid = existing[0]["id"]
+            row["last_updated"] = _now()
+            sets = ", ".join(f"{k}=?" for k in row)
+            db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*row.values(), pid])
+            return jsonify(id=pid, created=False), 200
         cols = list(row.keys())
         placeholders = ", ".join("?" for _ in cols)
-        pid = db.execute(conn(), f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
-                        [row[c] for c in cols])
-        return jsonify(id=pid), 201
+        pid = db.execute(c, f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
+                         [row[c] for c in cols])
+        return jsonify(id=pid, created=True), 201
 
     # ---------- Product Hunter ----------
     @app.get("/api/hunter")
@@ -1212,6 +1278,59 @@ def create_app(config: dict | None = None) -> Flask:
             out["ai"] = res if res.get("ok") else {"error": res.get("error")}
         return jsonify(out)
 
+    # ---------- content versions ----------
+    @app.post("/api/content-drafts/<int:did>/versions")
+    def add_content_version(did):
+        c = conn()
+        if not db.query(c, "SELECT id FROM content_drafts WHERE id=?", (did,)):
+            return jsonify(error="draft not found"), 404
+        data = request.get_json(silent=True) or {}
+        last = db.query(c, "SELECT MAX(version) v FROM content_versions WHERE draft_id=?", (did,))
+        version = (last[0]["v"] or 0) + 1
+        vid = db.execute(c, """INSERT INTO content_versions (draft_id, version, hook, script, caption,
+            cta, title, keywords, hashtags, ai_model, change_summary, status, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (did, version, data.get("hook"), data.get("script"), data.get("caption"), data.get("cta"),
+             data.get("title"), data.get("keywords"), data.get("hashtags"), data.get("ai_model"),
+             data.get("change_summary"), data.get("status", "draft"), _now()))
+        return jsonify(id=vid, version=version), 201
+
+    @app.get("/api/content-drafts/<int:did>/versions")
+    def list_content_versions(did):
+        return jsonify(db.query(conn(), "SELECT * FROM content_versions WHERE draft_id=? "
+                                        "ORDER BY version DESC", (did,)))
+
+    @app.post("/api/content-drafts/<int:did>/versions/<int:version>/restore")
+    def restore_content_version(did, version):
+        """Restore = create a NEW version with the old content (history kept)."""
+        c = conn()
+        rows = db.query(c, "SELECT * FROM content_versions WHERE draft_id=? AND version=?",
+                        (did, version))
+        if not rows:
+            return jsonify(error="version not found"), 404
+        src = rows[0]
+        last = db.query(c, "SELECT MAX(version) v FROM content_versions WHERE draft_id=?", (did,))
+        new_version = (last[0]["v"] or 0) + 1
+        vid = db.execute(c, """INSERT INTO content_versions (draft_id, version, hook, script, caption,
+            cta, title, keywords, hashtags, change_summary, status, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (did, new_version, src["hook"], src["script"], src["caption"], src["cta"], src["title"],
+             src["keywords"], src["hashtags"], f"restored from v{version}", "draft", _now()))
+        return jsonify(id=vid, version=new_version, restored_from=version), 201
+
+    @app.patch("/api/content-versions/<int:vid>")
+    def update_content_version(vid):
+        data = request.get_json(silent=True) or {}
+        rows = db.query(conn(), "SELECT * FROM content_versions WHERE id=?", (vid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        status = data.get("status")
+        if status is not None and status not in ("draft", "approved", "archived"):
+            return jsonify(error="invalid status"), 400
+        if status:
+            db.execute(conn(), "UPDATE content_versions SET status=? WHERE id=?", (status, vid))
+        return jsonify(db.query(conn(), "SELECT * FROM content_versions WHERE id=?", (vid,))[0])
+
     @app.post("/api/products/<int:pid>/costs")
     def add_cost(pid):
         data = request.get_json(silent=True) or {}
@@ -1379,6 +1498,61 @@ def create_app(config: dict | None = None) -> Flask:
             out["hypotheses"] = (res.get("data") if res.get("ok")
                                  else {"error": res.get("error"), "error_class": res.get("error_class")})
         return jsonify(out)
+
+    # ---------- work sessions (dated working time) ----------
+    @app.post("/api/work-sessions")
+    def add_work_session():
+        from datetime import datetime as _dt
+        from app.validation import InvalidNumber, parse_count
+        data = request.get_json(silent=True) or {}
+        started, ended = data.get("started_at"), data.get("ended_at")
+        try:
+            s, e = _dt.fromisoformat(str(started)), _dt.fromisoformat(str(ended))
+        except (TypeError, ValueError):
+            return jsonify(error="started_at and ended_at must be ISO datetimes"), 400
+        if e < s:
+            return jsonify(error="ended_at before started_at"), 400
+        minutes = int((e - s).total_seconds() // 60)
+        if data.get("duration_minutes") is not None:
+            try:
+                minutes = parse_count(data["duration_minutes"], "duration_minutes")
+            except InvalidNumber as exc:
+                return jsonify(error=str(exc)), 400
+        if minutes <= 0:
+            return jsonify(error="duration must be positive"), 400
+        if data.get("product_id") and not db.query(conn(), "SELECT id FROM products WHERE id=?",
+                                                  (data["product_id"],)):
+            return jsonify(error="product not found"), 404
+        wid = db.execute(conn(), """INSERT INTO work_sessions (product_id, campaign_id, content_item_id,
+            activity_type, started_at, ended_at, duration_minutes, notes, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+            (data.get("product_id"), data.get("campaign_id"), data.get("content_item_id"),
+             data.get("activity_type"), s.isoformat(timespec="seconds"), e.isoformat(timespec="seconds"),
+             minutes, data.get("notes"), _now()))
+        return jsonify(id=wid, duration_minutes=minutes), 201
+
+    @app.get("/api/work-sessions")
+    def list_work_sessions():
+        from app.finance import period_bounds
+        since, until = period_bounds(request.args.get("period", "all"))
+        sql, params = "SELECT * FROM work_sessions WHERE 1=1", []
+        if since:
+            sql += " AND started_at>=?"
+            params.append(since)
+        if until:
+            sql += " AND started_at<?"
+            params.append(until)
+        if request.args.get("product_id"):
+            sql += " AND product_id=?"
+            params.append(request.args["product_id"])
+        return jsonify(db.query(conn(), sql + " ORDER BY started_at DESC", params))
+
+    @app.delete("/api/work-sessions/<int:wid>")
+    def delete_work_session(wid):
+        if not db.query(conn(), "SELECT id FROM work_sessions WHERE id=?", (wid,)):
+            return jsonify(error="not found"), 404
+        db.execute(conn(), "DELETE FROM work_sessions WHERE id=?", (wid,))
+        return jsonify(ok=True)
 
     # ---------- Commission ledger (Finance Center) ----------
     @app.get("/api/commissions")
@@ -1748,11 +1922,11 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/operator/weekly")
     def operator_weekly():
-        from app.finance import period_start
+        from app.finance import period_bounds
         from app.operator import weekly_review
         period = request.args.get("period", "week")
-        since = period_start(period)
-        rep = weekly_review(conn(), since)
+        since, until = period_bounds(period)
+        rep = weekly_review(conn(), since, until)
         rep["ai_available"] = bool(app.config["AI_MANAGER"].health().get("providers"))
         return jsonify(rep)
 
