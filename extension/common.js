@@ -1,4 +1,5 @@
-// Shared popup/side-panel logic.
+// Shared popup/side-panel logic. ALL page data is untrusted: it is only
+// ever written with textContent / DOM value setters, never innerHTML.
 const $ = (s, el = document) => el.querySelector(s);
 const send = (msg) => new Promise((r) => chrome.runtime.sendMessage(msg, r));
 
@@ -12,10 +13,32 @@ function detectPlatform(url) {
   } catch { return "other"; }
 }
 
-function meta(sel) {
-  const el = document.querySelector(sel);
-  return el ? (el.content || el.textContent || "").trim() : "";
+// Parse a Vietnamese-style price: "1.299.000₫", "1,299,000", "129.9", "1.299.000 - 1.499.000".
+// Rule: the right-most separator is a decimal separator ONLY if the digits after it
+// are not a 3-digit group. Thousands separators are removed.
+function parsePrice(text) {
+  if (text == null) return null;
+  // A page may show a range ("1.299.000 - 1.499.000"): take the FIRST number only.
+  const first = String(text).match(/\d[\d.,]*/);
+  if (!first) return null;
+  let s = first[0].replace(/[^\d.,]/g, "").replace(/[.,]+$/, "");
+  if (!s) return null;
+  const lastDot = s.lastIndexOf("."), lastComma = s.lastIndexOf(",");
+  const last = Math.max(lastDot, lastComma);
+  let decimals = "";
+  if (last >= 0) {
+    const tail = s.slice(last + 1);
+    if (tail.length !== 3 && /^\d{1,2}$/.test(tail)) {
+      decimals = "." + tail;
+      s = s.slice(0, last);
+    }
+  }
+  s = s.replace(/[.,]/g, "");
+  const n = Number((s || "0") + decimals);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
+
+function setText(sel, value) { const el = $(sel); if (el) el.textContent = value == null ? "" : String(value); }
 
 // Read only PUBLIC page data the user is looking at. No cookies, no tokens.
 async function scrapeActiveTab() {
@@ -43,10 +66,10 @@ async function scrapeActiveTab() {
     productId = r.productId || "";
   } catch { /* page may block injection; user enters manually */ }
 
-  const priceNum = (String(price).replace(/[^\d]/g, "") || "");
   return {
     name: (ogTitle || title || "").slice(0, 200),
-    price: priceNum ? Number(priceNum) : null,
+    price: parsePrice(price),           // null = not readable -> user types it
+    price_source: price || null,
     platform: detectPlatform(tab.url),
     product_url: tab.url,
     product_id: productId || "",
@@ -54,73 +77,148 @@ async function scrapeActiveTab() {
   };
 }
 
+// Build the preview form with DOM APIs. Nothing from the page becomes HTML.
 function renderCapture(p) {
-  if (!p) { $("#capture-box").innerHTML = `<p class="muted">Không đọc được tab này. Mở trang sản phẩm rồi thử lại.</p>`; return; }
-  $("#capture-box").innerHTML = `
-    <label>Tên sản phẩm<input id="c-name" value="${(p.name || "").replace(/"/g, "&quot;")}"></label>
-    <label>Giá (₫)<input id="c-price" type="number" value="${p.price ?? ""}"></label>
-    <label>Hoa hồng %<input id="c-rate" type="number" step="0.1"></label>
-    <label>Platform<input id="c-platform" value="${p.platform}" readonly></label>
-    <label>Product ID<input id="c-pid" value="${p.product_id || ""}"></label>
-    <label>URL<input id="c-url" value="${(p.product_url || "").replace(/"/g, "&quot;")}" readonly></label>`;
-  $("#capture-data")._raw = p;
+  const box = $("#capture-box");
+  box.textContent = "";
+  if (!p) {
+    const m = document.createElement("p");
+    m.className = "muted";
+    m.textContent = "Không đọc được tab này. Mở trang sản phẩm rồi thử lại.";
+    box.appendChild(m);
+    return;
+  }
+  const field = (label, id, value, attrs = {}) => {
+    const l = document.createElement("label");
+    l.textContent = label;
+    const i = document.createElement("input");
+    i.id = id;
+    Object.entries(attrs).forEach(([k, v]) => i.setAttribute(k, v));
+    i.value = value == null ? "" : String(value);
+    l.appendChild(i);
+    box.appendChild(l);
+  };
+  field("Tên sản phẩm", "c-name", p.name);
+  field("Giá (₫)", "c-price", p.price ?? "", { type: "number", placeholder: "chưa đọc được – nhập tay" });
+  field("Hoa hồng %", "c-rate", "", { type: "number", step: "0.1" });
+  field("Platform", "c-platform", p.platform, { readonly: "readonly" });
+  field("Product ID", "c-pid", p.product_id || "");
+  field("URL", "c-url", p.product_url || "", { readonly: "readonly" });
+  if (p.price_source) {
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.textContent = "Giá đọc được từ trang: " + p.price_source + " – kiểm tra trước khi lưu.";
+    box.appendChild(hint);
+  }
+  box._raw = p;
 }
 
 async function capture() {
-  const raw = $("#capture-data")._raw || {};
+  const box = $("#capture-box");
+  const raw = box._raw || {};
+  if (!raw.product_url && !$("#c-name")?.value) return setText("#capture-out", "Chưa có dữ liệu để lưu.");
+  const priceVal = $("#c-price")?.value;
   const product = {
     ...raw,
     name: $("#c-name")?.value || raw.name,
-    price: $("#c-price")?.value || raw.price,
+    price: priceVal === "" ? null : Number(priceVal),
     commission_rate: $("#c-rate")?.value || null,
     product_id: $("#c-pid")?.value || raw.product_id,
   };
+  setText("#capture-out", "Đang lưu…");
   const res = await send({ type: "CAPTURE", product });
-  $("#capture-out").textContent = res.ok
-    ? `Đã lưu sản phẩm #${res.data.id}`
-    : `Lỗi (${res.status}): ${res.data?.error || "không rõ"}`;
+  // Only report success AFTER the backend confirms.
+  setText("#capture-out", res.ok
+    ? (res.data.created === false ? `Đã cập nhật sản phẩm #${res.data.id}` : `Đã lưu sản phẩm #${res.data.id}`)
+    : `Lỗi (${res.status}): ${res.data?.error || "không rõ"}`);
 }
 
 async function quickAnalyze() {
   const id = $("#a-id")?.value;
   const q = $("#a-q")?.value || "Phân tích cơ hội sản phẩm này.";
-  const res = await send({ type: "API", path: "/api/ai/analyze", opts: { method: "POST", body: { product_id: id || null, question: q } } });
-  const out = $("#a-out");
-  out.textContent = res.data?.text || res.data?.error || `Lỗi ${res.status}`;
+  setText("#a-out", "Đang gọi AI…");
+  const res = await send({ type: "API", path: "/api/ai/analyze",
+    opts: { method: "POST", body: { product_id: id || null, question: q } } });
+  setText("#a-out", res.data?.text || res.data?.error || `Lỗi ${res.status}`);
+}
+
+function renderProductList(list, el) {
+  el.textContent = "";
+  if (!list.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "Chưa có sản phẩm.";
+    el.appendChild(p);
+    return;
+  }
+  list.slice(0, 50).forEach((prod) => {
+    const row = document.createElement("div");
+    row.className = "item";
+    const left = document.createElement("div");
+    const name = document.createElement("b");
+    name.textContent = prod.name;           // untrusted product name
+    const sub = document.createElement("div");
+    sub.className = "muted";
+    sub.textContent = `${prod.platform || ""} · ${prod.opportunity_score ?? "–"} điểm · ${prod.classification || ""}`;
+    left.append(name, sub);
+    const btn = document.createElement("button");
+    btn.className = "watch";
+    btn.textContent = "⭑";
+    btn.dataset.id = prod.id;
+    btn.addEventListener("click", async () => {
+      const r = await send({ type: "API", path: "/api/watchlist",
+        opts: { method: "POST", body: { product_id: Number(btn.dataset.id) } } });
+      btn.textContent = r.ok ? "✓" : "✕";
+    });
+    row.append(left, btn);
+    el.appendChild(row);
+  });
 }
 
 async function listProducts() {
-  const res = await send({ type: "API", path: "/api/products" });
   const el = $("#product-list");
   if (!el) return;
-  if (!res.ok) { el.innerHTML = `<p class="muted">Không kết nối được ứng dụng local (${res.status}). Kiểm tra app đang chạy.</p>`; return; }
-  el.innerHTML = res.data.slice(0, 50).map((p) => `
-    <div class="item">
-      <div><b>${p.name}</b><div class="muted">${p.platform || ""} · ${p.opportunity_score ?? "–"} điểm · ${p.classification}</div></div>
-      <button data-id="${p.id}" class="watch">⭑</button>
-    </div>`).join("") || `<p class="muted">Chưa có sản phẩm.</p>`;
-  el.querySelectorAll(".watch").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const r = await send({ type: "API", path: "/api/watchlist", opts: { method: "POST", body: { product_id: Number(b.dataset.id) } } });
-      b.textContent = r.ok ? "✓" : "✕";
-    }));
+  const res = await send({ type: "API", path: "/api/products" });
+  if (!res.ok) {
+    el.textContent = "";
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = `Không kết nối được ứng dụng local (${res.status}). Kiểm tra app đang chạy.`;
+    el.appendChild(p);
+    return;
+  }
+  renderProductList(Array.isArray(res.data) ? res.data : [], el);
 }
 
 async function saveSettings() {
   await chrome.storage.local.set({ apiBase: $("#s-api").value.trim(), token: $("#s-token").value.trim() });
-  $("#s-out").textContent = "Đã lưu.";
+  setText("#s-out", "Đã lưu.");
+  updateConnectionStatus();
 }
 
 async function loadSettings() {
   const s = await chrome.storage.local.get(["apiBase", "token"]);
   if ($("#s-api")) $("#s-api").value = s.apiBase || "http://127.0.0.1:5000";
   if ($("#s-token")) $("#s-token").value = s.token || "";
+  updateConnectionStatus();
+}
+
+async function updateConnectionStatus() {
+  const res = await send({ type: "API", path: "/api/health" });
+  const ok = res.ok && res.data?.status;
+  setText("#s-status", ok ? `● Đã kết nối · v${res.data.version || "?"}` : "○ Chưa kết nối – mở app AFFtool");
 }
 
 async function pairToken() {
+  setText("#s-out", "Đang lấy token…");
   const res = await send({ type: "API", path: "/api/extension/pair", opts: { method: "POST" } });
-  if (res.ok && res.data.token) { $("#s-token").value = res.data.token; await saveSettings(); }
-  else $("#s-out").textContent = `Không lấy được token (${res.status}).`;
+  if (res.ok && res.data.token) {
+    $("#s-token").value = res.data.token;
+    await saveSettings();
+    setText("#s-out", "Đã ghép nối với AFFtool.");
+  } else {
+    setText("#s-out", `Không lấy được token (${res.status}). Mở AFFtool rồi thử lại.`);
+  }
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

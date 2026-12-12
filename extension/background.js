@@ -8,8 +8,11 @@ async function settings() {
   return { apiBase: s.apiBase || DEFAULT_API, token: s.token || "" };
 }
 
-async function callApi(path, { method = "GET", body = null, auth = false } = {}) {
+async function callApi(path, { method = "GET", body = null, auth } = {}) {
   const { apiBase, token } = await settings();
+  // Writes always carry the pairing token (single place, never per-feature).
+  if (auth === undefined) auth = method !== "GET";
+
   const headers = { "Content-Type": "application/json" };
   if (auth) headers["X-Extension-Token"] = token;
   const controller = new AbortController();
