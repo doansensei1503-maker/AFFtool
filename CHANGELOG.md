@@ -39,9 +39,17 @@
 - **Profit scenario** endpoint + UI; every projection is explicitly labelled and all arithmetic
   stays in code.
 - **Funnel diagnosis** panel in the Performance screen (weakest stage with real numbers).
-- Real-Chromium **Playwright E2E** suite (9 specs) covering business flow, finance integrity,
-  Work Log, Studio, Operator, scenario and security guards; dedicated CI `e2e` job.
-- `scripts/package_extension.py` → `dist/mon-dang-mua-extension-1.0.0.zip`.
+- Real-Chromium **Playwright E2E**: 9 core specs + 1 **real MV3 extension** spec
+  (unpacked load, pairing, capture, dedupe, no-overwrite, revoke, SW restart, allowlist);
+  dedicated CI `e2e` job under xvfb.
+- `scripts/package_extension.py` → extension ZIP; `scripts/build_release.py` →
+  reproducible release artifact (`git archive` of the exact commit + SHA256SUMS,
+  refuses a dirty tree and aborts if a secret/forbidden file is found).
+- `scripts/create_shortcuts.ps1` (Desktop + Start Menu, no IDE needed).
+- `docs/REAL_DATA_ONBOARDING.md` + `templates/products_import.csv` (20 real products).
+- Windows fixes found by real-machine testing: launcher UTF-8 console (cp1252 crash),
+  `stop_afftool.bat` block-parsing bug, redirect-safe delay, process-IDENTITY check
+  (never kills another python), `-Yes` for unattended restore, ANSI-safe diagnostics.
 
 ### Known limits (not claimed as done)
 - Gemini/Claude/GPT **live** connection is unverified (no credentials/budget in test env);

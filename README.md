@@ -1,5 +1,5 @@
 # AFFILIATE INTELLIGENCE & PROFIT SYSTEM
-Thương hiệu kênh affiliate: **Món Đáng Mua** · v0.1.0 (Local-first MVP)
+Thương hiệu kênh affiliate: **Món Đáng Mua** · v1.0.0-rc1 (Release Candidate, local-first)
 
 Hệ thống local giúp người làm affiliate: quản lý sản phẩm, chấm điểm cơ hội, tính lợi nhuận,
 theo dõi thử nghiệm, phân tích bằng AI (Gemini gateway / Ollama local / mock) và capture sản phẩm
@@ -15,9 +15,11 @@ bằng Chrome Extension.
 cd d:\appfilate\tool
 py -m pip install -r requirements.txt
 Copy-Item .env.example .env   # rồi điền cấu hình nếu có
-py run.py
+py scripts\run_server.py     # hoặc double-click shortcut "AFFtool" trên Desktop
 ```
-Mở http://127.0.0.1:5000
+Mở http://127.0.0.1:5000 · Dừng an toàn: `scripts\stop_afftool.bat`
+
+Không cần mở IDE: `scripts\create_shortcuts.ps1` tạo shortcut Desktop + Start Menu.
 
 ## Cấu hình AI (kích hoạt một bấm)
 - Mở app → **Cài đặt AI** trên sidebar → dán API Key GenzShop → bấm **"Kiểm tra kết nối & Kích hoạt AI"**.

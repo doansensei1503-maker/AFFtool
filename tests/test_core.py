@@ -721,13 +721,16 @@ def test_dashboard_period_scope_and_profit_per_hour(client, product_payload):
     # legacy undated hours never count for a period
     d0 = client.get("/api/dashboard?period=day").get_json()
     assert d0["finance"]["profit_per_hour"] is None
-    # a dated work session (today) does count
+    # a dated work session (today) does count. Anchor at NOON of the current VN
+    # day: "now - 5h" would cross midnight when the suite runs at 00:xx and the
+    # session would only partially overlap the day window (clock-dependent test).
     from datetime import datetime, timedelta, timezone
     now = datetime.now(timezone(timedelta(hours=7)))
+    noon = now.replace(hour=12, minute=0, second=0, microsecond=0)
     r = client.post("/api/work-sessions", json={
         "product_id": pid, "activity_type": "content",
-        "started_at": (now - timedelta(hours=5)).isoformat(timespec="seconds"),
-        "ended_at": now.isoformat(timespec="seconds")})
+        "started_at": (noon - timedelta(hours=5)).isoformat(timespec="seconds"),
+        "ended_at": noon.isoformat(timespec="seconds")})
     assert r.status_code == 201 and r.get_json()["duration_minutes"] == 300
     d = client.get("/api/dashboard?period=day").get_json()
     assert d["period"] == "day" and d["since"]
@@ -817,18 +820,19 @@ def test_financial_acceptance_ledger_states_and_period(client, product_payload):
     # costs and hours OUTSIDE the day period are not counted in that period
     from datetime import datetime, timedelta, timezone
     now = datetime.now(timezone(timedelta(hours=7)))
+    noon = now.replace(hour=12, minute=0, second=0, microsecond=0)
     cost_id = client.post(f"/api/products/{pid}/costs", json={"bucket": "ads", "amount": 20_000}).get_json()["id"]
     day = client.get("/api/dashboard?period=day").get_json()
     assert day["finance"]["costs_total"] >= 20_000
-    old = (now - timedelta(days=40)).isoformat(timespec="seconds")
+    old = (noon - timedelta(days=40)).isoformat(timespec="seconds")
     client.post("/api/work-sessions", json={"product_id": pid, "started_at": old,
-                                            "ended_at": (now - timedelta(days=40, hours=-2)).isoformat(timespec="seconds")})
+                                            "ended_at": (noon - timedelta(days=40, hours=-2)).isoformat(timespec="seconds")})
     assert client.get("/api/dashboard?period=day").get_json()["finance"]["hours_logged"] == 0
     # 100k revenue, 20k cost, 4h -> 20k profit/hour
     client.post("/api/work-sessions", json={
         "product_id": pid,
-        "started_at": (now - timedelta(hours=4)).isoformat(timespec="seconds"),
-        "ended_at": now.isoformat(timespec="seconds")})
+        "started_at": (noon - timedelta(hours=4)).isoformat(timespec="seconds"),
+        "ended_at": noon.isoformat(timespec="seconds")})
     d = client.get("/api/dashboard?period=day").get_json()
     assert d["finance"]["hours_logged"] == 4
     assert d["finance"]["profit_per_hour"] == round(d["finance"]["profit_before_tax"] / 4, 2)

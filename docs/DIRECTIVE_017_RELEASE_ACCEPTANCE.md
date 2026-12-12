@@ -22,12 +22,15 @@ hạng mục chưa có bằng chứng.
 | Operator decision loop (ghi → trạng thái → đo kết quả) | **ĐẠT** | `tests/test_operator_decisions.py` + E2E |
 | Profit scenario (dự phóng có nhãn, toán do code) | **ĐẠT** | `tests/test_product_scenario.py` + E2E |
 | Funnel diagnosis UI | **ĐẠT** | E2E + API test cũ |
-| Browser E2E (Chromium thật) | **ĐẠT 9/9** | `tests/e2e/core.spec.js` |
+| Browser E2E (Chromium thật, SPA + API) | **ĐẠT 9/9** | `tests/e2e/core.spec.js` |
+| Extension browser E2E (MV3 thật, unpacked) | **ĐẠT** | `tests/e2e/extension.spec.js` — ghép nối, capture, dedupe, không ghi đè, watchlist, analyze, thu hồi token, SW restart, allowlist |
+| Windows runtime lifecycle (máy thật) | **ĐẠT** | PID + health + single instance + stop đúng tiến trình + backup/restore + đường dẫn có dấu cách/tiếng Việt |
 | Gemini Live thật | **CHƯA KIỂM CHỨNG (BLOCKED)** | Không có credentials/ngân sách trong môi trường test |
-| Dữ liệu nghiên cứu thật 20/100 sản phẩm | **CHƯA CÓ (DATA BLOCKED)** | Không tạo dữ liệu giả |
+| Live-site adapter (Shopee/TikTok/Lazada thật) | **CHƯA KIỂM CHỨNG (BLOCKED)** | Cần trang thật người dùng được phép truy cập; không vượt CAPTCHA/anti-bot |
+| Dữ liệu nghiên cứu thật 20/100 sản phẩm | **CHƯA CÓ (DATA BLOCKED)** | Không tạo dữ liệu giả; quy trình: `docs/REAL_DATA_ONBOARDING.md` |
 
-Tổng kiểm thử: **152 pytest** + **3 bộ Node** (common/background/adapters) +
-**9 Playwright spec** trên Chromium thật.
+Tổng kiểm thử: **153 pytest** + **3 bộ Node** (common/background/adapters) +
+**10 Playwright spec** trên Chromium thật (9 core + 1 extension MV3).
 
 ---
 

@@ -51,7 +51,9 @@ def fetch_health(timeout=1):
 def is_afftool(timeout=1) -> bool:
     try:
         status, data = fetch_health(timeout)
-        return status == 200 and isinstance(data, dict) and "database" in data and "runtime" in data
+        # Identity, not just "something answers": our app name, DB and runtime.
+        return (status == 200 and isinstance(data, dict) and data.get("app") == "afftool"
+                and isinstance(data.get("database"), dict) and isinstance(data.get("runtime"), dict))
     except Exception:
         return False
 

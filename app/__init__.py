@@ -190,7 +190,7 @@ def create_app(config: dict | None = None) -> Flask:
             db_ok, db_writable = False, False
         manager = app.config["AI_MANAGER"]
         h = manager.health()
-        return jsonify(status="ok" if db_ok else "degraded", version=_v, time=_now(),
+        return jsonify(status="ok" if db_ok else "degraded", app="afftool", version=_v, time=_now(),
                        database={"status": "ok" if db_ok else "error",
                                  "writable": bool(db_writable),
                                  "path": os.path.basename(app.config["DB_PATH"])},

@@ -6,7 +6,7 @@
 **AFFILIATE INTELLIGENCE & PROFIT SYSTEM** – sản phẩm local-first cho người làm affiliate,
 thương hiệu **Món Đáng Mua**. Giúp chọn sản phẩm đáng bán, hiểu khách hàng, tính lợi nhuận,
 theo dõi thử nghiệm và phân tích bằng AI.
-Repo: https://github.com/doansensei1503-maker/AFFtool · Version 0.7.0
+Repo: https://github.com/doansensei1503-maker/AFFtool · Version 1.0.0-rc1
 
 ## 2. Mục tiêu kinh doanh
 A. Affiliate marketing (ưu tiên): tìm sản phẩm, tạo nội dung, tối ưu click/đơn/hoa hồng thực nhận.
@@ -22,7 +22,7 @@ scraping trái điều khoản, tự đăng khi chưa có API chính thức.
 - Frontend: HTML/CSS/vanilla JS SPA (`public/index.html`).
 - Extension: Chrome Manifest V3, JavaScript thuần.
 - AI: provider adapter – GenzShop Gemini gateway (Anthropic Messages protocol), Ollama local, Mock.
-- Test: pytest (117 tests) + node (`tests/extension_common.test.js`).
+- Test: pytest (153 tests) + node (`tests/extension_common.test.js`, `extension_background.test.js`, `extension_adapters.test.js`) + Playwright E2E trên Chromium thật (`tests/e2e/core.spec.js`, `extension.spec.js`).
 
 ## 5. Cấu trúc mã nguồn
 ```

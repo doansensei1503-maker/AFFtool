@@ -19,7 +19,8 @@ Cập nhật: 2026-12-12. Trạng thái hợp lệ: NOT_STARTED / IN_PROGRESS / 
 | EXT-001 | 3 | P0 | One-time pairing code (hash-only, 5-min TTL, single-use) + revoke rotation | PASS | PASS | PASS | ACCEPTED | `/api/extension/pair-code`, `/api/extension/pair`; replay/expired tests. |
 | EXT-002 | 3 | P0 | Extension proxy allowlist: loopback only + endpoint patterns, fail-closed | PASS | PASS | PASS | ACCEPTED | `extension/background.js`; `tests/extension_background.test.js`. |
 | EXT-003 | 3 | P1 | Platform adapters Shopee/TikTok/Lazada/Generic with product_id/price fidelity | PASS | PASS | PASS | ACCEPTED* | `extension/common.js: platformAdapters` + JSON-LD; `tests/extension_adapters.test.js` (never invents IDs). *Live-site selectors still need real-page verification. |
-| EXT-004 | 3 | P1 | Capture preview/edit/dedupe/upsert/watchlist/quick-analyze | PASS | PASS | PASS | ACCEPTED | Capture dedupe tests; preview DOM-safe. |
+| EXT-004 | 3 | P1 | Capture preview/edit/dedupe/upsert/watchlist/quick-analyze | PASS | PASS | PASS | ACCEPTED | Extension MV3 E2E covers capture→dedupe→watchlist→analyze; no-overwrite of verified data fixed (`extension_capture` merge). |
+| EXT-005 | 3 | P0 | Real MV3 extension E2E in persistent Chromium context | PASS | PASS | PASS | ACCEPTED | `tests/e2e/extension.spec.js`: unpacked load, SW, options/popup, one-time pairing, fixture capture, dedupe, no-overwrite, watchlist, analyze (mock labelled), offline/restart/reconnect, revoke→401, SW restart persistence, allowlist. |
 | AI-001 | 8 | P0 | AI status machine: mock_only vs live VERIFIED | PASS | PASS | PASS | ACCEPTED | `ai_status_dict()` everywhere; health cache 30s. Live Gemini verification: BLOCKED. |
 | AI-002 | 8 | P1 | Operator daily/weekly + decisions table + measured-result loop | PASS | PASS | PASS | ACCEPTED | `/api/operator/decisions` CRUD + review; E2E flag + measure. |
 | UI-001 | 9 | P1 | Work Log timer/manual/history UI | PASS | PASS | PASS | ACCEPTED | `/api/work-sessions/summary` overlap split; E2E session save. |
@@ -28,7 +29,7 @@ Cập nhật: 2026-12-12. Trạng thái hợp lệ: NOT_STARTED / IN_PROGRESS / 
 | UI-004 | 9/4 | P1 | Profit scenario UI (labelled projection) | PASS | PASS | PASS | ACCEPTED | `/api/products/<pid>/scenario`; E2E 20 orders. |
 | TEST-001 | 10 | P0 | Unit/API/financial/security/JS tests; CI | PASS | N/A | PASS | ACCEPTED | 152 pytest + 3 Node suites; CI runs all. |
 | TEST-002 | 10 | P1 | Browser E2E (Playwright/Chromium) | PASS | N/A | PASS | ACCEPTED | `tests/e2e/core.spec.js` — 9/9 passing locally; CI `e2e` job. |
-| TEST-003 | 10 | P1 | Chrome Extension E2E (live sites) | NOT_STARTED | — | BLOCKED | BLOCKED | Requires real marketplace pages + manual pairing; unit-level background/common/adapters PASS. Not claimed. |
+| TEST-003 | 10 | P1 | Chrome Extension E2E (live sites) | NOT_STARTED | — | BLOCKED | BLOCKED | Fixture-level MV3 E2E ACCEPTED (`extension.spec.js`); live marketplaces need real pages + manual pairing. Not claimed. |
 | TEST-004 | 10 | P1 | Windows runtime + backup/restore + migration test | PASS | N/A | PASS | ACCEPTED | `test_runtime_safety.py`; migration idempotent. |
 | BIZ-001 | 11 | P1 | 30-step business workflow acceptance | PASS | PARTIAL | PASS | ACCEPTED (fixture) | `test_business_workflow_end_to_end` + E2E flow. Live/reality acceptance pending real data (BLOCKED). |
 | REL-001 | 12 | P1 | RC packaging: docs, acceptance, extension ZIP, version bump | PASS | PASS | PASS | ACCEPTED | `docs/DIRECTIVE_017_RELEASE_ACCEPTANCE.md`; `scripts/package_extension.py` → `dist/*-1.0.0.zip`; version `1.0.0-rc1`. |
@@ -36,7 +37,7 @@ Cập nhật: 2026-12-12. Trạng thái hợp lệ: NOT_STARTED / IN_PROGRESS / 
 ## Ghi chú trung thực (không tuyên bố quá mức)
 
 - Gemini Live: **BLOCKED** trong môi trường test — không dùng mock để giả vờ đã kết nối.
-- Extension E2E trên site thật (Shopee/TikTok/Lazada): **BLOCKED** — cần trang thật + ghép nối thủ công. Adapter unit-tested, không tuyên bố full support.
+- Extension E2E trên site thật (Shopee/TikTok/Lazada): **BLOCKED** — cần trang thật + ghép nối thủ công. Fixture MV3 E2E đã ACCEPTED.
 - Dữ liệu nghiên cứu thật 20/100 sản phẩm: **DATA COLLECTION BLOCKED** — không tạo dữ liệu giả.
 - Browser E2E (SPA + API): **ĐẠT** trên Chromium thật (9/9 cục bộ), có job CI riêng.
 
