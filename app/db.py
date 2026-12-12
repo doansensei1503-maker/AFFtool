@@ -6,6 +6,7 @@ so mock and real data can never be silently mixed.
 """
 import os
 import sqlite3
+import sys
 import time
 
 SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "schema.sql")
@@ -134,6 +135,23 @@ def _backfill_video_cost_events(conn: sqlite3.Connection) -> int:
     return created
 
 
+def schema_text() -> str:
+    """Load the schema from source, or from the frozen bundle's top-level data."""
+    if os.path.isfile(SCHEMA_PATH):
+        with open(SCHEMA_PATH, "r", encoding="utf-8") as fh:
+            return fh.read()
+    bundled = getattr(sys, "_MEIPASS", None)
+    if bundled:
+        # PyInstaller places the whole app/ folder under afftool_data/.
+        for candidate in ("afftool_schema.sql",
+                          os.path.join("afftool_data", "schema.sql")):
+            p = os.path.join(bundled, candidate)
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as fh:
+                    return fh.read()
+        raise FileNotFoundError(SCHEMA_PATH)
+
+
 def init_db(path: str) -> None:
     """Create schema and apply additive migrations.
 
@@ -143,8 +161,7 @@ def init_db(path: str) -> None:
     backup = _backup(path) if os.path.exists(path) and os.path.getsize(path) > 0 else None
     conn = connect(path)
     try:
-        with open(SCHEMA_PATH, "r", encoding="utf-8") as fh:
-            conn.executescript(fh.read())
+        conn.executescript(schema_text())
         for table, column, decl in MIGRATIONS:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:

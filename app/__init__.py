@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import secrets
 import json
+import sys
 from datetime import datetime, timezone
 
 from flask import Flask, g, has_app_context, jsonify, request, send_from_directory
@@ -63,8 +64,19 @@ def create_app(config: dict | None = None) -> Flask:
     config = config or {}
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # cap request bodies (CSV imports etc.)
-    db_path = config.get("DB_PATH") or os.environ.get("DB_PATH") or os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "affiliate.db")
+    # Source runs keep the legacy data/ path; a FROZEN build stores user data
+    # in %LOCALAPPDATA%/AFFtool so reinstalling/updating never overwrites it.
+    if config.get("DB_PATH") or os.environ.get("DB_PATH"):
+        db_path = config.get("DB_PATH") or os.environ.get("DB_PATH")
+    elif getattr(sys, "frozen", False) and sys.platform == "win32":
+        data_dir = os.path.join(os.environ.get("LOCALAPPDATA",
+                                              os.path.expanduser("~\\AppData\\Local")),
+                                "AFFtool")
+        os.makedirs(data_dir, exist_ok=True)
+        db_path = os.path.join(data_dir, "affiliate.db")
+    else:
+        db_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "data", "affiliate.db")
     app.config["DB_PATH"] = db_path
     app.config["EXTENSION_TOKEN"] = config.get("EXTENSION_TOKEN") or os.environ.get("EXTENSION_TOKEN", "")
     db.init_db(db_path)
