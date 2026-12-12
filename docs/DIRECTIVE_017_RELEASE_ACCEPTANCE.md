@@ -67,6 +67,10 @@ pháp JS; job `e2e` tải Chromium thật và chạy Playwright, lưu trace khi 
 
 - `/api/health` báo `status=ok`, `database.writable=true`, có `version` và
   `runtime.platform`.
+- Vòng đời Windows thật trên máy: launcher ghi `logs/afftool.pid`, health trả
+  `version=1.0.0-rc1`, `writable=true`, `platform=nt`, `pid` khớp PID file;
+  chạy lần hai bị chặn đúng ("đã chạy"); `stop_afftool.bat` chỉ dừng đúng PID
+  đó và giải phóng cổng 5000 (không kill theo cổng).
 - Chuỗi nghiệp vụ: product → affiliate link → campaign → content → experiment →
   commission `confirmed` → cost → `profit_before_tax = 200.000₫` khớp chính xác
   và hiển thị trong UI tài chính.

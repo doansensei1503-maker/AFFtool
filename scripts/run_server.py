@@ -22,6 +22,21 @@ PID_FILE = os.path.join(ROOT, "logs", "afftool.pid")
 HEALTH_URL = f"http://{HOST}:{PORT}/api/health"
 
 
+def force_utf8_console() -> None:
+    """Windows consoles/redirected pipes often default to cp1252/cp437.
+
+    Our operator-facing messages are Vietnamese; without this, printing them
+    would raise UnicodeEncodeError and abort the launcher AFTER the PID file is
+    written (leaving a stale lock). Reconfigure with errors="replace" so the
+    launcher never dies because of console encoding.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def port_in_use() -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
@@ -82,6 +97,7 @@ def wait_health(timeout=20) -> bool:
 
 
 def main() -> int:
+    force_utf8_console()
     pid = existing_pid()
     if pid and pid_alive(pid) and is_afftool(1):
         print(f"AFFtool đã chạy (PID {pid}). Mở http://{HOST}:{PORT}")

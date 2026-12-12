@@ -79,6 +79,28 @@ def test_stop_script_never_uses_port_kill():
     assert ":5000" not in text
 
 
+def test_batch_blocks_have_balanced_parentheses():
+    """A ')' inside a bare echo line closes the surrounding if-block early and
+    produces '- was unexpected at this time'. Guard against reintroducing it."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("stop_afftool.bat", "start_afftool.bat"):
+        path = os.path.join(root, "scripts", name)
+        if not os.path.exists(path):
+            continue
+        depth = 0
+        for i, line in enumerate(open(path, encoding="utf-8", errors="ignore"), 1):
+            body = line.strip()
+            if body.lower().startswith("rem"):
+                continue
+            opens = body.count("(") - body.count("^(")
+            closes = body.count(")") - body.count("^)")
+            if depth > 0 and body.lower().startswith("echo"):
+                assert closes == 0, f"{name}:{i} echo inside block contains ')' -> breaks parsing"
+            depth += opens - closes
+            assert depth >= 0, f"{name}:{i} closes a block that was never opened"
+        assert depth == 0, f"{name}: unbalanced block parentheses (depth={depth})"
+
+
 def test_pairing_code_hash_only_and_expired_rejected(client):
     code = client.post("/api/extension/pair-code").get_json()["pairing_code"]
     conn = db.connect(client.application.config["DB_PATH"])
