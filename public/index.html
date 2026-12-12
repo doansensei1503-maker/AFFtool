@@ -5,37 +5,61 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Món Đáng Mua · Affiliate Intelligence</title>
 <style>
-  :root { --bg:#0f1420; --panel:#171e2e; --line:#26304a; --text:#e8ecf5; --muted:#94a0b8;
-          --accent:#ff7a45; --good:#3ddc97; --warn:#ffcc66; --bad:#ff6b6b; }
+  :root { --bg:#f6f7fb; --panel:#ffffff; --line:#e3e7ef; --text:#171b26; --muted:#64708a;
+          --accent:#ff7a45; --good:#12855c; --warn:#9a6700; --bad:#c22f2f;
+          --shadow:0 1px 3px rgba(20,30,60,.07), 0 8px 24px rgba(20,30,60,.04); }
+  html[data-theme="dark"] { --bg:#0f1420; --panel:#171e2e; --line:#26304a; --text:#e8ecf5;
+          --muted:#94a0b8; --good:#3ddc97; --warn:#ffcc66; --bad:#ff6b6b; --shadow:none; }
   * { box-sizing: border-box; }
-  body { margin:0; font-family: "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; gap:16px; padding:14px 24px; background:var(--panel);
-           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
-  header h1 { font-size:17px; margin:0; } header .brand { color:var(--accent); }
-  nav { display:flex; gap:4px; flex-wrap:wrap; margin-left:auto; }
-  nav button { background:none; border:1px solid transparent; color:var(--muted); padding:6px 10px;
-               border-radius:6px; cursor:pointer; font-size:13px; }
-  nav button.active, nav button:hover { color:var(--text); border-color:var(--line); background:var(--bg); }
-  main { padding:20px 24px; max-width:1200px; margin:0 auto; }
+  body { margin:0; font-family:"Segoe UI", system-ui, "Segoe UI Variable", sans-serif;
+         background:var(--bg); color:var(--text); font-size:14px; }
+  .app-shell { display:grid; grid-template-columns:232px 1fr; min-height:100vh; }
+  .app-shell.collapsed { grid-template-columns:60px 1fr; }
+  .sidebar { background:var(--panel); border-right:1px solid var(--line); padding:12px 10px;
+             position:sticky; top:0; height:100vh; overflow:auto; }
+  .sidebar .brand { color:var(--accent); font-weight:800; }
+  .sidebar h1 { font-size:15px; margin:4px 8px 14px; white-space:nowrap; }
+  .nav-group { margin:14px 10px 4px; color:var(--muted); font-size:10px; font-weight:700;
+               letter-spacing:.08em; text-transform:uppercase; }
+  .sidebar nav { display:flex; flex-direction:column; gap:2px; margin:0; }
+  .sidebar nav button, .nav-toggle { display:block; width:100%; text-align:left; background:none;
+    border:1px solid transparent; color:var(--muted); padding:8px 10px; border-radius:7px;
+    cursor:pointer; font-size:13px; white-space:nowrap; }
+  .sidebar nav button.active, .sidebar nav button:hover { color:var(--text);
+    background:color-mix(in srgb, var(--accent) 10%, transparent); border-color:var(--line); }
+  .app-shell.collapsed .label, .app-shell.collapsed .nav-group { display:none; }
+  .app-shell.collapsed .sidebar nav button { text-align:center; font-size:16px; }
+  .main-col { min-width:0; }
+  header.topbar { display:flex; align-items:center; gap:12px; padding:12px 22px;
+    background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header.topbar h2 { font-size:14px; margin:0; font-weight:650; }
+  header.topbar #ai-indicator { margin-left:auto; }
+  main { padding:20px 24px; max-width:1400px; margin:0 auto; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }
-  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
-  .card h3 { margin:0 0 6px; font-size:13px; color:var(--muted); font-weight:600; }
-  .card .big { font-size:26px; font-weight:700; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px;
+          box-shadow:var(--shadow); }
+  .card h3 { margin:0 0 6px; font-size:12px; color:var(--muted); font-weight:650; }
+  .card .big { font-size:24px; font-weight:750; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
   th { color:var(--muted); font-weight:600; }
-  tr:hover td { background:#1b2334; }
-  .pill { display:inline-block; padding:2px 8px; border-radius:99px; font-size:11px; font-weight:600; }
-  .pill.high { background:#173d2c; color:var(--good); }
-  .pill.test { background:#3d3317; color:var(--warn); }
-  .pill.monitor { background:#1d2a44; color:#8fb4ff; }
-  .pill.reject { background:#3d1717; color:var(--bad); }
-  .pill.low { background:#2a2438; color:#c9a6ff; }
+  tr:hover td { background:color-mix(in srgb, var(--accent) 5%, transparent); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:99px; font-size:11px; font-weight:650; }
+  .pill.high { background:#e4f6ee; color:var(--good); }
+  html[data-theme="dark"] .pill.high { background:#173d2c; }
+  .pill.test { background:#fff4d6; color:var(--warn); }
+  html[data-theme="dark"] .pill.test { background:#3d3317; }
+  .pill.monitor { background:#e8efff; color:#3457a6; }
+  html[data-theme="dark"] .pill.monitor { background:#1d2a44; color:#8fb4ff; }
+  .pill.reject { background:#ffe8e8; color:var(--bad); }
+  html[data-theme="dark"] .pill.reject { background:#3d1717; }
+  .pill.low { background:#f0eaff; color:#6b46a3; }
+  html[data-theme="dark"] .pill.low { background:#2a2438; color:#c9a6ff; }
   .toolbar { display:flex; gap:8px; margin:14px 0; flex-wrap:wrap; align-items:center; }
-  button.btn { background:var(--accent); color:#141414; border:none; border-radius:6px; padding:8px 14px;
-               font-weight:600; cursor:pointer; font-size:13px; }
+  button.btn { background:var(--accent); color:#1a1206; border:none; border-radius:7px; padding:8px 14px;
+               font-weight:650; cursor:pointer; font-size:13px; }
   button.btn.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
-  input, textarea, select { background:var(--bg); color:var(--text); border:1px solid var(--line);
+  input, textarea, select { background:var(--panel); color:var(--text); border:1px solid var(--line);
                             border-radius:6px; padding:8px 10px; font-size:13px; }
   textarea { width:100%; min-height:120px; font-family:monospace; }
   .muted { color:var(--muted); font-size:12px; }
@@ -43,20 +67,32 @@
               vertical-align:middle; margin-right:6px; overflow:hidden; }
   .scorebar i { display:block; height:100%; background:var(--accent); }
   .hidden { display:none; }
-  pre.out { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px;
+  pre.out { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px;
             white-space:pre-wrap; font-size:13px; }
   .row { display:flex; gap:12px; flex-wrap:wrap; }
   .row > * { flex:1; min-width:260px; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  @media (max-width:1100px) { .app-shell { grid-template-columns:60px 1fr; }
+    .app-shell .label, .app-shell .nav-group { display:none; } }
 </style>
 </head>
 <body>
-<header>
-  <h1><span class="brand">Món Đáng Mua</span> · Affiliate Intelligence</h1>
-  <span id="ai-indicator" class="muted" style="font-size:12px"></span>
+<div class="app-shell" id="shell">
+<aside class="sidebar">
+  <h1><span class="brand">Món Đáng Mua</span><br><span class="label muted">AFFtool · Business OS</span></h1>
+  <button class="nav-toggle" id="nav-toggle" title="Thu gọn / mở rộng">☰ <span class="label">Thu gọn</span></button>
   <nav id="nav"></nav>
+</aside>
+<div class="main-col">
+<header class="topbar">
+  <h2 id="crumb">AFFtool</h2>
+  <button class="btn ghost" id="theme-toggle" title="Đổi giao diện sáng / tối">◐ <span class="label">Theme</span></button>
+  <span id="ai-indicator" class="muted" style="font-size:12px"></span>
 </header>
 <main id="view"></main>
 <div id="intel-out" style="padding:0 24px 24px"></div>
+</div>
+</div>
 
 <script>
 // ---- Phase 00.3: Centralized API client -------------------------------------
@@ -813,6 +849,8 @@ async function go(name, skipHistory){
     location.hash = name;
   }
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.v === name));
+  const crumb = $("#crumb");
+  if (crumb) crumb.textContent = ((window.navLabels && window.navLabels[name]) || name).replace(/^\S+\s*/, "");
   const view = $("#view");
   route.state = ROUTE_STATES.LOADING;
   route.name = name;
@@ -1536,14 +1574,36 @@ async function refreshAiIndicator(){
 
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
-  const names = {actions:"Việc hôm nay", operator:"AI Operator", hunter:"Product Hunter",
-    dashboard:"Command Center", products:"Sản phẩm", operations:"Vận hành",
-    studio:"Content Studio", worklog:"Work Log",
-    performance:"Hiệu suất", calendar:"Lịch nội dung", viral:"Viral", reviews:"Reviews",
-    compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
-    ai:"AI Assistant", settings:"Cài đặt AI"};
-  nav.innerHTML = Object.entries(names).map(([k, v]) =>
-    `<button data-v="${k}" onclick="go('${k}')">${v}</button>`).join("");
+  const groups = [
+    ["Điều hành", {actions:"☑ Việc hôm nay", dashboard:"◫ Command Center", operator:"✦ AI Operator"}],
+    ["Nghiên cứu", {hunter:"⌕ Product Hunter", products:"▦ Sản phẩm", watchlist:"☆ Watchlist",
+                    compare:"⇄ So sánh", reviews:"☺ Reviews", viral:"↗ Viral"}],
+    ["Sản xuất", {studio:"✎ Content Studio", calendar:"▤ Lịch nội dung"}],
+    ["Vận hành", {operations:"⚙ Vận hành", worklog:"◷ Work Log"}],
+    ["Phân tích", {performance:"▥ Hiệu suất", profit:"◈ Profit Calculator"}],
+    ["Hệ thống", {ai:"✧ AI Assistant", settings:"⚑ Cài đặt AI"}],
+  ];
+  const allNames = Object.assign({}, ...groups.map(g => g[1]));
+  nav.innerHTML = groups.map(([label, items]) =>
+    `<div class="nav-group">${label}</div>` + Object.entries(items).map(([k, v]) =>
+    `<button data-v="${k}" title="${esc(v.replace(/^\S+\s*/, ""))}" onclick="go('${k}')">${v}</button>`).join("")
+  ).join("");
+  window.navLabels = allNames;
+  const shell = $("#shell");
+  try {
+    if (localStorage.getItem("afftool.collapsed") === "1") shell.classList.add("collapsed");
+    const theme = localStorage.getItem("afftool.theme");
+    if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+  } catch (e) { /* storage may be disabled in private mode */ }
+  $("#nav-toggle").onclick = () => {
+    shell.classList.toggle("collapsed");
+    try { localStorage.setItem("afftool.collapsed", shell.classList.contains("collapsed") ? "1" : "0"); } catch (e) {}
+  };
+  $("#theme-toggle").onclick = () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("afftool.theme", next); } catch (e) {}
+  };
   go(location.hash.slice(1) || "actions", true);
   refreshAiIndicator();
   setInterval(() => {
