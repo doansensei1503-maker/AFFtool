@@ -839,6 +839,24 @@ def test_financial_acceptance_ledger_states_and_period(client, product_payload):
     assert client.delete(f"/api/costs/{cost_id}").status_code == 200
 
 
+def test_directive018_adjustment_is_not_verified_revenue(client, product_payload):
+    """Directive 018 §04.1: pending 100k -> adjusted 80k => pending 80k, verified 0."""
+    from app.profit import commission_totals, valid_transition
+    assert valid_transition("pending", "adjusted") is True
+    t = commission_totals([
+        {"commission_id": "X", "state": "pending", "amount": 100_000},
+        {"commission_id": "X", "state": "adjusted", "amount": 80_000},
+    ])
+    assert t["pending"] == 80_000 and t["confirmed_total"] == 0
+    assert t["verified_confirmed"] == 0
+    # A paid commission that is adjusted keeps its verified (corrected) amount.
+    t2 = commission_totals([
+        {"commission_id": "Y", "state": "paid", "amount": 200_000},
+        {"commission_id": "Y", "state": "adjusted", "amount": 150_000},
+    ])
+    assert t2["paid"] == 150_000 and t2["verified_confirmed"] == 150_000
+
+
 def test_work_session_validation(client, product_payload):
     pid = client.post("/api/products", json=product_payload).get_json()["id"]
     assert client.post("/api/work-sessions", json={}).status_code == 400

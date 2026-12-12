@@ -21,6 +21,9 @@ import math
 from app.profit import commission_totals, cost_totals, metrics
 from app.timeutil import iso, now_dt, overlap_minutes, parse_ts, resolve_period
 
+# `adjusted` is an EVENT, not a settlement state. It keeps the bucket of the
+# last verified settlement in that commission's history (see
+# app.profit.commission_totals), so it must be handled per-row, not globally.
 CONFIRMED = ("confirmed", "paid", "adjusted")
 PAID = ("paid", "adjusted")
 
@@ -122,29 +125,24 @@ def commission_position(conn) -> dict:
             latest[_identity(r)] = r
         else:
             anonymous.append(r)
-    states = {k: {"state": v["state"], "amount": _nonneg(v["amount"]), "id": v["id"]}
-              for k, v in latest.items()}
-    # Explicit state totals (mirrors commission_totals but keyed by identity).
-    totals = {"forecast": 0.0, "pending": 0.0, "confirmed": 0.0, "paid": 0.0,
-              "cancelled": 0.0, "refunded": 0.0, "adjusted": 0.0, "ignored": 0,
-              "missing_id_rows": 0, "unreconciled_amount": 0.0,
-              "unreconciled_confirmed": 0.0}
-    for r in list(latest.values()) + anonymous:
-        state = str(r.get("state", "")).lower()
-        amount = _nonneg(r.get("amount"))
-        if state in totals:
-            totals[state] += amount
-        else:
-            totals["ignored"] += 1
-        if not r.get("commission_id"):
-            totals["missing_id_rows"] += 1
-            totals["unreconciled_amount"] += amount
-            if state in CONFIRMED:
-                totals["unreconciled_confirmed"] += amount
-    totals["confirmed_total"] = totals["confirmed"] + totals["paid"] + totals["adjusted"]
-    totals["verified_confirmed"] = max(totals["confirmed_total"] - totals["unreconciled_confirmed"], 0.0)
-    totals["net_confirmed"] = totals["verified_confirmed"]
-    totals["forecast_total"] = totals["forecast"] + totals["pending"]
+    states = {}
+    for key, v in latest.items():
+        state = str(v.get("state", "")).lower()
+        amount = _nonneg(v.get("amount"))
+        if state == "adjusted":
+            # Adjustment event: settle bucket from the last verified state in
+            # this commission's history; a confirmed 100k -> adjusted 80k is
+            # still 80k of verified revenue (the corrected amount).
+            hist = [str(r.get("state", "")).lower() for r in ledger
+                    if r.get("commission_id") and _identity(r) == key]
+            settled = [s for s in hist if s in CONFIRMED]
+            state = settled[-1] if settled else "pending"
+        states[key] = {"state": state, "amount": amount, "id": v["id"]}
+    # Single source of truth: app.profit.commission_totals handles adjustment
+    # events (bucket follows the last verified settlement) and dedupe.
+    # Single source of truth: pass the full append-only history so adjustment
+    # events can resolve against their earlier verified settlement.
+    totals = commission_totals(ledger)
     totals["_state_map"] = states
     return totals
 
@@ -288,7 +286,10 @@ def product_finance(conn, product_id: int) -> dict:
             latest[_identity(r)] = r
         else:
             anon.append(r)
-    totals = commission_totals(list(latest.values()) + anon)
+    # Pass the FULL append-only history: commission_totals decides the latest
+    # row per identity and needs the earlier settlement rows to resolve
+    # adjustment events (paid 200k -> adjusted 150k stays verified 150k).
+    totals = commission_totals(ledger)
 
     events = cost_events(conn, product_id=product_id)
     cost_map = _cost_map(events)

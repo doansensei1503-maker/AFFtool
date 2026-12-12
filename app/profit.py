@@ -13,12 +13,15 @@ import math
 
 # Commission state machine. Each state is counted in exactly ONE bucket.
 # A commission row moving confirmed -> paid changes bucket, never doubles.
+# `adjusted` is an EVENT (a corrected amount), NOT a settlement state: it never
+# counts as verified/confirmed revenue. A pending 100k -> adjusted 80k leaves
+# pending=80k, confirmed=0.
 CONFIRMED_STATES = ("confirmed", "paid")
-UNCONFIRMED_STATES = ("forecast", "pending")
+UNCONFIRMED_STATES = ("forecast", "pending", "adjusted")
 CANCELLED_STATES = ("cancelled", "refunded")
 ADJUSTED_STATE = "adjusted"
 
-STATE_ORDER = ("forecast", "pending", "confirmed", "paid", "adjusted",
+STATE_ORDER = ("forecast", "pending", "adjusted", "confirmed", "paid",
                "cancelled", "refunded")
 
 
@@ -34,11 +37,15 @@ def valid_transition(old: str, new: str) -> bool:
     if old == "confirmed":
         return new in ("paid", "cancelled", "refunded", "adjusted")
     if old == "pending":
+        # 'paid' without an intervening confirmation is a malformed/out-of-order
+        # event: never silently promote unverified money to verified revenue.
         return new in ("confirmed", "cancelled", "adjusted")
     if old == "forecast":
         return new in ("pending", "confirmed", "cancelled")
     if old == "adjusted":
-        return new in ("confirmed", "paid", "cancelled")
+        # An adjustment is a corrected amount, not a new settlement. The next
+        # platform event may confirm/pay that corrected amount or cancel it.
+        return new in ("pending", "confirmed", "paid", "cancelled")
     return False
 
 
@@ -63,14 +70,15 @@ def commission_totals(ledger_rows: list) -> dict:
 
     Each logical commission (identified by commission_id) contributes exactly
     ONCE, using its LATEST row:
-      - confirmed / paid / adjusted  -> counted in that bucket
-      - refunded / cancelled         -> counted 0 (it is excluded, NOT
-        subtracted from other commissions' revenue)
-      - forecast / pending           -> forecast total only
+      - confirmed / paid       -> counted in that verified bucket
+      - adjusted               -> an adjustment EVENT: the corrected amount is
+        pending, NEVER verified revenue (pending 100k -> adjusted 80k = 80k pending)
+      - refunded / cancelled   -> counted 0 (excluded, NOT subtracted from
+        other commissions' revenue)
+      - forecast / pending     -> forecast total only
 
-    This makes reconciliation correct: A paid 500k + B refunded 100k means
-    confirmed revenue 500k (not 400k). Partial refunds are recorded as a new
-    row for the same commission_id with the remaining amount.
+    A partial refund is a new row for the same commission_id with the remaining
+    amount; the latest row wins.
     """
     totals = {"forecast": 0.0, "pending": 0.0, "confirmed": 0.0, "paid": 0.0,
               "cancelled": 0.0, "refunded": 0.0, "adjusted": 0.0, "ignored": 0,
@@ -93,18 +101,27 @@ def commission_totals(ledger_rows: list) -> dict:
     for row in list(latest.values()) + anonymous:
         state = str(row.get("state", "")).lower()
         amount = _nonneg(row.get("amount"))
-        if state in totals:
-            totals[state] += amount
+        # `adjusted` is an EVENT, not a settlement state. Its bucket follows the
+        # last verified settlement in that commission's history: pending 100k ->
+        # adjusted 80k stays pending; paid 200k -> adjusted 150k stays paid.
+        bucket = state
+        if state == "adjusted":
+            cid = row.get("commission_id")
+            hist = [str(r.get("state", "")).lower() for r in ledger_rows
+                    if r and r.get("commission_id") == cid]
+            settled = [s for s in hist if s in CONFIRMED_STATES]
+            bucket = settled[-1] if settled else "pending"
+            totals["adjustments"] = totals.get("adjustments", 0) + 1
+        if bucket in totals:
+            totals[bucket] += amount
         else:
             totals["ignored"] += 1
         if not row.get("commission_id"):
-            # Unreconciled: no stable identity -> may be duplicated. Never part of
-            # verified revenue; reported separately for manual reconciliation.
             totals["unreconciled_amount"] += amount
-            if state in ("confirmed", "paid", "adjusted"):
+            if bucket in ("confirmed", "paid"):
                 totals["unreconciled_confirmed"] += amount
-    # Refunded/cancelled are excluded from revenue; they are reported separately.
-    totals["confirmed_total"] = totals["confirmed"] + totals["paid"] + totals["adjusted"]
+    # Refunded/cancelled are excluded from revenue; reported separately.
+    totals["confirmed_total"] = totals["confirmed"] + totals["paid"]
     totals["verified_confirmed"] = max(totals["confirmed_total"] - totals["unreconciled_confirmed"], 0.0)
     totals["net_confirmed"] = totals["verified_confirmed"]
     totals["forecast_total"] = totals["forecast"] + totals["pending"]
