@@ -1,5 +1,55 @@
 # CHANGELOG
 
+## [1.0.0-rc1] – 2026-12-12 (Master Directive 017)
+### Fixed (P0 — financial integrity)
+- Split the single "commission" number into three distinct truths: **Position** (latest state
+  per `commission_id`), **Accrual** (verified revenue *change* inside a window, replayed
+  state-before vs state-after) and **Cash** (`paid` receipts in the window). `confirmed → paid`
+  no longer inflates revenue.
+- **Cost events** (`cost_entries` with immutable `incurred_at`) replace cost-inside-snapshot.
+  Re-logging views for an old video no longer moves its production cost into the current month;
+  editing an amount keeps the original date and writes an audit row.
+- Campaign reconciliation invariant enforced and tested: `SUM(campaigns) + unallocated ==
+  portfolio` for both accrual revenue and cost.
+- Work sessions split proportionally at midnight and window edges; all windows are UTC
+  half-open `[start, end)` resolved in `Asia/Ho_Chi_Minh`.
+- Unreconciled commissions (no `commission_id`) are quarantined out of verified revenue and
+  reported separately with a manual reconcile flow.
+- Invalid named period (e.g. `bad`) now returns HTTP 400 instead of silently using all-time.
+### Fixed (P0 — Windows runtime)
+- Launcher verifies app identity via `/api/health` before opening a browser and refuses to
+  launch when the port belongs to a foreign process; `logs/afftool.pid` enforces single instance.
+- `stop_afftool.bat` stops only the recorded PID, after confirming it is `python.exe` — never
+  kills by port.
+- Health probe writes to the real main DB and rolls back (no temp tables); read-only DB is
+  reported honestly as not writable.
+- Backup/restore use the SQLite Online Backup API with `PRAGMA integrity_check`.
+### Fixed (P0 — extension security)
+- Replaced unauthenticated pairing with a **one-time 6-digit code**: hashed, 5-minute TTL,
+  single use, generated in Settings; exchanged for the persistent token.
+- Proxy allowlist: loopback-only base plus endpoint regexes for permitted GET/POST; fails closed.
+### Added
+- Platform adapters for Shopee VN, TikTok Shop VN, Lazada VN and generic, reading only public
+  DOM/meta/JSON-LD. Unknown product IDs/prices are returned empty — never invented. Unit-tested.
+- **Work Log** with backend summary that agrees with finance hours, plus timer and manual entry UI.
+- **Content Studio**: version history/restore/approve, production checklist (auto-seeded, 12
+  steps), asset references (labels/URLs only — media is never stored).
+- **Operator decision loop**: log decision → status → measured result, with a review that flags
+  "done but unmeasured".
+- **Profit scenario** endpoint + UI; every projection is explicitly labelled and all arithmetic
+  stays in code.
+- **Funnel diagnosis** panel in the Performance screen (weakest stage with real numbers).
+- Real-Chromium **Playwright E2E** suite (9 specs) covering business flow, finance integrity,
+  Work Log, Studio, Operator, scenario and security guards; dedicated CI `e2e` job.
+- `scripts/package_extension.py` → `dist/mon-dang-mua-extension-1.0.0.zip`.
+
+### Known limits (not claimed as done)
+- Gemini/Claude/GPT **live** connection is unverified (no credentials/budget in test env);
+  mock providers are labelled `mock_only` and never presented as live.
+- Extension capture against real marketplace pages is unverified; adapters are unit-tested only.
+- Real market research data (20–100 products) is not fabricated.
+
+
 ## [0.7.0] – 2026-12-12 (Master Directive 016)
 ### Fixed (P0/P1)
 - Profit/hour is now period-scoped: revenue, costs and DATED working hours share the same window;

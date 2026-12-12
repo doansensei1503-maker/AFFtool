@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Món Đáng Mua – Affiliate Companion",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Capture sản phẩm, phân tích nhanh và kết nối an toàn với ứng dụng Affiliate Intelligence local.",
   "permissions": ["sidePanel", "storage", "activeTab", "scripting"],
   "host_permissions": [

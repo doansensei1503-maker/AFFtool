@@ -43,7 +43,7 @@ class _HealthProbeRollback(Exception):
     pass
 
 
-__version__ = "0.8.0"
+__version__ = "1.0.0-rc1"
 
 
 def _norm_ts(dt) -> str:
