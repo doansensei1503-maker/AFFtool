@@ -15,3 +15,5 @@ dist/
 
 backups/
 dist/
+build/
+*.spec~
