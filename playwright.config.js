@@ -1,0 +1,31 @@
+// Playwright config for AFFtool UI E2E (Directive 017 Phase 10).
+// The Flask app is started by the test harness as a webServer with a
+// throwaway SQLite database so tests never touch real data.
+const { defineConfig, devices } = require("@playwright/test");
+const os = require("os");
+const path = require("path");
+
+const dbPath = path.join(os.tmpdir(), `afftool-e2e-${process.pid}.db`);
+
+module.exports = defineConfig({
+  testDir: "./tests/e2e",
+  timeout: 60_000,
+  expect: { timeout: 10_000 },
+  fullyParallel: false,
+  workers: 1,
+  reporter: [["list"]],
+  use: {
+    baseURL: "http://127.0.0.1:5177",
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+  },
+  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  webServer: {
+    command: "py tests/e2e/serve_e2e.py",
+    url: "http://127.0.0.1:5177/api/health",
+    reuseExistingServer: false,
+    timeout: 60_000,
+    env: { AI_ALLOW_MOCK: "1", EXTENSION_TOKEN: "e2e-token", AFFTOOL_E2E_DB: dbPath,
+           AFFTOOL_E2E_PORT: "5177" },
+  },
+});

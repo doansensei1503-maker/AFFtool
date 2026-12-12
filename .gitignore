@@ -8,3 +8,6 @@ data/secrets/
 *.bin
 data/*.bak-*
 data/*.checkpoint-*
+node_modules/
+test-results/
+playwright-report/

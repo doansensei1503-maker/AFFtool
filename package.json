@@ -1,0 +1,13 @@
+{
+  "name": "afftool",
+  "version": "1.0.0-rc1",
+  "description": "AFFtool - AI Affiliate Business Operating System (Mon Dang Mua)",
+  "private": true,
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:ext": "node tests/extension_common.test.js && node tests/extension_background.test.js && node tests/extension_adapters.test.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
+  }
+}

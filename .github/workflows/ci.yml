@@ -26,7 +26,10 @@ jobs:
           AI_ALLOW_MOCK: "1"
           EXTENSION_TOKEN: ci-test-token
       - name: Extension helper tests (node)
-        run: node tests/extension_common.test.js
+        run: |
+          node tests/extension_common.test.js
+          node tests/extension_background.test.js
+          node tests/extension_adapters.test.js
       - name: JavaScript syntax check
         run: |
           node --check extension/common.js
@@ -38,3 +41,35 @@ jobs:
           open('/tmp/ui.js', 'w', encoding='utf-8').write(m.group(1))
           PY
           node --check /tmp/ui.js
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Install Playwright
+        run: npm install --no-audit --no-fund
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Browser E2E (real Chromium)
+        run: npx playwright test
+        env:
+          AI_ALLOW_MOCK: "1"
+          EXTENSION_TOKEN: e2e-token
+      - name: Upload traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: test-results/
+          retention-days: 7
