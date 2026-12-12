@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## [0.7.0] – 2026-12-12 (Master Directive 016)
+### Fixed (P0/P1)
+- Profit/hour is now period-scoped: revenue, costs and DATED working hours share the same window;
+  `work_sessions` table (product/campaign/content/activity, start/end, minutes). Legacy
+  `experiments.hours_spent` is preserved but undated (excluded from period reports).
+- Dashboard supports day/week/month/all (Asia/Ho_Chi_Minh) and custom `YYYY-MM-DD..YYYY-MM-DD`.
+- Extension writes authenticate centrally in the background worker (pairing token on every write).
+- Pairing token persists in local settings → extension survives app restart; `/api/extension/revoke`
+  rotates it.
+- `/api/extension/capture` dedupes by (platform, product_id) or normalized URL; returns created flag.
+- Extension renders untrusted page data with DOM APIs (no `innerHTML`); Vietnamese price parsing
+  (thousands/decimal separators, ranges) tested in node.
+- `/api/health` reports real version, DB status/writable, AI provider summary, pairing flag (no secrets).
+- Weekly review ranks content only from snapshots inside the period.
+- `PATCH/DELETE /api/content-items/<id>` return 404 for missing rows.
+### Added
+- Content versioning: `content_versions` (append-only), list/restore/approve endpoints.
+- Calendar day/week/month API + UI page.
+- `scripts/` Windows setup/start/stop/diagnose/backup/restore + `run_server.py` launcher
+  (single instance, health-gated browser open, 127.0.0.1 only).
+- CI workflow `.github/workflows/ci.yml`, `requirements.txt`, extension helper tests.
+- Docs: system audit, API/UI test matrix, Windows/extension install guides, real-world acceptance.
+
 ## [0.6.0] – 2026-12-12 (Master Directive 015)
 ### Added
 - **AI Affiliate Business OS** architecture docs (architecture, roadmap, workflow, data spec,

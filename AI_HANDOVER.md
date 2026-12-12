@@ -6,7 +6,7 @@
 **AFFILIATE INTELLIGENCE & PROFIT SYSTEM** – sản phẩm local-first cho người làm affiliate,
 thương hiệu **Món Đáng Mua**. Giúp chọn sản phẩm đáng bán, hiểu khách hàng, tính lợi nhuận,
 theo dõi thử nghiệm và phân tích bằng AI.
-Repo: https://github.com/doansensei1503-maker/AFFtool · Version 0.1.0
+Repo: https://github.com/doansensei1503-maker/AFFtool · Version 0.7.0
 
 ## 2. Mục tiêu kinh doanh
 A. Affiliate marketing (ưu tiên): tìm sản phẩm, tạo nội dung, tối ưu click/đơn/hoa hồng thực nhận.
@@ -22,7 +22,7 @@ scraping trái điều khoản, tự đăng khi chưa có API chính thức.
 - Frontend: HTML/CSS/vanilla JS SPA (`public/index.html`).
 - Extension: Chrome Manifest V3, JavaScript thuần.
 - AI: provider adapter – GenzShop Gemini gateway (Anthropic Messages protocol), Ollama local, Mock.
-- Test: pytest (19 tests).
+- Test: pytest (117 tests) + node (`tests/extension_common.test.js`).
 
 ## 5. Cấu trúc mã nguồn
 ```
@@ -54,7 +54,7 @@ docs/                  research & design documents
 ## 7. Tính năng đã hoàn thành
 Product CRUD, CSV import/export, compare, watchlist; scoring + classification + compliance gate;
 profit calculator; experiment tracker + commission ledger; AI assistant API + usage log;
-dashboard; extension capture/analysis/pairing; 19 tests pass; smoke test live.
+dashboard; extension capture/analysis/pairing; 117 pytest + extension helper tests pass; smoke test live.
 
 ## 8. Đang phát triển
 Không có hạng mục dở dang trong code – phase tiếp theo chưa bắt đầu.
@@ -70,7 +70,7 @@ market research thật, E2E tests, packaging.
 | Ollama `/api/chat` | Optional adapter; chưa cài Ollama | Không bắt buộc |
 | TikTok Shop Open API | OUT OF SCOPE (hiện tại) | Theo Directive 004 |
 | Shopee Affiliate Open API | OUT OF SCOPE (hiện tại) | Theo Directive 004 |
-| Muse API | OUT OF SCOPE | Muse Studio dùng độc lập |
+| Muse API | REMOVED (Directive 014 – Muse không còn trong AFFtool) |
 
 ## 11. Chrome Extension
 Manifest V3, unpacked. Đã code: popup, side panel, options, background, capture dữ liệu công khai,

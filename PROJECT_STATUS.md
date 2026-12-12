@@ -1,6 +1,6 @@
 # PRODUCT STATUS – MÓN ĐÁNG MUA / AFFTOOL
 
-**Version:** v0.6.0 · **Tests:** 110 passed (`py -m pytest tests -q`)
+**Version:** v0.7.0 · **Tests:** 117 pytest + extension helper tests (`py -m pytest tests -q`)
 
 Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2E · Live verification · Acceptance
 
@@ -12,6 +12,8 @@ Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2
 | Content Calendar | ✅ | ✅ Operations | ✅ | ✅ | ❌ | – | TESTED |
 | Affiliate Links / Campaigns | ✅ | ✅ Operations | ✅ | ✅ | ❌ | – | TESTED |
 | Performance Center | ✅ snapshot inherit | ✅ Performance page | ✅ | ✅ | ❌ | – | TESTED |
+| Content Calendar | ✅ day/week/month API | ✅ Calendar page | ✅ | ✅ | ❌ | – | TESTED |
+| Work time tracking | ✅ work_sessions | ✅ via dashboard | ✅ | ✅ | ❌ | – | TESTED |
 | Daily Action Center V3 | ✅ persisted tasks | ✅ Actions page | ✅ | ✅ | ❌ | – | TESTED |
 | AI Decision Engine V2 | ✅ financial facts | ✅ AI panel | ✅ | ✅ | ❌ | BLOCKED | IN PROGRESS |
 | Content Studio V2 | ⚠ | ⚠ | – | – | ❌ | BLOCKED | IN PROGRESS |
