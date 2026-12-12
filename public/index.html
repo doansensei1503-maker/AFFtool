@@ -81,15 +81,25 @@ function scoreCell(p){
 
 const views = {
   dashboard: async () => {
-    const d = await api("/api/dashboard");
+    const period = window._dashPeriod || "all";
+    const d = await api("/api/dashboard?period=" + period);
     const f = d.finance || {};
+    const p = d.performance || {};
     const stat = (label, value, sub = "") =>
       `<div class="card"><h3>${label}</h3><div class="big">${value}</div>${sub ? `<div class="muted">${sub}</div>` : ""}</div>`;
     const moneyKnown = f.confirmed_commission !== 0 || f.costs_total !== 0;
-    return `<div class="grid">
-      ${stat("SẢN PHẨM", d.products)}
-      ${stat("CHIẾN DỊCH", d.campaigns)}
+    const periodBtn = (k, l) => `<button class="btn ${period === k ? "" : "ghost"}"
+      onclick="window._dashPeriod='${k}'; go('dashboard', true)">${l}</button>`;
+    return `<div class="toolbar">
+      ${periodBtn("day", "Hôm nay")}${periodBtn("week", "Tuần")}${periodBtn("month", "Tháng")}${periodBtn("all", "Tất cả")}
+      <span class="muted">Lọc theo ${d.since ? "từ " + esc(d.since.slice(0, 16)) : "toàn bộ thời gian"}</span>
+    </div>
+    <div class="grid">
+      ${stat("SẢN PHẨM NGHIÊN CỨU", d.products, `real ${d.data_status?.real || 0} · manual ${d.data_status?.manual || 0}`)}
+      ${stat("CHIẾN DỊCH", `${d.campaigns_active ?? 0}/${d.campaigns}`, "đang chạy / tổng")}
       ${stat("VIDEO ĐÃ ĐĂNG", d.published_videos)}
+      ${stat("VIDEO HIỆU SUẤT TỐT", p.good_videos ?? 0, `≥ ${p.good_threshold_views} views`)}
+      ${stat("THEO DÕI VIDEO", p.tracked_videos ?? 0, `${p.views || 0} views · ${p.clicks || 0} clicks`)}
       ${stat("THỬ NGHIỆM", d.experiments.n, `${d.experiments.clicks} clicks · ${d.experiments.orders} đơn`)}
       ${stat("LỆNH AI", d.ai_calls)}
       ${d.by_platform.map(x => stat(esc(x.platform).toUpperCase(), x.n)).join("")}
@@ -101,6 +111,8 @@ const views = {
         <tr><th>Chưa đối soát (${f.unreconciled_rows ?? 0} dòng)</th><td>${vnd(f.unreconciled_commission)}</td></tr>
         <tr><th>Tổng chi phí</th><td>${vnd(f.costs_total)}</td></tr>
         <tr><th><b>Lợi nhuận trước thuế</b></th><td><b>${vnd(f.profit_before_tax)}</b></td></tr>
+        <tr><th>Giờ làm đã ghi</th><td>${f.hours_logged ?? 0}</td></tr>
+        <tr><th><b>Lợi nhuận / giờ</b></th><td><b>${f.profit_per_hour == null ? "– (chưa ghi giờ)" : vnd(f.profit_per_hour)}</b></td></tr>
       </table>` : `<p class="muted">Chưa có dữ liệu tài chính (không hiển thị số 0 gây hiểu nhầm).</p>`}
       ${(f.warnings || []).map(w => `<p class="muted">⚠ ${esc(w)}</p>`).join("")}
     </div>
@@ -109,6 +121,7 @@ const views = {
       <p class="muted" style="margin:6px 0 10px">Thêm sản phẩm thủ công, import CSV, hoặc dùng Chrome Extension để capture từ trang sản phẩm.</p>
       <button class="btn" onclick="go('products')">Quản lý sản phẩm</button>
       <button class="btn ghost" onclick="go('operations')">Vận hành</button>
+      <button class="btn ghost" onclick="go('operator')">AI Operator</button>
       <button class="btn ghost" onclick="go('ai')">AI Assistant</button>
     </div>`;
   },
@@ -268,6 +281,58 @@ const views = {
         <button class="btn" onclick="loadPerformance()">Xem</button>
       </div>
       <div id="pf-out"><p class="muted">Chọn video để nhập/xem số liệu.</p></div>
+    </div>`;
+  },
+
+  operator: async () => {
+    const [daily, weekly] = await Promise.all([
+      api("/api/operator/daily"), api("/api/operator/weekly?period=week")]);
+    const it = (x) => `<tr><td><b>${esc(x.action)}</b></td><td>${esc(x.reason)}</td>
+      <td class="muted">${esc(JSON.stringify(x.supporting_data))}</td><td>${esc(String(x.confidence))}</td>
+      <td>${esc(x.expected_impact)}</td><td>${esc(x.estimated_effort)}</td><td>${esc(x.next_step)}</td></tr>`;
+    const w = weekly;
+    return `<div class="card"><h3>KẾ HOẠCH HÔM NAY (code-first)</h3>
+      <p class="muted">Số liệu do code tính từ dữ liệu thật. AI chỉ giải thích khi bật.</p>
+      <button class="btn ghost" onclick="go('operator', true)">Làm mới</button>
+      <table><thead><tr><th>Việc</th><th>Lý do</th><th>Dữ liệu</th><th>Độ tin cậy</th><th>Tác động</th><th>Công sức</th><th>Bước tiếp</th></tr></thead>
+      <tbody>${daily.items.map(it).join("") || `<tr><td colspan="7" class="muted">Không có việc ưu tiên.</td></tr>`}</tbody></table>
+      ${daily.ai ? `<h4>AI giải thích</h4><pre class="out">${esc(JSON.stringify(daily.ai, null, 2))}</pre>` : ""}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>ĐÁNH GIÁ TUẦN</h3>
+      <table>
+        <tr><th>Lợi nhuận trước thuế</th><td>${vnd(w.profit_before_tax)}</td></tr>
+        <tr><th>Hoa hồng xác minh</th><td>${vnd(w.verified_commission)}</td></tr>
+        <tr><th>Hoa hồng chờ</th><td>${vnd(w.pending_commission)}</td></tr>
+        <tr><th>Chi phí</th><td>${vnd(w.costs_total)}</td></tr>
+        <tr><th>Giờ làm</th><td>${w.hours_logged ?? 0}</td></tr>
+        <tr><th>Lợi nhuận / giờ</th><td>${w.profit_per_hour == null ? "–" : vnd(w.profit_per_hour)}</td></tr>
+      </table>
+      <h4>Bài học</h4><ul>${(w.lessons || []).map(l => `<li>${esc(l)}</li>`).join("") || "<li class='muted'>Chưa đủ dữ liệu.</li>"}</ul>
+      <h4>Nội dung tốt nhất</h4><p class="muted">${(w.best_content || []).map(x => `#${x.content_item_id}: ${vnd(x.commission)}`).join(" · ") || "–"}</p>
+    </div>`;
+  },
+
+  viral: async () => {
+    const [refs, products] = await Promise.all([api("/api/viral-references"), api("/api/products")]);
+    const prodOpts = products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+    return `<div class="card"><h3>VIRAL INTELLIGENCE · tham chiếu công khai</h3>
+      <p class="muted">Chỉ nhập nội dung công khai hoặc do bạn cung cấp. Không scraping. Quan sát ≠ giả thuyết.</p>
+      <div class="toolbar">
+        <input id="vr-url" placeholder="URL công khai (https://…)" style="min-width:240px"/>
+        <select id="vr-prod"><option value="">– sản phẩm –</option>${prodOpts}</select>
+        <input id="vr-hook" placeholder="Hook"/>
+        <input id="vr-views" type="number" placeholder="Views"/>
+        <input id="vr-dur" type="number" placeholder="Giây"/>
+        <button class="btn" onclick="addViral()">+ Tham chiếu</button>
+        <button class="btn ghost" onclick="analyzeViral()">Phân tích</button>
+      </div>
+      <table><thead><tr><th>#</th><th>Nền tảng</th><th>Hook</th><th>Views</th><th>Nguồn</th><th></th></tr></thead>
+      <tbody>${refs.map(r => `<tr><td>${r.id}</td><td>${esc(r.platform || "–")}</td>
+        <td>${esc(r.hook || "–")}</td><td>${r.observed_views ?? "–"}</td>
+        <td class="muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis">${esc(r.source_url || "–")}</td>
+        <td><button class="btn ghost" onclick="delViral(${r.id})">✕</button></td></tr>`).join("")
+        || `<tr><td colspan="6" class="muted">Chưa có tham chiếu.</td></tr>`}</tbody></table>
+      <div id="viral-out"></div>
     </div>`;
   },
 
@@ -786,6 +851,24 @@ async function addPerformance(id){
   loadPerformance();
 }
 async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }
+
+// ---- Viral Intelligence ----
+async function addViral(){
+  const body = {source_url: $("#vr-url").value.trim(), product_id: $("#vr-prod").value || null,
+    hook: $("#vr-hook").value.trim(), observed_views: $("#vr-views").value || null,
+    duration_sec: $("#vr-dur").value || null};
+  Object.keys(body).forEach(k => { if (body[k] === "" || body[k] === null) delete body[k]; });
+  const r = await api("/api/viral-references", {method:"POST", body: JSON.stringify(body)});
+  if (!r.id) alert("Lỗi: " + (r.error || ""));
+  go("viral", true);
+}
+async function delViral(id){ if (confirm("Xóa tham chiếu?")) { await api(`/api/viral-references/${id}`, {method:"DELETE"}); go("viral", true); } }
+async function analyzeViral(){
+  $("#viral-out").innerHTML = `<p class="muted">Đang phân tích…</p>`;
+  const r = await api("/api/viral-references/analyze", {method:"POST", body: JSON.stringify({})});
+  $("#viral-out").innerHTML = `<h4>Quan sát (code)</h4><pre class="out">${esc(JSON.stringify(r.observed, null, 2))}</pre>
+    <h4>Giả thuyết (AI)</h4><pre class="out">${esc(JSON.stringify(r.hypotheses ?? "AI chưa khả dụng – chỉ có dữ liệu quan sát.", null, 2))}</pre>`;
+}
 function askAi(id){ location.hash = "ai"; go("ai").then(() => { $("#ai-product").value = id; }); }
 
 function calcProfit(){
@@ -945,8 +1028,9 @@ async function refreshAiIndicator(){
 
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
-  const names = {actions:"Việc hôm nay", hunter:"Product Hunter", dashboard:"Dashboard",
-    products:"Sản phẩm", operations:"Vận hành", performance:"Hiệu suất", reviews:"Reviews",
+  const names = {actions:"Việc hôm nay", operator:"AI Operator", hunter:"Product Hunter",
+    dashboard:"Command Center", products:"Sản phẩm", operations:"Vận hành",
+    performance:"Hiệu suất", viral:"Viral", reviews:"Reviews",
     compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
     ai:"AI Assistant", settings:"Cài đặt AI"};
   nav.innerHTML = Object.entries(names).map(([k, v]) =>

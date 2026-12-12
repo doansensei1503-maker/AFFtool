@@ -700,6 +700,60 @@ def test_muse_costs_are_migrated_without_changing_totals(tmp_path):
     conn.close()
 
 
+def test_dashboard_period_scope_and_profit_per_hour(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E", "hours_spent": 5}).get_json()["id"]
+    client.post(f"/api/experiments/{eid}/commissions",
+                json={"commission_id": "D1", "state": "paid", "amount": 100_000})
+    d = client.get("/api/dashboard?period=day").get_json()
+    assert d["period"] == "day" and d["since"]
+    assert d["finance"]["confirmed_commission"] == 100_000
+    assert d["finance"]["profit_per_hour"] == 20_000  # 100k profit / 5h
+    assert "campaigns_active" in d and "performance" in d
+
+
+def test_operator_daily_and_weekly(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    eid = client.post("/api/experiments", json={"product_id": pid, "name": "E", "hours_spent": 2}).get_json()["id"]
+    client.post(f"/api/experiments/{eid}/commissions", json={"state": "paid", "amount": 50_000})  # no id
+    daily = client.get("/api/operator/daily").get_json()
+    assert any("Đối soát" in it["action"] for it in daily["items"])
+    for it in daily["items"]:
+        assert {"action", "reason", "supporting_data", "confidence", "expected_impact",
+                "estimated_effort", "next_step"} <= set(it)
+    weekly = client.get("/api/operator/weekly").get_json()
+    assert weekly["verified_commission"] == 0 and weekly["lessons"]
+
+
+def test_viral_references_manual_only(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    assert client.post("/api/viral-references", json={}).status_code == 400
+    assert client.post("/api/viral-references", json={"source_url": "ftp://x"}).status_code == 400
+    vid = client.post("/api/viral-references", json={"product_id": pid, "platform": "tiktok",
+                                                     "source_url": "https://tiktok.com/x",
+                                                     "hook": "H", "observed_views": 1000,
+                                                     "observed_likes": 100}).get_json()["id"]
+    refs = client.get(f"/api/viral-references?product_id={pid}").get_json()
+    assert refs[0]["id"] == vid and refs[0]["data_status"] == "manual"
+    a = client.post("/api/viral-references/analyze", json={"ids": [vid]}).get_json()
+    # observed engagement is computed in code: (100+0+0)/1000
+    assert a["observed"]["engagement_by_id"][0]["engagement_rate"] == 0.1
+    assert client.delete(f"/api/viral-references/{vid}").status_code == 200
+    assert client.delete(f"/api/viral-references/{vid}").status_code == 404
+
+
+def test_content_diagnosis_code_findings(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    cid = client.post("/api/content-items", json={"product_id": pid}).get_json()["id"]
+    client.post(f"/api/content-items/{cid}/performance",
+                json={"views": 10000, "clicks": 50, "orders": 0, "cost_gemini": 5000})
+    d = client.get(f"/api/content-items/{cid}/diagnosis").get_json()
+    stages = {f["stage"] for f in d["findings"]}
+    assert "views→clicks" in stages and "cost" in stages
+    assert d["data_source"] == "performance_snapshot"
+    assert client.get("/api/content-items/99999/diagnosis").status_code == 404
+
+
 def test_operations_crud(client, product_payload):
     product_payload["permission_status"] = "granted"
     pid = client.post("/api/products", json=product_payload).get_json()["id"]

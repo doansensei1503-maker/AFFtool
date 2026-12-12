@@ -557,23 +557,47 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Dashboard ----------
     @app.get("/api/dashboard")
     def dashboard():
-        from app.finance import portfolio_finance
+        from app.finance import period_start, portfolio_finance
+        period = request.args.get("period", "all")
+        since = period_start(period)
         c = conn()
         total = db.query(c, "SELECT COUNT(*) AS n FROM products")[0]["n"]
         by_platform = db.query(c, "SELECT COALESCE(platform,'?') AS platform, COUNT(*) AS n FROM products GROUP BY platform")
         exps = db.query(c, "SELECT COUNT(*) AS n, COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders FROM experiments")[0]
-        fin = portfolio_finance(c)
-        return jsonify(products=total, by_platform=by_platform, experiments=exps,
+        fin = portfolio_finance(c, since)
+        # Command Center stage counts - real status columns, never invented
+        st = db.query(c, "SELECT data_status AS s, COUNT(*) AS n FROM products GROUP BY data_status")
+        content_st = db.query(c, "SELECT status, COUNT(*) AS n FROM content_items GROUP BY status")
+        perf = db.query(c, """SELECT COUNT(DISTINCT p.content_item_id) AS tracked,
+                                      COALESCE(SUM(p.views),0) AS views, COALESCE(SUM(p.clicks),0) AS clicks
+                               FROM content_performance p
+                               JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                     GROUP BY content_item_id) latest ON p.id = latest.mid""")[0]
+        views_by_item = db.query(c, """SELECT p.content_item_id, p.views FROM content_performance p
+                                       JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                             GROUP BY content_item_id) latest ON p.id = latest.mid""")
+        good = [r for r in views_by_item if (r["views"] or 0) >= 1000]
+        return jsonify(period=period, since=since, products=total, by_platform=by_platform,
+                       data_status={r["s"]: r["n"] for r in st},
+                       content_status={r["status"]: r["n"] for r in content_st},
+                       experiments=exps,
                        ai_calls=db.query(c, "SELECT COUNT(*) AS n FROM ai_usage")[0]["n"],
                        campaigns=db.query(c, "SELECT COUNT(*) AS n FROM campaigns")[0]["n"],
+                       campaigns_active=db.query(c, "SELECT COUNT(*) AS n FROM campaigns "
+                                                    "WHERE status='active'")[0]["n"],
                        published_videos=db.query(c, "SELECT COUNT(*) AS n FROM content_items "
                                                      "WHERE status='published'")[0]["n"],
+                       performance={"tracked_videos": perf["tracked"], "views": perf["views"],
+                                    "clicks": perf["clicks"], "good_videos": len(good),
+                                    "good_threshold_views": 1000},
                        finance={"confirmed_commission": fin["commission"]["net_confirmed"],
                                 "pending_commission": fin["commission"]["forecast_total"],
                                 "unreconciled_commission": fin["commission"]["unreconciled_amount"],
                                 "unreconciled_rows": fin["commission"]["missing_id_rows"],
                                 "costs_total": fin["costs"]["total"],
                                 "profit_before_tax": fin["profit_before_tax"],
+                                "hours_logged": fin["hours_logged"],
+                                "profit_per_hour": fin["profit_per_hour"],
                                 "warnings": fin["warnings"]})
 
     # ---------- extension pairing ----------
@@ -1139,6 +1163,55 @@ def create_app(config: dict | None = None) -> Flask:
                                             "cost_gemini", "cost_production")
                                if r.get(c) is None])
 
+    @app.get("/api/content-items/<int:cid>/diagnosis")
+    def content_diagnosis(cid):
+        """Code-first diagnosis of one video's funnel; AI only explains when asked.
+
+        Funnel: impressions -> views -> clicks -> orders -> commission.
+        Each finding names the weakest stage with real numbers (never invented).
+        """
+        from app import intelligence
+        from app.profit import metrics
+        rows = db.query(conn(), "SELECT * FROM content_performance WHERE content_item_id=? "
+                                "ORDER BY id DESC LIMIT 1", (cid,))
+        if not rows:
+            return jsonify(error="no performance data"), 404
+        r = rows[0]
+        m = metrics(clicks=r["clicks"], orders=r["orders"],
+                    commission_confirmed=r["commission"] or 0, hours=r["hours_spent"],
+                    impressions=r["impressions"], revenue_views=r["views"],
+                    costs={"gemini": r["cost_gemini"], "content_production": r["cost_production"]})
+        findings = []
+        if (r["views"] or 0) and (r["clicks"] or 0) and (r["clicks"] / r["views"]) < 0.02:
+            findings.append({"stage": "views→clicks", "problem": "Nhiều views nhưng ít clicks",
+                             "evidence": {"views": r["views"], "clicks": r["clicks"]},
+                             "fix": "Hook/CTA mạnh hơn, thêm lý do bấm ngay đầu video"})
+        if (r["clicks"] or 0) and (r["orders"] or 0) and (r["orders"] / r["clicks"]) < 0.02:
+            findings.append({"stage": "clicks→orders", "problem": "Nhiều clicks nhưng ít đơn",
+                             "evidence": {"clicks": r["clicks"], "orders": r["orders"]},
+                             "fix": "Trang đích/giá/độ tin cậy sản phẩm – kiểm tra lại offer"})
+        if (r["orders"] or 0) and (r["commission"] or 0) and \
+                (r["commission"] / max(r["orders"], 1)) < 10_000:
+            findings.append({"stage": "orders→commission", "problem": "Đơn cao nhưng hoa hồng thấp",
+                             "evidence": {"orders": r["orders"], "commission": r["commission"]},
+                             "fix": "Chọn sản phẩm có commission_rate cao hơn"})
+        if (m["profit"] or 0) < 0:
+            findings.append({"stage": "cost", "problem": "Chi phí sản xuất vượt doanh thu",
+                             "evidence": {"profit": m["profit"], "spend": m["spend"]},
+                             "fix": "Giảm chi phí hoặc cải thiện chuyển đổi"})
+        out = {"content_item_id": cid, "metrics": m, "findings": findings,
+               "data_source": "performance_snapshot", "ai_available":
+               bool(app.config["AI_MANAGER"].health().get("providers"))}
+        if request.args.get("ai") == "1" and out["ai_available"]:
+            res = intelligence.analyze(
+                app.config["AI_MANAGER"], conn(), {}, "performance_diagnosis",
+                "Bạn là chuyên gia tối ưu video affiliate. Số liệu ĐÃ TÍNH bằng code:\n"
+                + json.dumps({"metrics": m, "findings": findings}, ensure_ascii=False)
+                + "\nChỉ giải thích & đề xuất. Trả lời CHỈ JSON: "
+                  '{"summary": "...", "top_fix": "...", "experiments": ["A/B đề xuất"]}. Tiếng Việt.')
+            out["ai"] = res if res.get("ok") else {"error": res.get("error")}
+        return jsonify(out)
+
     @app.post("/api/products/<int:pid>/costs")
     def add_cost(pid):
         data = request.get_json(silent=True) or {}
@@ -1222,6 +1295,90 @@ def create_app(config: dict | None = None) -> Flask:
         except Exception:
             return jsonify(error="delete failed, nothing changed"), 500
         return jsonify(ok=True, audit="delete recorded")
+
+    # ---------- Viral Intelligence (public references, user-supplied) ----------
+    @app.post("/api/viral-references")
+    def add_viral_reference():
+        data = request.get_json(silent=True) or {}
+        if not (data.get("source_url") or data.get("hook") or data.get("notes")):
+            return jsonify(error="source_url, hook or notes required"), 400
+        url = data.get("source_url") or ""
+        if url and not str(url).startswith(("http://", "https://")):
+            return jsonify(error="source_url must be http(s)"), 400
+        from app.validation import InvalidNumber, parse_count
+        try:
+            counts = {k: parse_count(data.get(k), k) if data.get(k) is not None else None
+                      for k in ("observed_views", "observed_likes", "observed_comments",
+                                "observed_shares", "duration_sec")}
+        except InvalidNumber as exc:
+            return jsonify(error=str(exc)), 400
+        vid = db.execute(conn(), """INSERT INTO viral_references (product_id, platform, source_url,
+            creator, observed_views, observed_likes, observed_comments, observed_shares, hook,
+            structure, duration_sec, content_angle, cta, notes, data_status, collected_at, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (data.get("product_id"), data.get("platform"), url or None, data.get("creator"),
+             counts["observed_views"], counts["observed_likes"], counts["observed_comments"],
+             counts["observed_shares"], data.get("hook"), data.get("structure"),
+             counts["duration_sec"], data.get("content_angle"), data.get("cta"),
+             data.get("notes"), data.get("data_status", "manual"), _now(), _now()))
+        return jsonify(id=vid), 201
+
+    @app.get("/api/viral-references")
+    def list_viral_references():
+        args = request.args
+        sql, params = "SELECT * FROM viral_references WHERE 1=1", []
+        if args.get("product_id"):
+            sql += " AND product_id=?"
+            params.append(args["product_id"])
+        if args.get("platform"):
+            sql += " AND platform=?"
+            params.append(args["platform"])
+        return jsonify(db.query(conn(), sql + " ORDER BY id DESC", params))
+
+    @app.delete("/api/viral-references/<int:vid>")
+    def delete_viral_reference(vid):
+        if not db.query(conn(), "SELECT id FROM viral_references WHERE id=?", (vid,)):
+            return jsonify(error="not found"), 404
+        db.execute(conn(), "DELETE FROM viral_references WHERE id=?", (vid,))
+        return jsonify(ok=True)
+
+    @app.post("/api/viral-references/analyze")
+    def analyze_viral():
+        """Explain WHY observed content worked: observed facts vs AI hypotheses."""
+        from app import intelligence
+        data = request.get_json(silent=True) or {}
+        ids = data.get("ids") or []
+        rows = [r for r in db.query(conn(), "SELECT * FROM viral_references ORDER BY id DESC")
+                if not ids or r["id"] in ids]
+        if not rows:
+            return jsonify(error="no references to analyze"), 400
+        # observed facts are computed in code, NOT by the AI
+        eng = []
+        for r in rows:
+            v = r.get("observed_views") or 0
+            if v:
+                eng.append({"id": r["id"],
+                            "engagement_rate": round(((r.get("observed_likes") or 0) +
+                                                      (r.get("observed_comments") or 0) +
+                                                      (r.get("observed_shares") or 0)) / v, 4)})
+        facts = {"references": [{k: r.get(k) for k in ("id", "platform", "hook", "structure",
+                                                       "duration_sec", "content_angle", "cta",
+                                                       "observed_views", "data_status")} for r in rows],
+                 "engagement_by_id": eng}
+        out = {"observed": facts, "hypotheses": None,
+               "ai_available": bool(app.config["AI_MANAGER"].health().get("providers"))}
+        if out["ai_available"] and data.get("ai", True):
+            res = intelligence.analyze(
+                app.config["AI_MANAGER"], conn(), {}, "viral_analysis",
+                "Bạn là chuyên gia phân tích nội dung viral affiliate. DỮ LIỆU QUAN SÁT (do người dùng "
+                "cung cấp, tính bằng code):\n" + json.dumps(facts, ensure_ascii=False) +
+                "\nPhân biệt rõ QUAN SÁT vs GIẢ THUYẾT. Không sao chép đối thủ – tìm điều học hỏi và "
+                "cách tạo phiên bản KHÁC BIỆT. Trả lời CHỈ JSON: "
+                '{"why_it_works": ["..."], "learnable": ["..."], "change": ["..."], '
+                '"differentiated_angles": ["..."]}. Tiếng Việt.')
+            out["hypotheses"] = (res.get("data") if res.get("ok")
+                                 else {"error": res.get("error"), "error_class": res.get("error_class")})
+        return jsonify(out)
 
     # ---------- Commission ledger (Finance Center) ----------
     @app.get("/api/commissions")
@@ -1463,8 +1620,7 @@ def create_app(config: dict | None = None) -> Flask:
         return jsonify(result), (200 if result.get("ok") else 400)
 
     # ---------- Daily Action Center ----------
-    @app.get("/api/action-center")
-    def action_center():
+    def _build_action_center():
         """Daily operations home. Works with code logic only (no Gemini needed).
 
         Each task: name, priority, reason, product, est_minutes, deadline,
@@ -1551,7 +1707,7 @@ def create_app(config: dict | None = None) -> Flask:
 
         pri_rank = {"cao": 0, "trung bình": 1, "thấp": 2}
         tasks.sort(key=lambda t: pri_rank.get(t["priority"], 3))
-        return jsonify({
+        return {
             "tasks": tasks,
             "budget": {"cost_known": budget.get("cost_known"),
                        "cost_spent_today": budget.get("cost_spent_today"),
@@ -1559,7 +1715,46 @@ def create_app(config: dict | None = None) -> Flask:
                        "request_limit": budget.get("request_limit")},
             "warnings": warnings, "products": len(products),
             "ai_available": bool(app.config["AI_MANAGER"].health().get("providers")),
-        })
+        }
+
+    @app.get("/api/action-center")
+    def action_center():
+        return jsonify(_build_action_center())
+
+    # ---------- AI Business Operator (code facts, optional AI explanation) ----------
+    @app.get("/api/operator/daily")
+    def operator_daily():
+        from app.finance import portfolio_finance
+        from app.operator import daily_plan, operator_prompt
+        c = conn()
+        ac = _build_action_center()
+        fin = portfolio_finance(c)
+        plan = daily_plan(c, ac["tasks"], fin)
+        plan["warnings"] = ac["warnings"]
+        manager = app.config["AI_MANAGER"]
+        ai = None
+        if request.args.get("ai") == "1" and manager.health().get("providers"):
+            from app import intelligence
+            facts = {"tasks": [t["name"] for t in ac["tasks"][:8]],
+                     "profit_before_tax": fin["profit_before_tax"],
+                     "profit_per_hour": fin["profit_per_hour"],
+                     "verified_commission": fin["commission"]["net_confirmed"],
+                     "unreconciled_rows": fin["commission"]["missing_id_rows"]}
+            res = intelligence.analyze(manager, c, {}, "operator_daily", operator_prompt(facts))
+            ai = res if res.get("ok") else {"error": res.get("error"), "error_class": res.get("error_class")}
+        plan["ai"] = ai
+        plan["ai_available"] = bool(manager.health().get("providers"))
+        return jsonify(plan)
+
+    @app.get("/api/operator/weekly")
+    def operator_weekly():
+        from app.finance import period_start
+        from app.operator import weekly_review
+        period = request.args.get("period", "week")
+        since = period_start(period)
+        rep = weekly_review(conn(), since)
+        rep["ai_available"] = bool(app.config["AI_MANAGER"].health().get("providers"))
+        return jsonify(rep)
 
     @app.post("/api/action-center/tasks/<task_key>")
     def update_task(task_key):

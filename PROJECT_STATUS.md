@@ -1,6 +1,6 @@
 # PRODUCT STATUS – MÓN ĐÁNG MUA / AFFTOOL
 
-**Version:** v0.5.3 · **Tests:** 106 passed (`py -m pytest tests -q`)
+**Version:** v0.6.0 · **Tests:** 110 passed (`py -m pytest tests -q`)
 
 Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2E · Live verification · Acceptance
 
@@ -16,7 +16,8 @@ Mỗi module: Backend · Frontend · Unit test · Integration test · Browser E2
 | AI Decision Engine V2 | ✅ financial facts | ✅ AI panel | ✅ | ✅ | ❌ | BLOCKED | IN PROGRESS |
 | Content Studio V2 | ⚠ | ⚠ | – | – | ❌ | BLOCKED | IN PROGRESS |
 | Muse Prompt Studio V2 | REMOVED (Directive 014) | – | – | – | – | – | – |
-| Viral Intelligence | ❌ | ❌ | – | – | ❌ | – | NOT STARTED |
+| Viral Intelligence | ✅ references + analyze | ✅ Viral page | ✅ | ✅ | ❌ | BLOCKED (AI) | TESTED (observed) |
+| AI Business Operator | ✅ daily/weekly | ✅ Operator page | ✅ | ✅ | ❌ | BLOCKED (AI) | TESTED (code-first) |
 | Chrome Extension | ✅ (existing) | ✅ (existing) | – | – | ❌ | – | BLOCKED |
 
 ## Gemini

@@ -7,7 +7,7 @@
 | 3 | Consumer Research (review store, CSV, evidence levels) | TESTED (analysis mock) |
 | 4 | Content Intelligence V2 | IN PROGRESS |
 | 5 | Muse Prompt Studio V2 | REMOVED (Directive 014 – chủ dự án loại bỏ Muse) |
-| 6 | Viral Intelligence MVP | NOT STARTED || 7 | Affiliate & Content Management | TESTED |
+| 6 | Viral Intelligence MVP | TESTED (observed facts; AI hypotheses BLOCKED) || 7 | Affiliate & Content Management | TESTED |
 | 8 | Performance & Profit Tracking | TESTED |
 | 9 | AI Decision Engine V2 (shared Financial Service) | TESTED |
 | 10 | Daily Action Center V3 (persisted tasks) | TESTED |

@@ -73,28 +73,56 @@ def _warnings(totals: dict) -> list[str]:
     return out
 
 
-def portfolio_finance(conn) -> dict:
-    """Totals across all products (for dashboard / action center)."""
-    all_ledger = _rows(conn, "SELECT * FROM commission_ledger ORDER BY id")
+def portfolio_finance(conn, since: str | None = None) -> dict:
+    """Totals across all products (for dashboard / action center).
+
+    since (ISO timestamp) scopes BOTH sides to the same window: ledger rows
+    recorded since then and cost rows recorded since then. Foreign-keyed video
+    costs are counted by their snapshot timestamp too. Nothing is estimated.
+    """
+    where_l = " WHERE recorded_at>=?" if since else ""
+    params = (since,) if since else ()
+    all_ledger = _rows(conn, f"SELECT * FROM commission_ledger{where_l} ORDER BY id", params)
     totals = commission_totals(all_ledger)
-    manual = _rows(conn, "SELECT bucket, amount FROM cost_entries")
+    where_c = " WHERE recorded_at>=?" if since else ""
+    manual = _rows(conn, f"SELECT bucket, amount FROM cost_entries{where_c}", params)
     cost_map: dict[str, float] = {}
     for row in manual:
         cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
-    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g,
+    video = _rows(conn, f"""SELECT COALESCE(SUM(p.cost_gemini),0) g,
                                   COALESCE(SUM(p.cost_production),0) p
                            FROM content_performance p
                            JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                 GROUP BY content_item_id) latest ON p.id = latest.mid""")[0]
+                                 GROUP BY content_item_id) latest ON p.id = latest.mid
+                           {('WHERE p.recorded_at>=?' if since else '')}""", params)[0]
     cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
     cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
     ct = cost_totals(cost_map)
+    profit = round(totals["net_confirmed"] - ct["total"], 2)
+    hours = _rows(conn, "SELECT COALESCE(SUM(hours_spent),0) h FROM experiments")[0]["h"]
     return {
         "commission": totals,
         "costs": ct,
-        "profit_before_tax": round(totals["net_confirmed"] - ct["total"], 2),
+        "profit_before_tax": profit,
+        "hours_logged": float(hours),
+        "profit_per_hour": round(profit / float(hours), 2) if hours else None,
         "warnings": _warnings(totals),
     }
+
+
+def period_start(period: str) -> str | None:
+    """ISO start for day/week/month/all. None means 'all time'."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    if period == "day":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif period == "week":
+        start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    elif period == "month":
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    else:
+        return None
+    return start.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def campaign_finance(conn) -> dict:

@@ -217,6 +217,29 @@ CREATE TABLE IF NOT EXISTS cost_entries (
     note TEXT
 );
 
+-- Viral Intelligence: PUBLIC content references the user supplies (never scraped)
+-- observed_* fields are what the user actually saw; hypotheses are AI only.
+CREATE TABLE IF NOT EXISTS viral_references (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    platform TEXT,
+    source_url TEXT,
+    creator TEXT,
+    observed_views INTEGER,
+    observed_likes INTEGER,
+    observed_comments INTEGER,
+    observed_shares INTEGER,
+    hook TEXT,
+    structure TEXT,
+    duration_sec INTEGER,
+    content_angle TEXT,
+    cta TEXT,
+    notes TEXT,
+    data_status TEXT NOT NULL DEFAULT 'manual',   -- manual / real
+    collected_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 -- Audit trail for cost edits/deletes (financial rows are never silently lost)
 CREATE TABLE IF NOT EXISTS cost_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

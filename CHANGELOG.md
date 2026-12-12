@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## [0.6.0] – 2026-12-12 (Master Directive 015)
+### Added
+- **AI Affiliate Business OS** architecture docs (architecture, roadmap, workflow, data spec,
+  AI operator spec, acceptance criteria, phase reports).
+- Command Center: `GET /api/dashboard?period=day|week|month|all` – period-scoped finance,
+  profit per working hour, active campaigns, performance summary. UI period filter.
+- Viral Intelligence MVP: `viral_references` table + CRUD + analyze (observed engagement computed
+  in code; AI returns hypotheses only). UI "Viral" page.
+- Performance funnel diagnosis: `GET /api/content-items/<id>/diagnosis` (views→clicks→orders→
+  commission→cost) with real numbers and concrete fixes.
+- AI Business Operator MVP (`app/operator.py`): daily plan and weekly review from real data,
+  optional AI explanation that never invents numbers. UI "AI Operator" page.
+### Fixed
+- `content_metrics` double-counted cost (spent both as `spend` and `costs`).
+- `create_experiment` now persists `campaign_id`.
+### Changed
+- Action-center logic extracted into `_build_action_center()` (shared by operator, behavior identical).
+- `portfolio_finance(conn, since)` supports time windows for both ledger and costs.
+
 ## [0.5.3] – 2026-12-12 (Directive 014)
 ### Removed
 - **Muse hoàn toàn khỏi AFFtool**: endpoint `/api/products/<id>/muse`, `muse_prompt()`, nút "Tạo Muse Prompt",
