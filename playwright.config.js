@@ -19,7 +19,10 @@ module.exports = defineConfig({
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    { name: "core", use: { ...devices["Desktop Chrome"] }, testMatch: /core\.spec\.js/ },
+    { name: "extension", use: { ...devices["Desktop Chrome"] }, testMatch: /extension\.spec\.js/ },
+  ],
   webServer: {
     command: "py tests/e2e/serve_e2e.py",
     url: "http://127.0.0.1:5177/api/health",

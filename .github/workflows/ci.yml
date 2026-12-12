@@ -61,8 +61,8 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
-      - name: Browser E2E (real Chromium)
-        run: npx playwright test
+      - name: Browser E2E (real Chromium; extension project needs a headed browser)
+        run: xvfb-run --auto-servernum npx playwright test
         env:
           AI_ALLOW_MOCK: "1"
           EXTENSION_TOKEN: e2e-token

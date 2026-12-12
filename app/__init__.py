@@ -842,10 +842,19 @@ def create_app(config: dict | None = None) -> Flask:
                                 (row["product_url"],))
         if existing:
             pid = existing[0]["id"]
-            row["last_updated"] = _now()
-            sets = ", ".join(f"{k}=?" for k in row)
-            db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*row.values(), pid])
-            return jsonify(id=pid, created=False), 200
+            prev = db.query(c, "SELECT * FROM products WHERE id=?", (pid,))[0]
+            # A capture that could not read a field must NEVER erase data that is
+            # already stored (verified price/commission/id would silently vanish).
+            merged = {k: (prev.get(k) if v is None and prev.get(k) is not None else v)
+                      for k, v in row.items()}
+            # Never downgrade a verified product to an unverified status.
+            if prev.get("data_status") == "real" and merged.get("data_status") != "real":
+                merged["data_status"] = "real"
+            merged["last_updated"] = _now()
+            sets = ", ".join(f"{k}=?" for k in merged)
+            db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*merged.values(), pid])
+            return jsonify(id=pid, created=False, kept_existing=[
+                k for k, v in row.items() if v is None and prev.get(k) is not None]), 200
         cols = list(row.keys())
         placeholders = ", ".join("?" for _ in cols)
         pid = db.execute(c, f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
@@ -933,10 +942,16 @@ def create_app(config: dict | None = None) -> Flask:
                             (row.get("platform"), row.get("product_id"))) if row.get("product_id") else []
         if existing:
             pid = existing[0]["id"]
-            row["last_updated"] = _now()
-            sets = ", ".join(f"{k}=?" for k in row)
-            db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*row.values(), pid])
-            return jsonify(id=pid, created=False), 200
+            prev = db.query(c, "SELECT * FROM products WHERE id=?", (pid,))[0]
+            merged = {k: (prev.get(k) if v is None and prev.get(k) is not None else v)
+                      for k, v in row.items()}
+            if prev.get("data_status") == "real" and merged.get("data_status") != "real":
+                merged["data_status"] = "real"
+            merged["last_updated"] = _now()
+            sets = ", ".join(f"{k}=?" for k in merged)
+            db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*merged.values(), pid])
+            return jsonify(id=pid, created=False, kept_existing=[
+                k for k, v in row.items() if v is None and prev.get(k) is not None]), 200
         cols = list(row.keys())
         pid = db.execute(c, f"INSERT INTO products ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
                          [row[k] for k in cols])
