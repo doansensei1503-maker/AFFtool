@@ -27,6 +27,26 @@ MIGRATIONS = (
     ("cost_entries", "source", "TEXT NOT NULL DEFAULT 'manual'"),
     ("cost_entries", "external_id", "TEXT"),
     ("cost_entries", "status", "TEXT NOT NULL DEFAULT 'confirmed'"),
+    # Directive NextGen — AI observability (additive; existing rows keep data)
+    ("ai_usage", "ts_utc", "TEXT"),
+    ("ai_usage", "ts_local", "TEXT"),
+    ("ai_usage", "task_id", "TEXT"),
+    ("ai_usage", "conversation_id", "TEXT"),
+    ("ai_usage", "module", "TEXT"),
+    ("ai_usage", "protocol", "TEXT"),
+    ("ai_usage", "request_id", "TEXT"),
+    ("ai_usage", "payload_bytes", "INTEGER DEFAULT 0"),
+    ("ai_usage", "max_tokens", "INTEGER DEFAULT 0"),
+    ("ai_usage", "est_input_tokens", "INTEGER DEFAULT 0"),
+    ("ai_usage", "cache_read_tokens", "INTEGER DEFAULT 0"),
+    ("ai_usage", "cache_write_tokens", "INTEGER DEFAULT 0"),
+    ("ai_usage", "stop_reason", "TEXT"),
+    ("ai_usage", "status_code", "INTEGER"),
+    ("ai_usage", "retry_count", "INTEGER DEFAULT 0"),
+    ("ai_usage", "latency_ms", "INTEGER DEFAULT 0"),
+    ("ai_usage", "provider_cost", "REAL DEFAULT -1"),
+    ("ai_usage", "error_class", "TEXT"),
+    ("ai_usage", "usage_mismatch", "INTEGER DEFAULT 0"),
 )
 
 # One-time DATA migrations (idempotent, run after the schema exists, always
@@ -38,6 +58,10 @@ DATA_MIGRATIONS = (
     ("muse_video_costs",
      "UPDATE content_performance SET cost_production=COALESCE(cost_production,0)+COALESCE(cost_muse,0), "
      "cost_muse=0 WHERE COALESCE(cost_muse,0)!=0"),
+    # NextGen: flag implausible historical usage WITHOUT changing any numbers.
+    ("ai-usage-mismatch-backfill",
+     "UPDATE ai_usage SET usage_mismatch=1 WHERE COALESCE(output_tokens,0)>2400 "
+     "OR COALESCE(input_tokens,0)>50000"),
 )
 
 

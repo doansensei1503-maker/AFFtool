@@ -50,3 +50,16 @@
 ## 8. Hướng xử lý tiếp
 - Nếu chủ dự án được cấp quyền `gemini-4-argon`/`gemini-3.8-flash`, chỉ cần chọn model trong UI.
 - Nếu gateway hỗ trợ `/v1/models`, dùng nút Refresh Models để lấy danh sách thực tế.
+
+## 9. Cập nhật 2026-12-13 (Directive 018 Addendum) — Carbon VERIFIED lại
+- **Không có bằng chứng gateway từ chối Carbon hiện tại.** 4 live probe với cấu hình canonical
+  (endpoint `/v1/messages`, `Authorization: Bearer`, `anthropic-version: 2023-06-01`,
+  `max_tokens` 16/64) đều trả **HTTP 200**, nội dung `"OK"`, `model: "gemini-4-carbon"`.
+- AFFtool `GenzShopProvider.complete()` với Carbon trả `AFFTOOL_CONNECTED` (HTTP 200).
+- `/api/ai/test` qua Flask test client trả `ok=True, state=VERIFIED, mock=False, cached=False`.
+- Kết luận: HTTP 400 ghi nhận ở Directive 009 là **client-side / transient**, không phải
+  gateway không hỗ trợ model. Không đổi model mặc định; không sử dụng Argon.
+- Lưu ý: gateway báo `input_tokens` bất thường (~70k cho prompt ngắn) và latency biến động
+  3s–95s. Đây là dữ liệu gateway trả về, được ghi nhận nguyên vẹn vào usage — không tự sửa.
+- Shop Notion guide chỉ định nghĩa `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` và alias model
+  cho Claude Code; các biến `CLAUDE_CODE_*` / `API_TIMEOUT_MS` là CLI-only, không copy sang API.

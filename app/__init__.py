@@ -19,17 +19,28 @@ from app.scoring import classify, compliance_gate, score_product
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "public")
 
 AI_SETTING_KEYS = ("base_url", "model", "protocol", "max_tokens", "daily_cost_budget",
-                   "daily_request_limit", "timeout", "default_provider", "auth_mode")
+                   "daily_request_limit", "daily_input_tokens", "daily_output_tokens",
+                   "strict_usd_budget", "ai_mode",
+                   "timeout", "default_provider", "auth_mode")
 AI_SETTING_DEFAULTS = {
     "base_url": "https://1gw.gwai.cloud",
     "model": "gemini-4-carbon",
     "protocol": "anthropic",
     "max_tokens": "1200",
     "daily_cost_budget": "1.0",
-    "daily_request_limit": "200",
+    "daily_request_limit": "50",
+    "daily_input_tokens": "200000",
+    "daily_output_tokens": "40000",
+    "strict_usd_budget": "0",
+    "ai_mode": "ECO",
     "timeout": "90",
     "default_provider": "",
     "auth_mode": "auth_token",
+}
+AI_MODES = {
+    "ECO": {"input": 4000, "output": 800},
+    "BALANCED": {"input": 8000, "output": 1500},
+    "DEEP": {"input": 16000, "output": 3000},
 }
 KNOWN_MODELS = ("gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash")
 AI_ALLOWED_HOSTS = {"1gw.gwai.cloud", "gwai.cloud", "127.0.0.1", "localhost"}
@@ -101,6 +112,37 @@ def create_app(config: dict | None = None) -> Flask:
 
     def secret_path() -> str:
         return os.path.join(os.path.dirname(db_path), "secrets", "genzshop_api_key.bin")
+
+    def _ai_key_fingerprint() -> str:
+        from app.ai.config_import import fingerprint
+        return fingerprint(ai_secrets.load_api_key(secret_path()))
+
+    def _current_evidence(**extra) -> "ConnectionEvidence":
+        from app.ai.connection_state import ConnectionEvidence
+        s = ai_settings()
+        defaults = dict(base_url=s.get("base_url", ""), model=s.get("model", ""),
+                        protocol=s.get("protocol", ""), auth_mode=s.get("auth_mode", ""),
+                        key_fingerprint=_ai_key_fingerprint())
+        defaults.update(extra)
+        return ConnectionEvidence(**defaults)
+
+    def _persist_connection_state(state) -> None:
+        """Persist state + verified evidence fingerprint (never the key)."""
+        set_setting("ai_state", state.status)
+        set_setting("ai_last_check", state.last_check)
+        set_setting("ai_last_check_ok", "1" if state.status == "VERIFIED" else "0")
+        set_setting("ai_last_check_error_class", state.error_class)
+        set_setting("ai_last_check_error", state.last_error)
+        e = state.evidence
+        for k, v in (("verified_at", e.verified_at), ("verified_model", e.reported_model),
+                     ("verified_base_url", e.base_url), ("verified_model_id", e.model),
+                     ("verified_protocol", e.protocol), ("verified_auth_mode", e.auth_mode),
+                     ("verified_key_fp", e.key_fingerprint), ("verified_request_id", e.request_id),
+                     ("verified_stop_reason", e.stop_reason),
+                     ("verified_input_tokens", str(e.input_tokens)),
+                     ("verified_output_tokens", str(e.output_tokens))):
+            set_setting(f"ai_{k}", v or "")
+
 
     def ai_settings() -> dict:
         return {k: get_setting(f"ai_{k}", AI_SETTING_DEFAULTS[k]) for k in AI_SETTING_KEYS}
@@ -426,6 +468,139 @@ def create_app(config: dict | None = None) -> Flask:
             payload["error_class"] = result.error_class
         return jsonify(payload)
 
+    # ---------- AI Assistant chat (Directive 018 Addendum §XII) ----------
+    @app.get("/api/ai/conversations")
+    def ai_conversations():
+        rows = db.query(conn(), """SELECT id, title, created_at, updated_at
+            FROM ai_conversations ORDER BY updated_at DESC LIMIT 30""")
+        return jsonify(rows)
+
+    @app.post("/api/ai/conversations")
+    def ai_conversation_new():
+        title = str((request.get_json(silent=True) or {}).get("title") or "Cuộc trò chuyện mới")[:120]
+        cur = conn()
+        db.execute(cur, "INSERT INTO ai_conversations (title, created_at, updated_at) VALUES (?,?,?)",
+                   (title, _now(), _now()))
+        row = db.query(cur, "SELECT id, title, created_at, updated_at FROM ai_conversations ORDER BY id DESC LIMIT 1")
+        return jsonify(row[0])
+
+    @app.get("/api/ai/conversations/<int:cid>/messages")
+    def ai_conversation_messages(cid):
+        rows = db.query(conn(), """SELECT role, content, model, input_tokens, output_tokens, created_at
+            FROM ai_messages WHERE conversation_id=? ORDER BY id""", (cid,))
+        return jsonify(rows)
+
+    @app.post("/api/ai/chat")
+    def ai_chat():
+        """Context-scoped assistant chat. Only user-selected data is attached."""
+        data = request.get_json(silent=True) or {}
+        message = str(data.get("message") or "").strip()
+        if not message or len(message) > 4000:
+            return jsonify(ok=False, error="Tin nhắn không hợp lệ"), 400
+        cid = data.get("conversation_id")
+        contexts = data.get("contexts") or []
+        if not isinstance(contexts, list):
+            contexts = []
+        allowed_ctx = {"product", "customer", "campaign", "content", "performance", "finance", "experiment"}
+        contexts = [c for c in contexts if c in allowed_ctx][:7]
+
+        # Build ONLY the context the user explicitly opted into. No full DB dump.
+        parts = []
+        product_id = data.get("product_id")
+        if "product" in contexts:
+            rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (product_id,)) if product_id else []
+            if rows:
+                from app.ai.task_router import compact_product
+                p = _enrich(rows[0])
+                keep = compact_product(p, message)
+                parts.append("Sản phẩm (do người dùng chọn): " + json.dumps(keep, ensure_ascii=False, default=str))
+        if "finance" in contexts:
+            try:
+                from app.finance import portfolio_finance
+                f = portfolio_finance(conn())
+                keep = {k: f.get(k) for k in ("revenue", "verified_revenue", "profit", "orders") if k in f}
+                parts.append("Tài chính (tổng hợp, do người dùng chọn): " + json.dumps(keep, ensure_ascii=False, default=str))
+            except Exception:  # noqa: BLE001
+                pass
+        for ctx in ("customer", "campaign", "content", "performance", "experiment"):
+            if ctx in contexts:
+                parts.append(f"[Ngữ cảnh {ctx}: người dùng đã chọn nhưng chưa có bộ lọc dữ liệu cụ thể — không suy diện.]")
+
+        # Idempotency: one user operation -> at most one billable call.
+        from app.ai.task_router import recent_history, trim_context, estimate_tokens
+        from app.ai.manager import ai_task_key
+        hist = recent_history(conn(), cid)
+        if hist:
+            parts.append("Hội thoại gần đây:\n" + hist)
+        s = ai_settings()
+        mode = AI_MODES.get(s.get("ai_mode", "ECO"), AI_MODES["ECO"])
+        parts.append(f"Ngân sách ngữ cảnh: {mode['input']} tokens (chế độ {s.get('ai_mode','ECO')}).")
+        ctx_text, truncated = trim_context(parts, mode["input"])
+        if truncated:
+            ctx_text += "\n[CẢNH BÁO: ngữ cảnh đã được cắt gọn để giữ ngân sách. Không kết luận chắc chắn khi thiếu dữ liệu.]"
+        max_out = min(int(data.get("max_tokens") or s["max_tokens"]), mode["output"])
+        if data.get("confirm_deep") is not True and s.get("ai_mode") == "DEEP" and mode["output"] > 1500:
+            max_out = min(max_out, 1500)  # DEEP needs explicit confirmation for larger output
+
+        req_id = str(data.get("request_id") or request.headers.get("X-Request-ID") or
+                     request.headers.get("Idempotency-Key") or "")
+        idem_key = ai_task_key(f"{cid}|{message}|{','.join(contexts)}|{product_id if 'product' in contexts else ''}")
+        if req_id:
+            idem_key = ai_task_key(idem_key + "|" + req_id)
+        processed = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?", (idem_key,))
+        if processed:
+            out = json.loads(processed[0]["response"])
+            out["cached"] = False
+            out["duplicate_suppressed"] = True
+            return jsonify(out)
+
+        # Task router: local arithmetic never needs a paid generation call.
+        if message.startswith("/calc "):
+            from app.ai.task_router import try_local
+            local = try_local(message, conn(), cid, product_id if "product" in contexts else None)
+            if local is not None:
+                return jsonify({"ok": True, "text": local, "provider": "local",
+                                "model": "local-rule-engine", "local_only": True,
+                                "input_tokens": 0, "output_tokens": 0, "latency_ms": 0})
+
+        system = ("Bạn là trợ lý AI của AFFtool cho thương hiệu Món Đáng Mua. "
+                  "Trả lời tiếng Việt, ngắn gọn, chỉ dựa trên dữ liệu được cung cấp. "
+                  "Không tự sửa số liệu tài chính; nếu thiếu dữ liệu, hãy nói rõ.")
+        user_text = message
+        if ctx_text:
+            user_text = "Dữ liệu được người dùng cho phép:\n" + ctx_text + "\n\nCâu hỏi: " + message
+        prompt = system + "\n\n" + user_text
+        manager = app.config["AI_MANAGER"]
+        result = manager.complete(prompt, prefer="genzshop", meta=dict(task_id=req_id or "",
+                     conversation_id=str(cid or ""), module="ai_chat"), max_tokens=max_out)
+        payload = {"ok": result.ok and not result.mock, "text": result.text,
+                   "model": result.model, "provider": result.provider,
+                   "cached": result.cached, "mock": result.mock,
+                   "max_tokens": max_out, "mode": s.get("ai_mode", "ECO"),
+                   "context_truncated": truncated,
+                   "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                   "latency_ms": result.latency_ms}
+        if not result.ok:
+            payload.update(error=result.error, error_class=result.error_class, status=result.status)
+            return jsonify(payload), 400
+        if cid:
+            try:
+                c = conn()
+                db.execute(c, "INSERT INTO ai_messages (conversation_id, role, content, model, input_tokens, output_tokens, created_at) VALUES (?,?,?,?,?,?,?)",
+                           (cid, "user", message, "", 0, 0, _now()))
+                db.execute(c, "INSERT INTO ai_messages (conversation_id, role, content, model, input_tokens, output_tokens, created_at) VALUES (?,?,?,?,?,?,?)",
+                           (cid, "assistant", result.text, result.model, result.input_tokens, result.output_tokens, _now()))
+                db.execute(c, "UPDATE ai_conversations SET updated_at=? WHERE id=?", (_now(), cid))
+            except Exception as exc:  # noqa: BLE001
+                app.logger.warning("chat history write failed: %s", type(exc).__name__)
+        try:
+            conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
+                           (idem_key, json.dumps(payload, ensure_ascii=False), _now()))
+            conn().commit()
+        except Exception:  # noqa: BLE001
+            pass
+        return jsonify(payload)
+
     @app.get("/api/ai/usage")
     def ai_usage():
         rows = db.query(conn(), "SELECT * FROM ai_usage ORDER BY id DESC LIMIT 200")
@@ -441,45 +616,63 @@ def create_app(config: dict | None = None) -> Flask:
         return jsonify(rows)
 
     def ai_status_dict() -> dict:
-        """Single AI state machine - used by every endpoint (Directive 017 §8.1).
+        """Single AI state machine (Directive 018 Addendum §VII).
 
-        `live_usable` is TRUE only for a NON-MOCK provider that was verified.
-        The existence of a mock provider never counts as "AI works".
+        `live_usable` is TRUE only when a real, non-mock, non-cached request was
+        verified against the CURRENT configuration fingerprint. The existence
+        of an API key is NEVER evidence of a live connection.
         """
+        from app.ai.connection_state import ConnectionState, config_invalidates_prior
         manager = app.config["AI_MANAGER"]
         health = manager.health()
         providers = health.get("providers") or []
         real = [p for p in providers if p.get("provider") != "mock"]
+        mock_only = not real
         key_configured = ai_secrets.has_api_key(secret_path())
-        last_ok = get_setting("ai_last_check_ok", "") == "1"
-        last_check = get_setting("ai_last_check", "")
-        err_class = get_setting("ai_last_check_error_class", "")
-        active = bool(key_configured and ai_settings().get("default_provider") == "genzshop")
-        if not key_configured and not real:
-            state = "NOT_CONFIGURED"
-        elif not real:
-            state = "MOCK_ONLY"
-        elif active and last_ok:
-            state = "VERIFIED"
-        elif err_class == "auth":
-            state = "AUTH_ERROR"
-        elif err_class == "rate_limit":
-            state = "RATE_LIMITED"
-        elif err_class == "not_found":
-            state = "MODEL_ERROR"
-        elif err_class == "server":
-            state = "GATEWAY_ERROR"
-        elif err_class == "timeout":
-            state = "TIMEOUT"
-        elif last_check and not last_ok:
-            state = "LAST_CHECK_FAILED"
+        s = ai_settings()
+        active = bool(key_configured and s.get("default_provider") == "genzshop")
+
+        prior = ConnectionState(
+            status=get_setting("ai_state", "NOT_CONFIGURED"),
+            last_check=get_setting("ai_last_check", ""),
+            last_error=get_setting("ai_last_check_error", ""),
+            error_class=get_setting("ai_last_check_error_class", ""),
+        )
+        from app.ai.connection_state import ConnectionEvidence
+        prior.evidence = ConnectionEvidence(
+            base_url=get_setting("ai_verified_base_url", ""),
+            model=get_setting("ai_verified_model_id", ""),
+            protocol=get_setting("ai_verified_protocol", ""),
+            auth_mode=get_setting("ai_verified_auth_mode", ""),
+            key_fingerprint=get_setting("ai_verified_key_fp", ""),
+            verified_at=get_setting("ai_verified_at", ""),
+            reported_model=get_setting("ai_verified_model", ""),
+        )
+        current = _current_evidence()
+
+        if not key_configured:
+            status = "NOT_CONFIGURED"
+        elif mock_only:
+            status = "MOCK_ONLY"
+        elif config_invalidates_prior(prior, current):
+            # Model/gateway/auth/key changed since verification: old proof void.
+            status = "CONFIGURED_NOT_VERIFIED"
         else:
-            state = "CONFIGURED_NOT_VERIFIED"
-        return {"status": state, "live_usable": state == "VERIFIED",
-                "mock_only": not real, "key_configured": key_configured,
-                "active_provider": ai_settings().get("default_provider") or "",
-                "providers": [p.get("provider") for p in providers],
-                "last_check": last_check, "last_error": get_setting("ai_last_check_error", "")}
+            status = prior.status or "CONFIGURED_NOT_VERIFIED"
+            if status not in ("VERIFIED", "AUTH_ERROR", "MODEL_NOT_ALLOWED",
+                              "INVALID_REQUEST", "RATE_LIMITED", "GATEWAY_ERROR",
+                              "TIMEOUT", "BUDGET_EXHAUSTED", "LAST_REQUEST_FAILED",
+                              "CONFIGURED_NOT_VERIFIED"):
+                status = "CONFIGURED_NOT_VERIFIED"
+
+        state = ConnectionState(status=status, last_check=prior.last_check,
+                                 last_error=prior.last_error,
+                                 error_class=prior.error_class, evidence=prior.evidence)
+        out = state.to_dict(key_configured=key_configured, active=active,
+                            mock_only=mock_only, settings=s)
+        out["providers"] = [p.get("provider") for p in providers]
+        out["budget"] = health.get("budget", {})
+        return out
 
     @app.get("/api/ai/status")
     def ai_status():
@@ -504,9 +697,18 @@ def create_app(config: dict | None = None) -> Flask:
         """One-click activation: validate -> minimal real request -> store.
 
         The existing working configuration is never overwritten on failure.
+        A one-time import handle may supply the key without echoing it.
         """
         data = request.get_json(silent=True) or {}
         key = str(data.get("api_key") or "").strip()
+        import time as _time
+        handle = str(data.get("key_handle") or "")
+        if handle:
+            entry = (app.config.get("AI_IMPORT_HANDLES") or {}).pop(handle, None)
+            if not entry or _time.time() - entry[1] > 300:
+                return jsonify(ok=False, error="Phiên import hết hạn", error_class="config"), 400
+            if not key:
+                key = entry[0]
         base_url = str(data.get("base_url") or ai_settings()["base_url"]).strip().rstrip("/")
         model = str(data.get("model") or ai_settings()["model"]).strip()
         protocol = str(data.get("protocol") or ai_settings()["protocol"]).strip()
@@ -547,26 +749,34 @@ def create_app(config: dict | None = None) -> Flask:
         result = probe.complete("Reply exactly: AFFTOOL_GEMINI_CONNECTED", max_tokens=16)
 
         if not result.ok or result.mock:
-            try:
-                conn().execute("""INSERT INTO ai_usage (day, provider, model, input_tokens,
-                    output_tokens, estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""",
-                    (_now()[:10], "genzshop", model, 0, 0, -1.0, 0,
-                     f"activate:{result.error_class}:{result.error}"[:300]))
-                conn().commit()
-            except Exception:  # noqa: BLE001
-                pass
-            set_setting("ai_last_check", _now())
-            set_setting("ai_last_check_ok", "0")
-            set_setting("ai_last_check_error_class", result.error_class or "")
-            set_setting("ai_last_check_error", (result.error or "")[:300])
+            from app.ai.connection_state import state_from_probe, ConnectionEvidence
+            fail_evidence = ConnectionEvidence(base_url=base_url, model=model,
+                                               protocol=protocol, auth_mode=auth_mode,
+                                               key_fingerprint=_ai_key_fingerprint())
+            fail_state = state_from_probe(result, fail_evidence,
+                                          key_configured=True, active=True)
+            _persist_connection_state(fail_state)
             return jsonify(ok=False, error=result.error or "Kết nối thất bại",
-                           error_class=result.error_class, status=result.status), 400
+                           error_class=result.error_class, state=fail_state.status,
+                           status=result.status), 400
 
         # Success: record the probe cost first (all billable requests tracked),
         # then persist key + config atomically, then switch default provider.
         app.config["AI_MANAGER"].usage_store.record_external(
             "genzshop", result.model or model, result.input_tokens, result.output_tokens,
             None, True, "activation probe")
+        from app.ai.connection_state import ConnectionState, state_from_probe
+        from app.ai.config_import import fingerprint
+        ok_evidence = _current_evidence(base_url=base_url, model=model,
+                                        protocol=protocol, auth_mode=auth_mode,
+                                        key_fingerprint=fingerprint(key),
+                                        reported_model=result.model or model,
+                                        request_id=result.request_id or "",
+                                        stop_reason=result.stop_reason or "",
+                                        input_tokens=result.input_tokens,
+                                        output_tokens=result.output_tokens,
+                                        latency_ms=result.latency_ms)
+        ok_state = state_from_probe(result, ok_evidence, key_configured=True, active=True)
         try:
             backend = ai_secrets.save_api_key(key, secret_path(),
                                               allow_plaintext=bool(app.config.get("TESTING")))
@@ -578,13 +788,12 @@ def create_app(config: dict | None = None) -> Flask:
         set_setting("ai_protocol", protocol)
         set_setting("ai_auth_mode", auth_mode)
         set_setting("ai_default_provider", "genzshop")
-        set_setting("ai_last_check", _now())
-        set_setting("ai_last_check_ok", "1")
-        set_setting("ai_last_check_error_class", "")
-        set_setting("ai_last_check_error", "")
+        _persist_connection_state(ok_state)
         rebuild_ai()
-        app.logger.info("Gemini AI activated (key storage: %s)", backend)
-        return jsonify(ok=True, provider="genzshop", model=model, latency_ms=result.latency_ms,
+        app.logger.info("Gemini AI activated (key storage: %s, model: %s)", backend, model)
+        return jsonify(ok=True, provider="genzshop", model=model,
+                       verified_model=ok_state.evidence.reported_model,
+                       state=ok_state.status, latency_ms=result.latency_ms,
                        message="Gemini AI đã được kích hoạt thành công")
 
     @app.get("/api/ai/models")
@@ -647,6 +856,15 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(ok=False, error="Protocol không hợp lệ"), 400
         if "auth_mode" in candidate and candidate["auth_mode"] not in ("auth_token", "api_key"):
             return jsonify(ok=False, error="Auth mode không hợp lệ"), 400
+        if "ai_mode" in candidate and candidate["ai_mode"] not in AI_MODES:
+            return jsonify(ok=False, error="AI mode không hợp lệ"), 400
+        for k in ("daily_cost_budget", "daily_input_tokens", "daily_output_tokens", "daily_request_limit", "max_tokens", "timeout"):
+            if k in candidate:
+                try:
+                    if float(candidate[k]) < 0:
+                        raise ValueError
+                except ValueError:
+                    return jsonify(ok=False, error=f"{k} không hợp lệ"), 400
         new_key = str(data.get("api_key") or "").strip()
         if new_key and len(new_key) > 500:
             return jsonify(ok=False, error="API key không hợp lệ"), 400
@@ -677,16 +895,85 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.post("/api/ai/test")
     def ai_test():
-        """Minimal connection test - only when the user explicitly clicks."""
+        """Explicit live connection test. Never uses mock, cache or fallback.
+
+        The state is derived from the actual result. VERIFIED requires a real
+        response with valid content using the currently selected model.
+        """
+        from app.ai.connection_state import state_from_probe
         manager = app.config["AI_MANAGER"]
-        # No cache and no fallback for verification: a fresh real call each time.
         result = manager.complete("Reply exactly: AFFTOOL_CONNECTED", prefer="genzshop",
                                   max_tokens=16, use_cache=False, allow_fallback=False)
-        set_setting("ai_last_check", _now())
-        set_setting("ai_last_check_ok", "1" if result.ok and not result.mock else "0")
-        return jsonify({"ok": result.ok, "provider": result.provider, "model": result.model,
+        evidence = _current_evidence(reported_model=getattr(result, "model", "") or "",
+                                     input_tokens=getattr(result, "input_tokens", 0) or 0,
+                                     output_tokens=getattr(result, "output_tokens", 0) or 0,
+                                     latency_ms=getattr(result, "latency_ms", 0) or 0)
+        state = state_from_probe(result, evidence,
+                                 key_configured=ai_secrets.has_api_key(secret_path()),
+                                 active=ai_settings().get("default_provider") == "genzshop")
+        _persist_connection_state(state)
+        return jsonify({"ok": result.ok and not result.mock,
+                        "state": state.status, "provider": result.provider, "model": result.model,
                         "error": result.error, "error_class": result.error_class,
-                        "latency_ms": result.latency_ms, "mock": result.mock})
+                        "status": result.status, "latency_ms": result.latency_ms,
+                        "mock": result.mock, "cached": result.cached,
+                        "input_tokens": result.input_tokens, "output_tokens": result.output_tokens})
+
+    @app.post("/api/ai/import-settings")
+    def ai_import_settings():
+        """Preview a user-SELECTED Claude Code settings.json (redacted only).
+
+        Does not modify the source file, scan directories, or persist anything.
+        Caller confirms the model explicitly before any activation.
+        """
+        data = request.get_json(silent=True) or {}
+        path = str(data.get("path") or "").strip()
+        if not path:
+            return jsonify(ok=False, error="Chưa chọn file settings.json"), 400
+        # Only accept paths that look like a Claude settings file (no arbitrary read).
+        norm = path.replace("\\", "/").lower()
+        if not norm.endswith("settings.json") or ".claude" not in norm:
+            return jsonify(ok=False, error="Vui lòng chọn file .claude/settings.json"), 400
+        from app.ai.config_import import import_claude_settings
+        result = import_claude_settings(path)
+        plaintext = result.pop("_plaintext_key", "")
+        if plaintext:
+            result["can_import_key"] = True
+            # Keep the key in server memory only, under a one-time handle.
+            # Never returned to the browser; expires in 5 minutes.
+            import secrets as _secrets, time as _time
+            handle = _secrets.token_urlsafe(24)
+            app.config.setdefault("AI_IMPORT_HANDLES", {})[handle] = (plaintext, _time.time())
+            result["key_handle"] = handle
+        return jsonify(result)
+
+    @app.get("/api/ai/diagnostics")
+    def ai_diagnostics():
+        """Redacted connection diagnostics. Never returns keys or prompts."""
+        s = ai_settings()
+        status = ai_status_dict()
+        from app.ai.manager import _today
+        return jsonify({
+            "state": status["status"],
+            "last_check": status["last_check"],
+            "last_verified_at": get_setting("ai_verified_at", ""),
+            "verified_model": get_setting("ai_verified_model", ""),
+            "request_id": get_setting("ai_verified_request_id", ""),
+            "stop_reason": get_setting("ai_verified_stop_reason", ""),
+            "error_class": status["error_class"],
+            "last_error": status["last_error"][:300],
+            "endpoint": s.get("base_url", "").rstrip("/") + "/v1/messages",
+            "model": s.get("model", ""),
+            "protocol": s.get("protocol", ""),
+            "auth_mode": s.get("auth_mode", ""),
+            "key_hint": ai_secrets.mask(ai_secrets.load_api_key(secret_path())),
+            "input_tokens_verified": int(get_setting("ai_verified_input_tokens", "0") or 0),
+            "output_tokens_verified": int(get_setting("ai_verified_output_tokens", "0") or 0),
+            "usage_today": app.config["AI_MANAGER"].health().get("budget", {}),
+            "usage_mismatch_count": int((conn().execute(
+                "SELECT COUNT(*) FROM ai_usage WHERE day=? AND usage_mismatch=1",
+                (_today(),)).fetchone() or [0])[0]),
+        })
 
     # ---------- Dashboard ----------
     @app.get("/api/dashboard")

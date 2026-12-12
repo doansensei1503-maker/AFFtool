@@ -29,7 +29,40 @@ _MAX_BODY = 64_000  # cap response body reads
 
 
 def _today() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # User-facing day uses Asia/Ho_Chi_Minh (UTC+7); UTC timestamp kept separately.
+    from datetime import timedelta
+    return datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def ai_task_key(prompt: str, version: str = "v1") -> str:
+    """Stable, non-reversible cache identity. Version bump invalidates old cache."""
+    import hashlib
+    return version + ":" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:24]
+
+
+def _now_local() -> str:
+    from datetime import timedelta
+    return datetime.now(timezone(timedelta(hours=7))).isoformat(timespec="seconds")
+
+
+def usage_mismatch(max_tokens: int, usage: dict | None) -> bool:
+    """Gateway reports output far above the requested cap -> flag, never rewrite.
+
+    Also flags implausibly large input for a short payload (symptom seen on
+    2026-12-12: ~70k input tokens for a 30-token probe).
+    """
+    if not isinstance(usage, dict):
+        return False
+    try:
+        out = int(usage.get("output_tokens") or 0)
+        inp = int(usage.get("input_tokens") or 0)
+    except (TypeError, ValueError):
+        return True
+    return out > max(1, max_tokens) * 2 or inp > 50_000
 
 
 def _error_detail(exc: urllib.error.HTTPError, secret: str = "") -> str:
@@ -103,7 +136,7 @@ def classify_error(status: int | None, message: str = "") -> str:
     return "network"
 
 
-RETRYABLE = {"server", "timeout", "network"}
+RETRYABLE = {"server", "network"}  # timeout deliberately excluded (unknown gateway state)
 # How long a provider health probe result is reused (network probes are slow).
 HEALTH_TTL = 30.0
 _OLLAMA_PROBE: dict = {}
@@ -124,6 +157,9 @@ class AIResult:
     output_tokens: int = 0
     cost: float | None = COST_UNKNOWN
     latency_ms: int = 0
+    stop_reason: str = ""
+    request_id: str = ""
+    usage: dict = field(default_factory=dict)
 
 
 # ---------------- providers ----------------
@@ -239,6 +275,9 @@ class GenzShopProvider(BaseProvider):
         self.timeout = timeout
 
     def available(self) -> bool:
+        # NOTE: this means ONLY "a credential was supplied" — NOT a live
+        # connection. Verification is handled by the connection state machine
+        # (app/ai/connection_state.py) which requires a real successful call.
         return bool(self._api_key)
 
     def set_api_key(self, key: str) -> None:
@@ -327,6 +366,9 @@ class GenzShopProvider(BaseProvider):
                             latency_ms=latency())
         return AIResult(ok=True, provider="genzshop", model=data.get("model") or self.model,
                         text=text, input_tokens=in_tok, output_tokens=out_tok,
+                        stop_reason=str(data.get("stop_reason") or ""),
+                        request_id=str(data.get("id") or ""),
+                        usage=usage if isinstance(usage, dict) else {},
                         latency_ms=latency())
 
     def health(self) -> dict:
@@ -365,32 +407,76 @@ class UsageStore:
     def __init__(self, conn_factory):
         self._conn_factory = conn_factory
 
-    def record(self, result: AIResult, cost: float | None) -> None:
+    def _insert(self, result_or_fields: dict) -> None:
+        """Single write path — keeps all request fields consistent."""
         try:
             conn = self._conn_factory()
             conn.execute(
-                """INSERT INTO ai_usage (day, provider, model, input_tokens, output_tokens,
-                   estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""",
-                (_today(), result.provider or "none", result.model, result.input_tokens,
-                 result.output_tokens, cost if cost is not None else -1.0,
-                 1 if result.ok else 0, f"{result.error_class}:{result.error}"[:300]))
+                """INSERT INTO ai_usage (day, ts_utc, ts_local, task_id, conversation_id,
+                   module, provider, model, protocol, request_id,
+                   payload_bytes, max_tokens, est_input_tokens, input_tokens, output_tokens,
+                   cache_read_tokens, cache_write_tokens, stop_reason, status_code,
+                   retry_count, latency_ms, estimated_cost, provider_cost, ok,
+                   error, error_class, usage_mismatch)
+                   VALUES (:day,:ts_utc,:ts_local,:task_id,:conversation_id,:module,
+                   :provider,:model,:protocol,:request_id,:payload_bytes,:max_tokens,
+                   :est_input_tokens,:input_tokens,:output_tokens,:cache_read_tokens,
+                   :cache_write_tokens,:stop_reason,:status_code,:retry_count,:latency_ms,
+                   :estimated_cost,:provider_cost,:ok,:error,:error_class,:usage_mismatch)""",
+                result_or_fields)
             conn.commit()
         except Exception:  # noqa: BLE001 - usage logging must never break the app
             pass
 
+    def record(self, result: AIResult, cost: float | None, meta: dict | None = None) -> None:
+        meta = meta or {}
+        usage = meta.get("usage") or {}
+        fields = dict(
+            day=_today(), ts_utc=_now_iso(), ts_local=_now_local(),
+            task_id=str(meta.get("task_id") or "")[:64],
+            conversation_id=str(meta.get("conversation_id") or "")[:64],
+            module=str(meta.get("module") or "")[:64],
+            provider=result.provider or "none", model=result.model,
+            protocol=meta.get("protocol") or "anthropic",
+            request_id=result.request_id or "",
+            payload_bytes=int(meta.get("payload_bytes") or 0),
+            max_tokens=int(meta.get("max_tokens") or 0),
+            est_input_tokens=int(meta.get("est_input_tokens") or 0),
+            input_tokens=int(result.input_tokens or 0),
+            output_tokens=int(result.output_tokens or 0),
+            cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
+            cache_write_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+            stop_reason=result.stop_reason or "",
+            status_code=result.status if result.status is not None else None,
+            retry_count=int(meta.get("retry_count") or 0),
+            latency_ms=int(result.latency_ms or 0),
+            estimated_cost=cost if cost is not None else -1.0,
+            provider_cost=-1.0, ok=1 if result.ok and not result.mock else 0,
+            error=f"{result.error_class}:{result.error}"[:300] if result.error else "",
+            error_class=result.error_class or "",
+            usage_mismatch=1 if meta.get("usage_mismatch") else 0,
+        )
+        self._insert(fields)
+
     def record_external(self, provider: str, model: str, input_tokens: int, output_tokens: int,
-                        cost: float | None, ok: bool, error: str = "") -> None:
+                        cost: float | None, ok: bool, error: str = "", **meta) -> None:
         """Record a billable request made outside the manager (e.g. activation probe)."""
-        try:
-            conn = self._conn_factory()
-            conn.execute(
-                """INSERT INTO ai_usage (day, provider, model, input_tokens, output_tokens,
-                   estimated_cost, ok, error) VALUES (?,?,?,?,?,?,?,?)""",
-                (_today(), provider, model, input_tokens, output_tokens,
-                 cost if cost is not None else -1.0, 1 if ok else 0, error[:300]))
-            conn.commit()
-        except Exception:  # noqa: BLE001
-            pass
+        fields = dict(
+            day=_today(), ts_utc=_now_iso(), ts_local=_now_local(),
+            task_id=str(meta.get("task_id") or "activation")[:64],
+            conversation_id="", module="activation", provider=provider, model=model,
+            protocol="anthropic", request_id=str(meta.get("request_id") or ""),
+            payload_bytes=int(meta.get("payload_bytes") or 0),
+            max_tokens=int(meta.get("max_tokens") or 0),
+            est_input_tokens=int(meta.get("est_input_tokens") or 0),
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            cache_read_tokens=0, cache_write_tokens=0, stop_reason="",
+            status_code=meta.get("status_code"), retry_count=0, latency_ms=int(meta.get("latency_ms") or 0),
+            estimated_cost=cost if cost is not None else -1.0, provider_cost=-1.0,
+            ok=1 if ok else 0, error=error[:300], error_class="" if ok else "probe",
+            usage_mismatch=1 if meta.get("usage_mismatch") else 0,
+        )
+        self._insert(fields)
 
     def spent_today(self) -> float:
         """Sum of KNOWN costs today. Unknown-cost rows (stored as -1) are ignored."""
@@ -402,6 +488,17 @@ class UsageStore:
             return float(row[0] or 0.0)
         except Exception:  # noqa: BLE001
             return 0.0
+
+    def tokens_today(self) -> dict:
+        """Actual tokens recorded today (input/output), never None-as-zero."""
+        try:
+            conn = self._conn_factory()
+            row = conn.execute(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
+                "FROM ai_usage WHERE day=?", (_today(),)).fetchone()
+            return {"input": int(row[0] or 0), "output": int(row[1] or 0)}
+        except Exception:  # noqa: BLE001
+            return {"input": 0, "output": 0}
 
     def requests_today(self, provider: str | None = None) -> int:
         try:
@@ -433,7 +530,7 @@ class AIProviderManager:
     daily_cost_budget: float = 1.0
     daily_request_limit: int = 200
     min_interval: float = 1.5            # seconds between paid requests
-    max_retries: int = 2
+    max_retries: int = 0                 # no blind retries for billable calls
     max_concurrent: int = 1
     default_provider: str | None = None  # used when caller does not prefer one
     usage_store: UsageStore | None = None
@@ -444,6 +541,11 @@ class AIProviderManager:
     _last_paid_call: float = 0.0
     _rate_blocked_until: float = 0.0
     _reserved_cost: float = 0.0   # estimated cost of in-flight requests
+    _reserved_input: int = 0
+    _reserved_output: int = 0
+    daily_input_token_limit: int = 200_000
+    daily_output_token_limit: int = 40_000
+    strict_usd_budget: bool = False
 
     def __post_init__(self):
         self._sem = threading.Semaphore(self.max_concurrent)
@@ -484,25 +586,60 @@ class AIProviderManager:
             self.cache.popitem(last=False)
 
     # ---- budget / rate ----
+    def estimate_tokens(self, prompt: str) -> int:
+        """Conservative estimate (CJK/Vietnamese text is denser than 4 chars/token)."""
+        return max(1, int(len(prompt) / 2.5) + 1)
+
     def estimate_cost(self, prompt: str, max_tokens: int) -> float | None:
-        """Conservative pre-request estimate (only when price is verified)."""
+        """Pre-request estimate. None means UNKNOWN — never treated as 0."""
         if self.price_per_1k_input is None and self.price_per_1k_output is None:
             return None
-        input_tokens = max(1, len(prompt) // 4)  # rough, deliberately conservative
-        return round((input_tokens / 1000.0) * (self.price_per_1k_input or 0.0)
+        in_tok = self.estimate_tokens(prompt)
+        return round((in_tok / 1000.0) * (self.price_per_1k_input or 0.0)
                      + (max_tokens / 1000.0) * (self.price_per_1k_output or 0.0), 6)
 
-    def _budget_blocked(self, estimate: float | None = None) -> str | None:
-        if not self.usage_store:
-            return None
-        if self.usage_store.requests_today("genzshop") >= self.daily_request_limit:
-            return "daily_request_limit"
-        spent = self.usage_store.spent_today() + self._reserved_cost
-        if estimate is not None and spent + estimate > self.daily_cost_budget:
-            return "daily_cost_budget"
-        if spent >= self.daily_cost_budget:
-            return "daily_cost_budget"
+    def _budget_blocked(self, prompt: str = "", max_tokens: int = 0) -> str | None:
+        """Pre-flight guard. Caller MUST pass prompt/max_tokens.
+
+        Enforces request count, input/output token caps and (when a verified
+        price exists) USD budget. An UNKNOWN cost blocks only in strict mode;
+        otherwise token caps are the binding control. Reservations are counted
+        so concurrent calls cannot overspend the same budget.
+        """
+        if self.usage_store:
+            if self.usage_store.requests_today("genzshop") >= self.daily_request_limit:
+                return "daily_request_limit"
+            tokens = self.usage_store.tokens_today()
+        else:
+            tokens = {"input": 0, "output": 0}
+        est_in = self.estimate_tokens(prompt)
+        if tokens["input"] + est_in + self._reserved_input > self.daily_input_token_limit:
+            return "daily_input_token_limit"
+        if tokens["output"] + max_tokens + self._reserved_output > self.daily_output_token_limit:
+            return "daily_output_token_limit"
+        if self.strict_usd_budget:
+            estimate = self.estimate_cost(prompt, max_tokens)
+            if estimate is None:
+                return "cost_unknown_strict"
+            spent = self.usage_store.spent_today() + self._reserved_cost if self.usage_store else self._reserved_cost
+            if spent + estimate > self.daily_cost_budget:
+                return "daily_cost_budget"
         return None
+
+    def _reserve(self, prompt: str, max_tokens: int) -> tuple[float, int, int]:
+        est_cost = self.estimate_cost(prompt, max_tokens) or 0.0
+        est_in = self.estimate_tokens(prompt)
+        with self._lock:
+            self._reserved_cost += est_cost
+            self._reserved_input += est_in
+            self._reserved_output += max_tokens
+        return est_cost, est_in, max_tokens
+
+    def _release(self, est_cost: float, est_in: int, est_out: int) -> None:
+        with self._lock:
+            self._reserved_cost = max(0.0, self._reserved_cost - est_cost)
+            self._reserved_input = max(0, self._reserved_input - est_in)
+            self._reserved_output = max(0, self._reserved_output - est_out)
 
     def _rate_wait(self) -> None:
         while True:
@@ -514,9 +651,10 @@ class AIProviderManager:
 
     # ---- main entry ----
     def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512,
-                 use_cache: bool = True, allow_fallback: bool = True) -> AIResult:
+                 use_cache: bool = True, allow_fallback: bool = True,
+                 meta: dict | None = None) -> AIResult:
         prefer = prefer or self.default_provider
-        key = (prefer, prompt, max_tokens)
+        key = (prefer, ai_task_key(prompt), max_tokens)  # hash, never raw prompt
         if use_cache:
             cached = self._cache_get(key)
             if cached:
@@ -542,40 +680,45 @@ class AIProviderManager:
                                 error_class="server")
                 continue
             if provider.paid:
-                blocked = self._budget_blocked(self.estimate_cost(prompt, max_tokens))
+                emeta = dict(meta or {})
+                blocked = self._budget_blocked(prompt, max_tokens)
                 if blocked:
                     last = AIResult(ok=False, provider=provider.name, error=blocked,
                                     error_class="budget")
                     continue
-            result = self._call_with_retry(provider, prompt, max_tokens, breaker)
+            result = self._call_with_retry(provider, prompt, max_tokens, breaker, meta)
             if result.ok:
                 cost = self.known_cost(result) if provider.paid else 0.0
                 result.cost = cost
-                if self.usage_store:
-                    self.usage_store.record(result, cost)
+                if self.usage_store and provider.paid:
+                    emeta.update(model=result.model)
+                    emeta["payload_bytes"] = len(prompt.encode("utf-8"))
+                    emeta["est_input_tokens"] = self.estimate_tokens(prompt)
+                    emeta["max_tokens"] = max_tokens
+                    emeta["usage_mismatch"] = usage_mismatch(max_tokens, result.usage)
+                    self.usage_store.record(result, cost, emeta)
                 if use_cache:
                     self._cache_put(key, result)
                 return result
-            if self.usage_store:
-                self.usage_store.record(result, COST_UNKNOWN)
+            if self.usage_store and provider.paid:
+                self.usage_store.record(result, None, dict(meta or {}, max_tokens=max_tokens,
+                    payload_bytes=len(prompt.encode("utf-8")),
+                    est_input_tokens=self.estimate_tokens(prompt)))
             last = result
         return last
 
-    def _call_with_retry(self, provider, prompt, max_tokens, breaker) -> AIResult:
+    def _call_with_retry(self, provider, prompt, max_tokens, breaker, meta=None) -> AIResult:
         last = AIResult(ok=False, provider=provider.name, error="unknown", error_class="network")
         for attempt in range(self.max_retries + 1):
             if provider.paid:
-                estimate = self.estimate_cost(prompt, max_tokens) or 0.0
+                reservation = self._reserve(prompt, max_tokens)
                 with self._sem:
-                    with self._lock:
-                        self._reserved_cost += estimate
                     try:
                         self._rate_wait()
                         self._last_paid_call = time.time()
                         result = provider.complete(prompt, max_tokens=max_tokens)
                     finally:
-                        with self._lock:
-                            self._reserved_cost = max(0.0, self._reserved_cost - estimate)
+                        self._release(*reservation)
             else:
                 result = provider.complete(prompt, max_tokens=max_tokens)
             breaker.record(result.ok)
@@ -583,7 +726,6 @@ class AIProviderManager:
                 return result
             last = result
             if result.error_class == "rate_limit":
-                # Honour retry-after if present, else cool down. Never hammer.
                 delay = 60.0
                 if "retry-after=" in result.error:
                     try:
@@ -635,7 +777,10 @@ def build_manager_from_env(env=None, api_key: str = "", usage_store=None,
     default_provider = settings.get("default_provider") or None
     manager = AIProviderManager(
         daily_cost_budget=float(settings.get("daily_cost_budget", env.get("GENZSHOP_DAILY_BUDGET", "1.0"))),
-        daily_request_limit=int(settings.get("daily_request_limit", env.get("GENZSHOP_DAILY_REQUEST_LIMIT", "200"))),
+        daily_request_limit=int(settings.get("daily_request_limit", env.get("GENZSHOP_DAILY_REQUEST_LIMIT", "50"))),
+        daily_input_token_limit=int(settings.get("daily_input_tokens", env.get("GENZSHOP_DAILY_INPUT_TOKENS", "200000"))),
+        daily_output_token_limit=int(settings.get("daily_output_tokens", env.get("GENZSHOP_DAILY_OUTPUT_TOKENS", "40000"))),
+        strict_usd_budget=str(settings.get("strict_usd_budget", env.get("GENZSHOP_STRICT_USD", "0"))).lower() in ("1", "true", "yes"),
         min_interval=float(settings.get("min_interval", "1.5")),
         cache_ttl=float(settings.get("cache_ttl", "300")),
         usage_store=usage_store,

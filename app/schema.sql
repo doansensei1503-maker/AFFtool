@@ -64,16 +64,60 @@ CREATE TABLE IF NOT EXISTS commission_ledger (
     note TEXT
 );
 
-CREATE TABLE IF NOT EXISTS ai_usage (
+CREATE TABLE IF NOT EXISTS ai_conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    day TEXT NOT NULL,
-    provider TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ai_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
     model TEXT,
     input_tokens INTEGER DEFAULT 0,
     output_tokens INTEGER DEFAULT 0,
+    created_at TEXT,
+    FOREIGN KEY(conversation_id) REFERENCES ai_conversations(id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_request_ledger (
+    key TEXT PRIMARY KEY,
+    response TEXT NOT NULL,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL,
+    ts_utc TEXT,
+    ts_local TEXT,
+    task_id TEXT,
+    conversation_id TEXT,
+    module TEXT,
+    provider TEXT NOT NULL,
+    model TEXT,
+    protocol TEXT,
+    request_id TEXT,
+    payload_bytes INTEGER DEFAULT 0,
+    max_tokens INTEGER DEFAULT 0,
+    est_input_tokens INTEGER DEFAULT 0,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_write_tokens INTEGER DEFAULT 0,
+    stop_reason TEXT,
+    status_code INTEGER,
+    retry_count INTEGER DEFAULT 0,
+    latency_ms INTEGER DEFAULT 0,
     estimated_cost REAL DEFAULT 0,
+    provider_cost REAL DEFAULT -1,
     ok INTEGER DEFAULT 1,
-    error TEXT
+    error TEXT,
+    error_class TEXT,
+    usage_mismatch INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS watchlist (

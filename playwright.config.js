@@ -22,10 +22,11 @@ module.exports = defineConfig({
     screenshot: "only-on-failure",
   },
   projects: [
-    { name: "core", use: { ...devices["Desktop Chrome"] }, testMatch: /core\.spec\.js/ },
-    { name: "extension", use: { ...devices["Desktop Chrome"] }, testMatch: /extension\.spec\.js/ },
-    { name: "router", use: { ...devices["Desktop Chrome"] }, testMatch: /router\.spec\.js/ },
-    { name: "watchlist", use: { ...devices["Desktop Chrome"] }, testMatch: /watchlist\.spec\.js/ },
+    { name: "core", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /core\.spec\.js/ },
+    { name: "extension", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /extension\.spec\.js/ },
+    { name: "router", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /router\.spec\.js/ },
+    { name: "watchlist", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /watchlist\.spec\.js/ },
+    { name: "aicc", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_connection_center\.spec\.js/ },
   ],
   webServer: {
     command: `${PY} tests/e2e/serve_e2e.py`,

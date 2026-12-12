@@ -67,6 +67,15 @@
               vertical-align:middle; margin-right:6px; overflow:hidden; }
   .scorebar i { display:block; height:100%; background:var(--accent); }
   .hidden { display:none; }
+  .chat-conv { padding:8px 10px; border-radius:6px; cursor:pointer; font-size:13px; }
+  .chat-conv:hover { background:var(--line); }
+  .chat-msg { padding:10px 12px; border-radius:8px; margin-bottom:10px; background:var(--panel); border:1px solid var(--line); }
+  .chat-msg.user { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .chat-msg p { margin:6px 0; line-height:1.5; }
+  .chat-msg code { background:rgba(127,127,127,.2); padding:1px 4px; border-radius:3px; }
+  .chat-msg pre { background:rgba(127,127,127,.15); padding:8px; border-radius:6px; overflow:auto; }
+  .chat-msg table { border-collapse:collapse; margin:6px 0; font-size:13px; }
+  .chat-msg th,.chat-msg td { border:1px solid var(--line); padding:4px 8px; }
   pre.out { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px;
             white-space:pre-wrap; font-size:13px; }
   .row { display:flex; gap:12px; flex-wrap:wrap; }
@@ -721,110 +730,160 @@ const views = {
   ai: async () => {
     const list = await api("/api/products");
     window._products = list;
-    return `<div class="card"><h3>AI RESEARCH ASSISTANT</h3>
-      <div class="toolbar">
-        <select id="ai-product"><option value="">— Không chọn sản phẩm —</option>
-          ${list.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
-        <select id="ai-provider"><option value="">Tự động</option>
-          <option value="genzshop">GenzShop Gemini</option><option value="ollama">Ollama local</option></select>
+    const convs = await api("/api/ai/conversations");
+    window._chatConvId = convs.length ? convs[0].id : null;
+    const ctxOptions = [["product","Sản phẩm"],["customer","Khách hàng"],["campaign","Campaign"],
+      ["content","Nội dung"],["performance","Performance"],["finance","Tài chính"],["experiment","Experiment"]];
+    return `<div class="row" style="align-items:stretch">
+      <div class="card" style="width:230px;flex:none"><h3>CUỘC TRÒ CHUYỆN</h3>
+        <button class="btn ghost" onclick="newChat()">+ Cuộc trò chuyện mới</button>
+        <div id="chat-convs" style="margin-top:8px">${convs.map(c =>
+          `<div class="chat-conv" onclick="openChat(${c.id})">${esc(c.title)}<div class="muted">${esc((c.updated_at||"").slice(0,16))}</div></div>`).join("") || `<p class="muted">Chưa có cuộc trò chuyện.</p>`}</div>
       </div>
-      <textarea id="ai-q" placeholder="Ví dụ: Phân tích khách hàng mục tiêu và 5 góc nội dung cho sản phẩm này."></textarea>
-      <div class="toolbar" style="margin-bottom:0"><button class="btn" onclick="runAi()">Gửi</button>
-        <span class="muted" id="ai-meta"></span></div>
-      <pre class="out hidden" id="ai-out"></pre>
-    </div>
-    <div class="card" style="margin-top:14px"><h3>AI USAGE</h3><div id="ai-usage"></div></div>`;
+      <div class="card" style="flex:1;min-height:420px;display:flex;flex-direction:column"><h3>AI ASSISTANT · Món Đáng Mua</h3>
+        <div id="chat-msgs" style="flex:1;overflow:auto;min-height:240px"></div>
+        <div class="muted" style="font-size:12px;margin:6px 0">Ngữ cảnh (chỉ gửi khi bạn chọn):
+          ${ctxOptions.map(([k,label]) => `<label style="margin-right:10px"><input type="checkbox" class="chat-ctx" value="${k}"> ${label}</label>`).join("")}
+          <select id="chat-product" class="hidden"><option value="">— sản phẩm —</option>${list.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
+        </div>
+        <div style="display:flex;gap:6px"><textarea id="chat-input" placeholder="Đặt câu hỏi cho AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}"></textarea>
+          <button class="btn" id="chat-send" onclick="sendChat()">Gửi</button>
+          <button class="btn ghost" onclick="stopChat()">Dừng</button></div>
+        <div class="muted" id="chat-meta" style="margin-top:6px">Chưa có phản hồi.</div>
+        <details style="margin-top:4px"><summary class="muted">Thống kê token (nâng cao)</summary>
+          <div id="chat-detail" class="muted">Chưa có dữ liệu.</div>
+          <div class="muted">Nguồn dữ liệu: chỉ các fields sản phẩm liên quan + tối đa 4 lượt hội thoại gần nhất. Không gửi toàn bộ database.</div>
+        </details>
+      </div>
+    </div>`;
   },
 
   settings: async () => {
     const h = await api("/api/health");
     const s = await api("/api/ai/status");
+    const diag = await api("/api/ai/diagnostics");
     window._aiStatus = s;
-    const b = s.budget;
+    const st = s.state || "NOT_CONFIGURED";
+    const stateInfo = {
+      NOT_CONFIGURED: ["low","Chưa cấu hình"], CONFIGURED_NOT_VERIFIED: ["monitor","Đã cấu hình – chưa xác minh"],
+      VERIFYING: ["monitor","Đang xác minh…"], VERIFIED: ["high","ĐÃ VERIFIED – AI live"],
+      LAST_REQUEST_FAILED: ["reject","Yêu cầu gần nhất thất bại"], AUTH_ERROR: ["reject","Lỗi xác thực"],
+      MODEL_NOT_ALLOWED: ["reject","Model không được cấp phép"], INVALID_REQUEST: ["reject","Request không hợp lệ"],
+      RATE_LIMITED: ["monitor","Giới hạn tốc độ"], GATEWAY_ERROR: ["reject","Lỗi gateway"],
+      TIMEOUT: ["monitor","Quá thời gian"], BUDGET_EXHAUSTED: ["reject","Hết ngân sách"],
+      MOCK_ONLY: ["low","Chỉ Mock (không phải AI thật)"]};
+    const [tone, label] = stateInfo[st] || ["low", st];
+    const b = s.budget || {};
     const costShown = b.cost_known ? b.cost_spent_today : "Chưa xác định";
-    const provRows = s.providers.map(p => `<tr><td>${esc(p.provider)}</td>
+    const visibleProviders = (s.providers || []).filter(p =>
+      p.provider === "genzshop" || (window._showAdvanced && p.provider === "ollama"));
+    const provRows = visibleProviders.map(p => `<tr><td>${esc(p.provider)}</td>
       <td>${p.available ? pill("high","available") : pill("low","unavailable")}</td>
       <td>${esc(p.circuit || "closed")}</td>
       <td class="muted">${esc(p.model || "–")} ${p.base_url ? "· " + esc(p.base_url) : ""}</td></tr>`).join("");
     const errs = await api("/api/ai/errors");
     const usage = await api("/api/ai/usage");
-    const statusLine = s.ai_active
-      ? pill("high", "Gemini AI – Đã kết nối")
-      : (s.key_configured ? pill("monitor", "Đã lưu key – chưa kích hoạt") : pill("low", "Chưa kết nối"));
     const usageRows = usage.slice(0, 15).map(u => `<tr><td class="muted">${esc(u.day)}</td>
       <td>${esc(u.provider)}</td><td>${u.input_tokens}/${u.output_tokens}</td>
       <td>${u.estimated_cost == null ? "Chưa xác định" : u.estimated_cost}</td>
       <td>${u.ok ? pill("high","ok") : pill("reject","lỗi")}</td></tr>`).join("")
       || `<tr><td colspan="5" class="muted">Chưa có lượt dùng AI.</td></tr>`;
+    const lastVer = diag.last_verified_at || "—";
     return `<div class="card" style="margin-bottom:14px">
-      <h3>CÀI ĐẶT AI / GEMINI API</h3>
-      <p style="margin:6px 0">Trạng thái: ${statusLine}
-        ${s.last_check ? `<span class="muted">· kiểm tra gần nhất ${esc(s.last_check)} (${s.last_check_ok ? "OK" : "thất bại"})</span>` : ""}</p>
-      <p class="muted" style="margin:4px 0 10px">Chỉ cần dán API Key và bấm kích hoạt. Key được mã hóa bằng Windows DPAPI, không hiển thị lại sau khi lưu.</p>
+      <h3>AI CONNECTION CENTER</h3>
+      <p style="margin:6px 0">Trạng thái kết nối: ${pill(tone, label)}
+        ${diag.last_check ? `<span class="muted">· kiểm tra ${esc(diag.last_check)}</span>` : ""}</p>
+      <p class="muted" style="margin:4px 0 10px">Key được mã hóa DPAPI. Việc có key KHÔNG phải bằng chứng AI live — chỉ trạng thái VERIFIED sau request thật. Không đọc settings.json tự động.</p>
       <div class="grid" style="grid-template-columns:1fr 1fr">
-        <label class="muted">API Key ${s.key_configured ? "(" + esc(s.key_hint) + ")" : ""}
+        <label class="muted">API Key ${s.key_configured ? "(" + esc(s.key_hint || "") + ")" : ""}
           <span style="display:flex;gap:6px">
-            <input id="cfg-key" type="password" style="flex:1" placeholder="${s.key_configured ? "nhập key mới để thay đổi" : "dán API key từ GenzShop"}">
+            <input id="cfg-key" type="password" style="flex:1" placeholder="${s.key_configured ? "để trống = giữ key hiện tại" : "dán API key từ GenzShop"}">
             <button class="btn ghost" type="button" onclick="toggleKey()">Hiện</button>
           </span></label>
-        <label class="muted">Base URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
-        <label class="muted">Model ID
+        <label class="muted">Gateway URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
+        <label class="muted">Model ID (ưu tiên: gemini-4-carbon)
           <input id="cfg-model" list="cfg-models" value="${esc(s.settings.model)}">
-          <datalist id="cfg-models">${["gemini-4-carbon","gemini-4-argon","gemini-3.8-flash"].map(m => `<option value="${m}">`).join("")}</datalist></label>
-        <label class="muted">API Protocol
+          <datalist id="cfg-models">${["gemini-4-carbon"].map(m => `<option value="${m}">`).join("")}</datalist></label>
+        <label class="muted">Protocol
           <select id="cfg-protocol">
             <option value="anthropic" ${s.settings.protocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/v1/messages)</option>
             <option value="openai" ${s.settings.protocol === "openai" ? "selected" : ""}>OpenAI-compatible (/v1/chat/completions)</option>
           </select></label>
         <label class="muted">Authentication
           <select id="cfg-authmode">
-            <option value="auth_token" ${s.settings.auth_mode === "auth_token" ? "selected" : ""}>ANTHROPIC_AUTH_TOKEN (Authorization: Bearer)</option>
+            <option value="auth_token" ${s.settings.auth_mode === "auth_token" ? "selected" : ""}>ANTHROPIC_AUTH_TOKEN (Bearer)</option>
             <option value="api_key" ${s.settings.auth_mode === "api_key" ? "selected" : ""}>ANTHROPIC_API_KEY (x-api-key)</option>
           </select></label>
-        <label class="muted">Maximum Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
-        <label class="muted">Daily Cost Limit<input id="cfg-budget" type="number" step="0.1" value="${esc(s.settings.daily_cost_budget)}"></label>
-        <label class="muted">Daily Request Limit<input id="cfg-reqlimit" type="number" value="${esc(s.settings.daily_request_limit)}"></label>
-        <label class="muted">Request Timeout (s)<input id="cfg-timeout" type="number" value="${esc(s.settings.timeout)}"></label>
+        <label class="muted">Max Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
+        <label class="muted">Timeout (giây)<input id="cfg-timeout" type="number" value="${esc(s.settings.timeout)}"></label>
+        <label class="muted">Chế độ AI
+          <select id="cfg-mode">
+            ${Object.entries(AI_MODE_LABELS).map(([k,v]) => `<option value="${k}" ${s.settings.ai_mode === k ? "selected" : ""}>${v}</option>`).join("")}
+          </select></label>
+        <label class="muted">Ngân sách/ngày (USD)<input id="cfg-budget" type="number" step="0.1" value="${esc(s.settings.daily_cost_budget)}"></label>
+        <label class="muted">Giới hạn request/ngày<input id="cfg-reqlimit" type="number" value="${esc(s.settings.daily_request_limit)}"></label>
+        <label class="muted">Input tokens/ngày<input id="cfg-intok" type="number" value="${esc(s.settings.daily_input_tokens)}"></label>
+        <label class="muted">Output tokens/ngày<input id="cfg-outtok" type="number" value="${esc(s.settings.daily_output_tokens)}"></label>
+        <label class="muted"><input type="checkbox" id="cfg-strict" ${s.settings.strict_usd_budget === "1" ? "checked" : ""}> Chặn khi chi phí chưa xác minh</label>
       </div>
       <div class="toolbar" style="margin-top:10px">
-        <button class="btn" onclick="activateAi()">Kiểm tra kết nối &amp; Kích hoạt AI</button>
-        <button class="btn ghost" onclick="testAi()">Test Connection</button>
-        <button class="btn ghost" onclick="refreshModels()">Làm mới danh sách Model</button>
+        <button class="btn ghost" onclick="saveAiConfig()">Lưu cấu hình</button>
+        <button class="btn ghost" onclick="testAi()">Test connection</button>
+        <button class="btn" onclick="activateAi()">Kích hoạt AI</button>
+        <button class="btn ghost" onclick="importClaudeCfg()">Import settings.json</button>
         <button class="btn ghost" onclick="disconnectAi()">Ngắt kết nối</button>
+        <input type="file" id="cfg-import-file" accept=".json" class="hidden" onchange="previewClaudeCfg(this)">
         <span class="muted" id="cfg-out"></span>
       </div>
+      <div id="cfg-import-preview"></div>
     </div>
     <div class="row">
-      <div class="card">
-        <h3>API STATUS</h3>
+      <div class="card"><h3>DIAGNOSTICS (đã redact)</h3>
+        <table><tbody>
+          <tr><td class="muted">Trạng thái</td><td>${esc(st)}</td></tr>
+          <tr><td class="muted">Model đã xác minh</td><td>${esc(diag.verified_model || "—")}</td></tr>
+          <tr><td class="muted">Lần xác minh cuối</td><td>${esc(lastVer)}</td></tr>
+          <tr><td class="muted">Endpoint</td><td class="muted">${esc(diag.endpoint || "")}</td></tr>
+          <tr><td class="muted">Request ID</td><td class="muted">${esc(diag.request_id || "—")}</td></tr>
+          <tr><td class="muted">Latency / Stop reason</td><td class="muted">${esc(String(diag.stop_reason || "—"))}</td></tr>
+          <tr><td class="muted">Tokens (in/out)</td><td>${esc(diag.input_tokens_verified)} / ${esc(diag.output_tokens_verified)}</td></tr>
+          <tr><td class="muted">Error class</td><td>${esc(diag.error_class || "—")}</td></tr>
+          <tr><td class="muted">Lỗi gần nhất</td><td class="muted">${esc((diag.last_error || "—").slice(0,200))}</td></tr>
+          <tr><td class="muted">Usage mismatch (ngày)</td><td>${esc(diag.usage_mismatch_count || 0)} <span class="muted">· gateway báo token bất thường, không tự sửa số liệu</span></td></tr>
+        </tbody></table>
+        <p class="muted" style="margin-top:8px">Không ghi lại Authorization header, API key hay prompt nhạy cảm.</p>
+      </div>
+      <div class="card"><h3>PROVIDERS &amp; MODEL STATUS</h3>
+        <button class="btn ghost" onclick="window._showAdvanced=!window._showAdvanced;go('settings')">${window._showAdvanced ? "Ẩn nâng cao" : "Hiện nâng cao"}</button>
         <table><thead><tr><th>Provider</th><th>Trạng thái</th><th>Circuit</th><th>Model / URL</th></tr></thead>
         <tbody>${provRows}</tbody></table>
+        <p class="muted" style="margin-top:8px">Model đã cấu hình: <b>${esc(s.settings.model)}</b> ·
+          Đã từng verify: <b>${esc(diag.verified_model || "chưa")}</b> ·
+          Không tự đổi model khi request lỗi.</p>
         <div class="grid" style="margin-top:10px">
-          <div><h3>SPENT TODAY</h3><div class="big">${costShown}</div>
+          <div><h3>CHI PHÍ HÔM NAY</h3><div class="big">${costShown}</div>
             <span class="muted">${b.cost_known ? "/ " + b.cost_budget : "chưa xác minh đơn giá"}</span></div>
-          <div><h3>REQUESTS TODAY</h3><div class="big">${b.requests_today}</div>
-            <span class="muted">/ ${b.request_limit}</span></div>
+          <div><h3>REQUEST HÔM NAY</h3><div class="big">${b.requests_today || 0}</div>
+            <span class="muted">/ ${b.request_limit || 0}</span></div>
         </div>
       </div>
-      <div class="card"><h3>TOKEN USAGE (GẦN NHẤT)</h3>
-        <table><thead><tr><th>Ngày</th><th>Provider</th><th>In/Out</th><th>Cost</th><th>KQ</th></tr></thead>
-        <tbody>${usageRows}</tbody></table></div>
     </div>
     <div class="row" style="margin-top:14px">
+      <div class="card"><h3>CONNECTION HISTORY / USAGE</h3>
+        <table><thead><tr><th>Ngày</th><th>Provider</th><th>In/Out</th><th>Cost</th><th>KQ</th></tr></thead>
+        <tbody>${usageRows}</tbody></table></div>
       <div class="card"><h3>ERROR HISTORY</h3>
-        <table><thead><tr><th>Ngày</th><th>Provider</th><th>Lỗi</th></tr></thead><tbody>
+        <table><thead><tr><th>Ngày</th><th>Provider</th><th>Lỗi (redact)</th></tr></thead><tbody>
         ${errs.map(e => `<tr><td class="muted">${esc(e.day)}</td><td>${esc(e.provider)}</td>
-          <td class="muted">${esc(e.error || "")}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">Không có lỗi.</td></tr>`}
+          <td class="muted">${esc((e.error || "").slice(0,150))}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">Không có lỗi.</td></tr>`}
         </tbody></table></div>
-      <div class="card"><h3>CHROME EXTENSION PAIRING</h3>
-        <p class="muted">Extension dùng chung Gemini qua backend AFFtool – không nhập API key trong extension.</p>
-        <p class="muted">Bấm tạo mã, rồi nhập mã 6 số trong Options của extension trong 5 phút. Mã dùng một lần và chỉ lưu bản băm.</p>
-        <button class="btn" onclick="pairExt()">Tạo mã ghép nối (5 phút, dùng 1 lần)</button>
-        <button class="btn ghost" onclick="revokeExt()">Thu hồi token cũ</button>
-        <pre class="out hidden" id="pair-out"></pre>
-        <p class="muted" style="margin-top:8px">Token thật không hiển thị ở đây; extension nhận token sau khi đổi mã thành công.</p>
-        <p class="muted">Hệ thống v${h.version} · ${h.time}</p></div>
-    </div>`;
+    </div>
+    <div class="card" style="margin-top:14px"><h3>CHROME EXTENSION PAIRING</h3>
+      <p class="muted">Extension dùng chung AI Manager qua backend AFFtool – không nhập API key trong extension.</p>
+      <button class="btn" onclick="pairExt()">Tạo mã ghép nối (5 phút, dùng 1 lần)</button>
+      <button class="btn ghost" onclick="revokeExt()">Thu hồi token cũ</button>
+      <pre class="out hidden" id="pair-out"></pre>
+      <p class="muted">Hệ thống v${h.version} · ${h.time}</p></div>`;
   },
 };
 
@@ -894,7 +953,7 @@ async function go(name, skipHistory){
   }
   if (gen === route.gen && route.state === ROUTE_STATES.READY) {
     if (name === "profit") loadExps();
-    if (name === "ai") loadUsage();
+    if (name === "ai") renderChat();
     if (name !== "products" && name !== "hunter") { const io = $("#intel-out"); if (io) io.innerHTML = ""; }
   }
 }
@@ -1262,7 +1321,7 @@ async function analyzeViral(){
   $("#viral-out").innerHTML = `<h4>Quan sát (code)</h4><pre class="out">${esc(JSON.stringify(r.observed, null, 2))}</pre>
     <h4>Giả thuyết (AI)</h4><pre class="out">${esc(JSON.stringify(r.hypotheses ?? "AI chưa khả dụng – chỉ có dữ liệu quan sát.", null, 2))}</pre>`;
 }
-function askAi(id){ location.hash = "ai"; go("ai").then(() => { $("#ai-product").value = id; }); }
+async function askAi(id){ location.hash = "ai"; await go("ai"); $("#chat-product").value = id; $("#chat-product").classList.remove("hidden"); document.querySelector('.chat-ctx[value="product"]').checked = true; }
 
 function calcProfit(){
   const price = +$("#pc-price").value || 0, rate = +$("#pc-rate").value || 0;
@@ -1314,26 +1373,82 @@ async function doCompare(){
     </tbody></table></div>`;
 }
 
-async function runAi(){
-  const body = {product_id: $("#ai-product").value || null, question: $("#ai-q").value.trim(),
-    provider: $("#ai-provider").value || null};
-  if (!body.question) return alert("Nhập câu hỏi");
-  $("#ai-meta").textContent = "Đang xử lý…";
-  const r = await api("/api/ai/analyze", {method:"POST", body: JSON.stringify(body)});
-  const cost = r.cost_known ? `${r.cost}` : "UNKNOWN";
-  $("#ai-meta").textContent = `${r.provider}${r.mock ? " (mock)" : ""}${r.model ? " · " + r.model : ""}${r.cached ? " · cache" : ""} · ${r.input_tokens + r.output_tokens} tokens · cost ${cost}${r.error ? " · " + r.error : ""}`;
-  const out = $("#ai-out"); out.textContent = r.text || r.error || ""; out.classList.remove("hidden");
-  loadUsage();
+async function newChat(){
+  const c = await api("/api/ai/conversations", {method:"POST", body:JSON.stringify({title:"Cuộc trò chuyện mới"})});
+  window._chatConvId = c.id;
+  await go("ai");
 }
-async function loadUsage(){
-  const usage = await api("/api/ai/usage");
-  const el = $("#ai-usage"); if (!el) return;
-  el.innerHTML = `<table><thead><tr><th>Thời điểm</th><th>Provider</th><th>Model</th>
-    <th>Tokens</th><th>OK</th><th>Lỗi</th></tr></thead><tbody>
-    ${usage.slice(0,20).map(u => `<tr><td class="muted">${esc(u.day)}</td><td>${esc(u.provider)}</td>
-      <td>${esc(u.model || "–")}</td><td>${u.input_tokens + u.output_tokens}</td>
-      <td>${u.ok ? "✓" : "✕"}</td><td class="muted">${esc(u.error || "")}</td></tr>`).join("") ||
-      `<tr><td colspan="6" class="muted">Chưa có lệnh gọi AI.</td></tr>`}</tbody></table>`;
+async function openChat(id){
+  window._chatConvId = id;
+  await renderChat();
+}
+async function renderChat(){
+  const box = $("#chat-msgs"); if (!box || !window._chatConvId) return;
+  const msgs = await api(`/api/ai/conversations/${window._chatConvId}/messages`);
+  box.innerHTML = msgs.map(m => `<div class="chat-msg ${m.role}">
+    <b>${m.role === "user" ? "Bạn" : "AI"}</b> ${m.model ? `<span class="muted">· ${esc(m.model)}</span>` : ""}
+    <div>${mdSafe(m.content)}</div></div>`).join("") || `<p class="muted">Bắt đầu bằng một câu hỏi.</p>`;
+  box.scrollTop = box.scrollHeight;
+}
+// Safe minimal markdown: escape FIRST, then allow only p/b/code/pre/table/list.
+function mdSafe(s){
+  let t = esc(s || "");
+  t = t.replace(/```([\s\S]*?)```/g, (_,c) => `<pre><code>${c.replace(/^\n|\n$/g,"")}</code></pre>\n`);
+  t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  t = t.replace(/^### (.+)$/gm, "<h4>$1</h4>").replace(/^## (.+)$/gm, "<h3>$1</h3>");
+  // Simple pipe tables (header row + separator + body rows).
+  t = t.replace(/((?:^\|[^\n]+\|\n?){2,})/gm, block => {
+    const lines = block.trim().split("\n");
+    if (!/^\|[\s:|-]+\|$/.test(lines[1] || "")) return block;
+    const cells = l => l.split("|").slice(1,-1).map(x => `<td>${x.trim()}</td>`).join("");
+    return `<table><thead><tr>${cells(lines[0]).replace(/<td>/g,"<th>").replace(/<\/td>/g,"</th>")}</tr></thead><tbody>${lines.slice(2).map(l=>`<tr>${cells(l)}</tr>`).join("")}</tbody></table>`;
+  });
+  t = t.split(/\n{2,}/).map(p => /^<(?:pre|table|h[34])/.test(p) ? p : `<p>${p.replace(/\n/g,"<br>")}</p>`).join("");
+  return t;
+}
+const CHAT = { state: "idle", inflight: null, requestId: null, lastMessage: "" };
+function chatState(s, text){
+  CHAT.state = s;
+  const meta = $("#chat-meta"); if (meta) meta.textContent = `[${s}] ${text || ""}`;
+  const btn = $("#chat-send"); if (btn) btn.disabled = !["idle","failed","completed","cancelled"].includes(s);
+}
+async function sendChat(){
+  if (!["idle","failed","completed","cancelled"].includes(CHAT.state)) return; // single-flight guard
+  const input = $("#chat-input");
+  const message = input.value.trim();
+  if (!message) return;
+  const contexts = Array.from(document.querySelectorAll(".chat-ctx:checked")).map(e => e.value);
+  const productId = $("#chat-product") && $("#chat-product").value ? Number($("#chat-product").value) : null;
+  // Render the user's question IMMEDIATELY (optimistic local echo).
+  const box = $("#chat-msgs");
+  if (box && box.querySelector(".muted")) box.innerHTML = "";
+  if (box) box.insertAdjacentHTML("beforeend",
+    `<div class="chat-msg user"><b>Bạn</b><div>${mdSafe(message)}</div></div>`);
+  input.value = "";
+  if (contexts.includes("product") && $("#chat-product")) $("#chat-product").classList.remove("hidden");
+  const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  CHAT.requestId = requestId; CHAT.lastMessage = message;
+  const ctrl = new AbortController();
+  CHAT.inflight = ctrl;
+  chatState("preparing", "Đang chuẩn bị ngữ cảnh…");
+  const r = await api("/api/ai/chat", {method:"POST", signal: ctrl.signal, timeoutMs: 180000,
+    headers: {"X-Request-ID": requestId},
+    body:JSON.stringify({message, conversation_id: window._chatConvId || null, contexts,
+      product_id: productId, request_id: requestId})}).catch(e => ({ok:false,
+        error: e.name === "AbortError" ? "Đã hủy" : String(e), error_class: e.name === "AbortError" ? "cancelled" : "network"}));
+  if (CHAT.requestId !== requestId) return; // a newer action superseded this one
+  CHAT.inflight = null; CHAT.requestId = null;
+  if (!r.ok){ chatState(r.error_class === "cancelled" ? "cancelled" : "failed", `${r.state || r.error_class || "LỖI"}: ${r.error || "không rõ"}`); return; }
+  chatState("completed", `${r.model} · ${r.input_tokens + r.output_tokens} tokens · ${r.latency_ms}ms${r.cached ? " · cache" : ""}${r.mock ? " · MOCK" : ""}`);
+  const det = $("#chat-detail");
+  if (det) det.textContent = `in ${r.input_tokens} / out ${r.output_tokens} · max_tokens gửi đi ${r.max_tokens || "—"} · chế độ ${r.mode || "—"}${r.context_truncated ? " · ngữ cảnh đã cắt gọn" : ""}${r.duplicate_suppressed ? " · request trùng đã chặn" : ""}`;
+  await renderChat();
+}
+function stopChat(){
+  if (!CHAT.inflight) return;
+  CHAT.inflight.abort(); CHAT.inflight = null;
+  chatState("cancelled", "Đã hủy yêu cầu; gateway có thể đã tiêu thụ token.");
 }
 
 async function pairExt(){
@@ -1526,25 +1641,78 @@ function toggleKey(){
   el.type = el.type === "password" ? "text" : "password";
 }
 
+const AI_MODE_LABELS = {ECO:"ECO – tiết kiệm (4k in / 800 out)", BALANCED:"BALANCED – cân bằng (8k / 1.5k)", DEEP:"DEEP – chuyên sâu (16k / 3k)"};
+function aiFormBody(){
+  return {api_key: $("#cfg-key") ? $("#cfg-key").value.trim() || undefined : undefined,
+    base_url: $("#cfg-base").value, model: $("#cfg-model").value,
+    protocol: $("#cfg-protocol").value, auth_mode: $("#cfg-authmode").value,
+    ai_mode: $("#cfg-mode") ? $("#cfg-mode").value : "ECO",
+    max_tokens: $("#cfg-maxtok").value, daily_cost_budget: $("#cfg-budget").value,
+    daily_request_limit: $("#cfg-reqlimit").value, timeout: $("#cfg-timeout").value,
+    daily_input_tokens: $("#cfg-intok").value, daily_output_tokens: $("#cfg-outtok").value,
+    strict_usd_budget: $("#cfg-strict") && $("#cfg-strict").checked ? "1" : "0"};
+}
+
+// Save Configuration: persists config/key but never claims VERIFIED.
+async function saveAiConfig(){
+  const out = $("#cfg-out");
+  out.textContent = "Đang lưu cấu hình…";
+  const r = await api("/api/ai/settings", {method:"POST", body: JSON.stringify(aiFormBody())});
+  if (!r.ok){ out.textContent = `Lưu thất bại: ${r.error || ""}`; return; }
+  out.textContent = "Đã lưu cấu hình. Trạng thái xác minh cũ đã bị vô hiệu — hãy Test Connection hoặc Kích hoạt AI.";
+  $("#cfg-key").value = "";
+  setTimeout(() => go("settings"), 700);
+}
+
 async function activateAi(){
-  const key = $("#cfg-key").value.trim();
+  const key = $("#cfg-key") ? $("#cfg-key").value.trim() : "";
   if (!key && !(window._aiStatus && window._aiStatus.key_configured))
     return alert("Vui lòng dán API Key");
   const out = $("#cfg-out");
-  out.textContent = "Đang kiểm tra kết nối tới gateway…";
-  const body = {api_key: key || undefined, base_url: $("#cfg-base").value,
-    model: $("#cfg-model").value, protocol: $("#cfg-protocol").value,
-    auth_mode: $("#cfg-authmode").value,
-    max_tokens: $("#cfg-maxtok").value, daily_cost_budget: $("#cfg-budget").value,
-    daily_request_limit: $("#cfg-reqlimit").value, timeout: $("#cfg-timeout").value};
+  out.textContent = "Đang gửi request thật tới gateway để xác minh…";
+  const body = aiFormBody();
+  if (window._importHandle){ body.key_handle = window._importHandle; }
+  if (!confirm("Gửi 1 request thật (có thể tính phí) tới gateway để xác minh và kích hoạt AI?")) return;
   const r = await api("/api/ai/activate", {method:"POST", body: JSON.stringify(body)});
   if (r.ok){
-    out.textContent = r.message || "Gemini AI đã được kích hoạt thành công";
+    window._importHandle = "";
+    out.textContent = `VERIFIED · ${r.verified_model || r.model} · ${r.latency_ms}ms`;
     $("#cfg-key").value = "";
-    setTimeout(() => go("settings"), 900);
+    setTimeout(() => go("settings"), 1200);
   } else {
-    out.textContent = `Kích hoạt thất bại: ${r.error_class || ""} ${r.error || ""}`;
+    out.textContent = `Kích hoạt thất bại [${r.state || r.error_class || ""}]: ${r.error || ""}`;
   }
+}
+
+function importClaudeCfg(){ $("#cfg-import-file").click(); }
+async function previewClaudeCfg(input){
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const out = $("#cfg-out");
+  out.textContent = "Đang đọc preview (đã che key)…";
+  // Read locally in browser; send only the selected path for server-side parse.
+  const path = f.path || f.name;
+  const r = await api("/api/ai/import-settings", {method:"POST", body: JSON.stringify({path})});
+  const box = $("#cfg-import-preview");
+  if (!r.ok){ box.innerHTML = `<p class="muted">Import thất bại: ${esc(r.error || "")}</p>`; out.textContent=""; return; }
+  const flds = r.fields || {};
+  const rows = Object.keys(flds).map(k => `<tr><td class="muted">${esc(k)}</td><td>${esc(
+    flds[k].masked || flds[k].value || flds[k].host || flds[k].seconds || "")}</td></tr>`).join("");
+  box.innerHTML = `<div class="card" style="margin-top:10px"><h3>PREVIEW settings.json (key đã che)</h3>
+    <table><tbody>${rows}</tbody></table>
+    <p class="muted">Chỉ các trường env được hỗ trợ. Model alias chỉ để tham khảo — bạn phải xác nhận model trong ô Model ID. File gốc không bị sửa; key chỉ tồn trong bộ nhớ server 5 phút dưới dạng handle dùng 1 lần.</p>
+    ${r.can_import_key ? `<button class="btn ghost" onclick="applyImportedCfg()">Dùng cấu hình đã import</button><span class="muted" id="import-msg"></span>` : ""}
+    </div>`;
+  window._importPreview = r;
+  out.textContent = "";
+}
+async function applyImportedCfg(){
+  const p = window._importPreview || {};
+  const f = p.fields || {};
+  if (f.base_url) $("#cfg-base").value = f.base_url.value || "";
+  if (f.timeout_ms && f.timeout_ms.seconds) $("#cfg-timeout").value = f.timeout_ms.seconds;
+  window._importHandle = p.key_handle || "";
+  $("#import-msg").textContent = "Đã điền gateway/timeout. Bấm 'Kích hoạt AI' để dùng key đã import (không bao giờ hiển thị ở browser).";
 }
 
 async function refreshModels(){
@@ -1565,11 +1733,12 @@ async function disconnectAi(){
 }
 
 async function testAi(){
-  $("#cfg-out").textContent = "Đang kiểm tra…";
+  $("#cfg-out").textContent = "Đang gửi request thật để kiểm tra…";
   const r = await api("/api/ai/test", {method:"POST"});
   $("#cfg-out").textContent = r.ok
-    ? `Kết nối OK · ${r.provider} · ${r.latency_ms}ms${r.mock ? " (mock)" : ""}`
-    : `Lỗi: ${r.error_class || ""} ${r.error || ""}`;
+    ? `VERIFIED · ${r.model} · ${r.latency_ms}ms · in/out ${r.input_tokens}/${r.output_tokens}${r.cached ? " (CACHE – không dùng để verify)" : ""}${r.mock ? " (MOCK – không phải live)" : ""}`
+    : `${r.state || r.error_class || "FAIL"} · ${r.error || ""} (HTTP ${r.status || "—"})`;
+  setTimeout(() => go("settings"), 900);
 }
 
 window.addEventListener("hashchange", () => go(location.hash.slice(1) || "dashboard", true));
@@ -1579,8 +1748,11 @@ async function refreshAiIndicator(){
     const s = await api("/api/ai/status");
     const el = $("#ai-indicator");
     if (!el) return;
-    el.innerHTML = s.ai_active ? pill("high", "● Gemini AI – Đã kết nối")
-      : (s.key_configured ? pill("monitor", "AI chưa kích hoạt") : pill("low", "AI chưa kết nối"));
+    const st = s.state || "NOT_CONFIGURED";
+    const ok = st === "VERIFIED" && s.live_usable;
+    el.innerHTML = ok ? pill("high", "● Gemini AI – VERIFIED")
+      : (st === "MOCK_ONLY" ? pill("low", "AI chưa kết nối (mock)")
+      : (s.key_configured ? pill("monitor", `AI ${st}`) : pill("low", "AI chưa kết nối")));
   } catch (e) { /* indicator must never break the app */ }
 }
 
