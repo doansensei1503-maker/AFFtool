@@ -160,6 +160,48 @@ def create_app(config: dict | None = None) -> Flask:
     else:
         app.config["AI_MANAGER"] = config["AI_MANAGER"]
 
+    from app.ai.actions import ToolRegistry
+    reg = ToolRegistry()
+    def _find_products(query):
+        rows = db.query(conn(), "SELECT id,name,price,commission_rate,rating FROM products "
+                                "WHERE lower(name) LIKE ? LIMIT 10", (f"%{str(query).lower()}%",))
+        return [dict(r) for r in rows]
+    def _compare_products(ids):
+        rows = [dict(r) for r in db.query(conn(), "SELECT id,name,price,commission_rate,rating FROM products "
+                                                  "WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)]
+        return rows
+    def _calculate_profit(revenue, commission_rate, cost=0):
+        fee = float(revenue) * float(commission_rate) / 100
+        return {"commission": round(fee, 2), "cost": float(cost), "profit": round(fee - float(cost), 2)}
+    def _analyze_reviews(product_id):
+        rows = db.query(conn(), "SELECT rating,review_count,return_risk,seller_trust FROM products WHERE id=?", (product_id,))
+        return [dict(r) for r in rows]
+    def _draft_content(product_id, format):
+        row = db.query(conn(), "SELECT name,price,commission_rate FROM products WHERE id=?", (product_id,))
+        return [{"format": format, "draft": f"{format}: {row[0]['name']} — {row[0]['price']:,.0f}đ, hoa hồng {row[0]['commission_rate']}%"}] if row else []
+    def _save_result(conversation_id, title, content):
+        db.execute(conn(), "INSERT INTO ai_messages (conversation_id,role,content) VALUES (?,?,?)",
+                   (conversation_id, "assistant", f"## {title}\n{content}"))
+        return {"saved": True}
+    def _add_watchlist(product_id):
+        db.execute(conn(), "INSERT OR IGNORE INTO watchlist (product_id,added_at) VALUES (?,?)", (product_id, _now()))
+        return {"added": True}
+    def _create_tasks(titles):
+        for title in titles:
+            db.execute(conn(), "INSERT INTO agent_tasks (title,kind,status,created_at,updated_at) VALUES (?,'local','queued',?,?)",
+                       (title, _now(), _now()))
+        return {"created": len(titles)}
+    reg.register("find_products", _find_products, True)
+    reg.register("compare_products", _compare_products, True)
+    reg.register("calculate_profit", _calculate_profit, True)
+    reg.register("analyze_reviews", _analyze_reviews, True)
+    reg.register("draft_content", _draft_content, True)
+    reg.register("schedule_content", lambda content_id, date: {"scheduled": True}, False)
+    reg.register("save_result", _save_result, False)
+    reg.register("add_watchlist", _add_watchlist, False)
+    reg.register("create_tasks", _create_tasks, False)
+    app.config["ACTION_REGISTRY"] = reg
+
     @app.teardown_appcontext
     def close_db(_exc):
         c = g.pop("db", None)
@@ -448,16 +490,26 @@ def create_app(config: dict | None = None) -> Flask:
         product_id = data.get("product_id")
         question = data.get("question") or "Phân tích cơ hội của sản phẩm này."
         rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (product_id,)) if product_id else []
-        product = _enrich(rows[0]) if rows else {}
+        product = rows[0] if rows else {}
+        from app.ai.task_router import compact_product
+        slim = compact_product(product, question)
+        from app.ai.manager import ai_task_key
+        idem = ai_task_key(f"analyze|{product_id}|{question}")
+        prior = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?", (idem,))
+        if prior:
+            out = json.loads(prior[0]["response"]); out["cached"] = False
+            out["duplicate_suppressed"] = True
+            return jsonify(out)
+        s = ai_settings()
         prompt = (
-            "Bạn là chuyên gia nghiên cứu thị trường affiliate cho thương hiệu Món Đáng Mua.\n"
-            f"Câu hỏi: {question}\n"
-            f"Dữ liệu sản phẩm: {product}\n"
-            "Chỉ kết luận dựa trên dữ liệu có sẵn. Không bịa số liệu. Trả lời bằng tiếng Việt ngắn gọn.")
+            "Bạn là chuyên gia nghiên cứu affiliate Món Đáng Mua. "
+            f"Câu hỏi: {question}\nDữ liệu: {json.dumps(slim, ensure_ascii=False, default=str)}\n"
+            "Chỉ kết luận từ dữ liệu này. Tiếng Việt, ngắn gọn.")
         manager = app.config["AI_MANAGER"]
         prefer = data.get("provider") or None
-        max_tokens = int(data.get("max_tokens") or ai_settings()["max_tokens"])
-        result = manager.complete(prompt, prefer=prefer, max_tokens=max_tokens)
+        max_tokens = min(int(data.get("max_tokens") or s["max_tokens"]), 800)
+        result = manager.complete(prompt, prefer=prefer, max_tokens=max_tokens,
+                                  meta=dict(module="ai_analyze", task_id=idem))
         payload = {"ok": result.ok, "text": result.text, "provider": result.provider,
                    "model": result.model, "cached": result.cached, "mock": result.mock,
                    "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
@@ -466,14 +518,121 @@ def create_app(config: dict | None = None) -> Flask:
         if not result.ok:
             payload["error"] = result.error
             payload["error_class"] = result.error_class
+        else:
+            try:
+                conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
+                               (idem, json.dumps(payload, ensure_ascii=False), _now()))
+                conn().commit()
+            except Exception:  # noqa: BLE001
+                pass
         return jsonify(payload)
+
+    # ---------- Milestone 5 — local task queue ----------
+    @app.get("/api/tasks")
+    def tasks_list():
+        return jsonify(db.query(conn(), "SELECT * FROM agent_tasks ORDER BY priority DESC,id"))
+
+    @app.post("/api/tasks")
+    def tasks_create():
+        d = request.get_json(silent=True) or {}
+        title = str(d.get("title") or "").strip()[:200]
+        if not title:
+            return jsonify(error="title required"), 400
+        kind = str(d.get("kind") or "local")
+        if kind not in ("local", "network", "ai"):
+            return jsonify(error="invalid kind"), 400
+        priority = max(-10, min(10, int(d.get("priority") or 0)))
+        depends = str(d.get("depends_on") or "")[:200]
+        c = conn()
+        db.execute(c, "INSERT INTO agent_tasks (title,kind,priority,depends_on,payload,max_attempts,created_at,updated_at) "
+                      "VALUES (?,?,?,?,?,?,?,?)",
+                   (title, kind, priority, depends,
+                    json.dumps(d.get("payload") or {}, ensure_ascii=False),
+                    max(1, min(5, int(d.get("max_attempts") or 1))), _now(), _now()))
+        row = db.query(c, "SELECT * FROM agent_tasks ORDER BY id DESC LIMIT 1")[0]
+        db.execute(c, "INSERT INTO agent_task_log (task_id,ts,level,message) VALUES (?,?,'info','queued')", (row["id"], _now()))
+        return jsonify(row), 201
+
+    @app.post("/api/tasks/<int:tid>/status")
+    def tasks_status(tid):
+        d = request.get_json(silent=True) or {}
+        status = str(d.get("status") or "")
+        allowed = {"start": ("running", "queued"), "pause": ("paused", "running"), "resume": ("queued", "paused"),
+                   "cancel": ("cancelled", None), "retry": ("queued", "failed"),
+                   "done": ("done", "running")}
+        if status not in allowed:
+            return jsonify(error="invalid status action"), 400
+        target, required = allowed[status]
+        c = conn()
+        row = db.query(c, "SELECT * FROM agent_tasks WHERE id=?", (tid,))
+        if not row:
+            return jsonify(error="not found"), 404
+        if required and row[0]["status"] != required:
+            return jsonify(error=f"cannot {status} from {row[0]['status']}"), 409
+        extra = ""
+        if status == "retry":
+            extra = ", attempts=attempts+1"
+        db.execute(c, f"UPDATE agent_tasks SET status=?,updated_at=?{extra} WHERE id=?", (target, _now(), tid))
+        db.execute(c, "INSERT INTO agent_task_log (task_id,ts,level,message) VALUES (?,?,'info',?)", (tid, _now(), status))
+        return jsonify(ok=True, status=target)
+
+    @app.get("/api/tasks/<int:tid>/log")
+    def tasks_log(tid):
+        return jsonify(db.query(conn(), "SELECT * FROM agent_task_log WHERE task_id=? ORDER BY id", (tid,)))
 
     # ---------- AI Assistant chat (Directive 018 Addendum §XII) ----------
     @app.get("/api/ai/conversations")
     def ai_conversations():
-        rows = db.query(conn(), """SELECT id, title, created_at, updated_at
-            FROM ai_conversations ORDER BY updated_at DESC LIMIT 30""")
+        q = str(request.args.get("q") or "").strip()[:120]
+        archived = request.args.get("archived") == "1"
+        rows = db.query(conn(), """SELECT id, title, created_at, updated_at, archived, pinned
+            FROM ai_conversations WHERE archived=? AND (?='' OR lower(title) LIKE ?)
+            ORDER BY pinned DESC, updated_at DESC LIMIT 100""",
+            (1 if archived else 0, q, f"%{q.lower()}%"))
         return jsonify(rows)
+
+    @app.post("/api/ai/conversations/<int:cid>/rename")
+    def ai_conversation_rename(cid):
+        title = str((request.get_json(silent=True) or {}).get("title") or "").strip()[:120]
+        if not title:
+            return jsonify(error="title required"), 400
+        c = conn()
+        if not db.query(c, "SELECT id FROM ai_conversations WHERE id=?", (cid,)):
+            return jsonify(error="not found"), 404
+        db.execute(c, "UPDATE ai_conversations SET title=?, updated_at=? WHERE id=?", (title, _now(), cid))
+        return jsonify(ok=True, title=title)
+
+    @app.post("/api/ai/conversations/<int:cid>/archive")
+    def ai_conversation_archive(cid):
+        d = request.get_json(silent=True) or {}
+        value = 0 if d.get("restore") else 1
+        c = conn()
+        if not db.query(c, "SELECT id FROM ai_conversations WHERE id=?", (cid,)):
+            return jsonify(error="not found"), 404
+        db.execute(c, "UPDATE ai_conversations SET archived=?, updated_at=? WHERE id=?", (value, _now(), cid))
+        return jsonify(ok=True, archived=value)
+
+    @app.delete("/api/ai/conversations/<int:cid>")
+    def ai_conversation_delete(cid):
+        d = request.get_json(silent=True) or {}
+        if d.get("confirm") is not True:
+            return jsonify(error="confirmation required"), 400
+        c = conn()
+        if not db.query(c, "SELECT id FROM ai_conversations WHERE id=?", (cid,)):
+            return jsonify(error="not found"), 404
+        db.execute(c, "DELETE FROM ai_messages WHERE conversation_id=?", (cid,))
+        db.execute(c, "DELETE FROM ai_conversations WHERE id=?", (cid,))
+        return jsonify(ok=True)
+
+    @app.post("/api/ai/conversations/<int:cid>/pin")
+    def ai_conversation_pin(cid):
+        d = request.get_json(silent=True) or {}
+        value = 0 if d.get("unpin") else 1
+        c = conn()
+        if not db.query(c, "SELECT id FROM ai_conversations WHERE id=?", (cid,)):
+            return jsonify(error="not found"), 404
+        db.execute(c, "UPDATE ai_conversations SET pinned=? WHERE id=?", (value, cid))
+        return jsonify(ok=True, pinned=value)
 
     @app.post("/api/ai/conversations")
     def ai_conversation_new():
@@ -483,6 +642,42 @@ def create_app(config: dict | None = None) -> Flask:
                    (title, _now(), _now()))
         row = db.query(cur, "SELECT id, title, created_at, updated_at FROM ai_conversations ORDER BY id DESC LIMIT 1")
         return jsonify(row[0])
+
+    @app.get("/api/ai/actions")
+    def ai_actions_list():
+        return jsonify(app.config["ACTION_REGISTRY"].list())
+
+    @app.post("/api/ai/actions/run")
+    def ai_actions_run():
+        d = request.get_json(silent=True) or {}
+        results = app.config["ACTION_REGISTRY"].run_proposal(
+            d, confirmed=d.get("confirm") is True, max_steps=4)
+        return jsonify(ok=all(r.ok for r in results),
+                       results=[{"tool": r.tool, "ok": r.ok, "data": r.data, "error": r.error} for r in results])
+
+    @app.post("/api/ai/context-preview")
+    def ai_context_preview():
+        """Show exactly what would enter the prompt — no generation, no billing."""
+        d = request.get_json(silent=True) or {}
+        from app.ai.task_router import compact_product, recent_history, trim_context, estimate_tokens
+        message = str(d.get("message") or "")[:2000]
+        cid = int(d.get("conversation_id") or 0)
+        contexts = [str(x) for x in (d.get("contexts") or []) if str(x) in ("product", "document")]
+        parts = []
+        product = None
+        if "product" in contexts and d.get("product_id"):
+            row = db.query(conn(), "SELECT * FROM products WHERE id=?", (d["product_id"],))
+            if row:
+                product = compact_product(row[0], message)
+                parts.append("Sản phẩm: " + json.dumps(product, ensure_ascii=False, default=str))
+        hist = recent_history(conn(), cid, message)
+        if hist:
+            parts.append("Lịch sử liên quan: " + hist)
+        parts.append("Câu hỏi: " + message)
+        s = ai_settings()
+        text, truncated = trim_context(parts, 8000 if s.get("ai_mode") != "ECO" else 4000)
+        return jsonify(ok=True, product=product, history=hist, preview=text,
+                       truncated=truncated, est_input_tokens=estimate_tokens(text))
 
     @app.get("/api/ai/conversations/<int:cid>/messages")
     def ai_conversation_messages(cid):
@@ -529,7 +724,7 @@ def create_app(config: dict | None = None) -> Flask:
         # Idempotency: one user operation -> at most one billable call.
         from app.ai.task_router import recent_history, trim_context, estimate_tokens
         from app.ai.manager import ai_task_key
-        hist = recent_history(conn(), cid)
+        hist = recent_history(conn(), cid, message)
         if hist:
             parts.append("Hội thoại gần đây:\n" + hist)
         s = ai_settings()
@@ -555,10 +750,19 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(out)
 
         # Task router: local arithmetic never needs a paid generation call.
-        if message.startswith("/calc "):
+        import re
+        from app.ai.task_router import task_kind
+        local_hint = bool(re.search(r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d", message.lower()))
+        if message.startswith("/calc ") or task_kind(message) == "LOCAL_ONLY" or local_hint:
             from app.ai.task_router import try_local
             local = try_local(message, conn(), cid, product_id if "product" in contexts else None)
             if local is not None:
+                try:
+                    conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
+                                   (idem_key, json.dumps({"ok": True, "text": local, "local_only": True}, ensure_ascii=False), _now()))
+                    conn().commit()
+                except Exception:  # noqa: BLE001
+                    pass
                 return jsonify({"ok": True, "text": local, "provider": "local",
                                 "model": "local-rule-engine", "local_only": True,
                                 "input_tokens": 0, "output_tokens": 0, "latency_ms": 0})
@@ -746,7 +950,10 @@ def create_app(config: dict | None = None) -> Flask:
         probe = GenzShopProvider(base_url=base_url, model=model, api_key=key,
                                  protocol=protocol, auth_mode=auth_mode,
                                  timeout=float(ai_settings()["timeout"]))
-        result = probe.complete("Reply exactly: AFFTOOL_GEMINI_CONNECTED", max_tokens=16)
+        result = app.config["AI_MANAGER"].complete_probe(
+            probe, "Reply exactly: AFFTOOL_OK", max_tokens=16,
+            meta=dict(module="activation_probe", task_id="activation",
+                      model=model, protocol=protocol))
 
         if not result.ok or result.mock:
             from app.ai.connection_state import state_from_probe, ConnectionEvidence
@@ -760,11 +967,7 @@ def create_app(config: dict | None = None) -> Flask:
                            error_class=result.error_class, state=fail_state.status,
                            status=result.status), 400
 
-        # Success: record the probe cost first (all billable requests tracked),
-        # then persist key + config atomically, then switch default provider.
-        app.config["AI_MANAGER"].usage_store.record_external(
-            "genzshop", result.model or model, result.input_tokens, result.output_tokens,
-            None, True, "activation probe")
+        # Probe usage was already recorded through complete_probe() (one row only).
         from app.ai.connection_state import ConnectionState, state_from_probe
         from app.ai.config_import import fingerprint
         ok_evidence = _current_evidence(base_url=base_url, model=model,

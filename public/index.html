@@ -735,10 +735,17 @@ const views = {
     const ctxOptions = [["product","Sản phẩm"],["customer","Khách hàng"],["campaign","Campaign"],
       ["content","Nội dung"],["performance","Performance"],["finance","Tài chính"],["experiment","Experiment"]];
     return `<div class="row" style="align-items:stretch">
-      <div class="card" style="width:230px;flex:none"><h3>CUỘC TRÒ CHUYỆN</h3>
+      <div class="card" style="width:250px;flex:none"><h3>CUỘC TRÒ CHUYỆN</h3>
         <button class="btn ghost" onclick="newChat()">+ Cuộc trò chuyện mới</button>
+        <input id="chat-search" placeholder="Tìm hội thoại…" oninput="searchChats(this.value)" style="width:100%;margin-top:6px">
         <div id="chat-convs" style="margin-top:8px">${convs.map(c =>
-          `<div class="chat-conv" onclick="openChat(${c.id})">${esc(c.title)}<div class="muted">${esc((c.updated_at||"").slice(0,16))}</div></div>`).join("") || `<p class="muted">Chưa có cuộc trò chuyện.</p>`}</div>
+          `<div class="chat-conv" onclick="openChat(${c.id})"><span class="chat-conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
+            <div class="muted" style="font-size:11px">${esc((c.updated_at||"").slice(0,16))}
+            <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();renameChat(${c.id},${JSON.stringify(c.title).replace(/"/g,'&quot;')})">Đổi tên</button>
+            <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();archiveChat(${c.id})">${c.archived?'Khôi phục':'Lưu trữ'}</button>
+            <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();deleteChat(${c.id})">Xóa</button>
+            </div></div>`).join("") || `<p class="muted">Chưa có cuộc trò chuyện.</p>`}</div>
+        <details style="margin-top:8px"><summary class="muted">Đã lưu trữ</summary><div id="chat-archived" class="muted"></div></details>
       </div>
       <div class="card" style="flex:1;min-height:420px;display:flex;flex-direction:column"><h3>AI ASSISTANT · Món Đáng Mua</h3>
         <div id="chat-msgs" style="flex:1;overflow:auto;min-height:240px"></div>
@@ -748,11 +755,13 @@ const views = {
         </div>
         <div style="display:flex;gap:6px"><textarea id="chat-input" placeholder="Đặt câu hỏi cho AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}"></textarea>
           <button class="btn" id="chat-send" onclick="sendChat()">Gửi</button>
-          <button class="btn ghost" onclick="stopChat()">Dừng</button></div>
+          <button class="btn ghost" onclick="stopChat()">Dừng</button>
+          <button class="btn ghost" onclick="previewChatContext()">Xem ngữ cảnh</button></div>
+        <div id="chat-context-preview" class="muted" style="font-size:12px;white-space:pre-wrap"></div>
         <div class="muted" id="chat-meta" style="margin-top:6px">Chưa có phản hồi.</div>
         <details style="margin-top:4px"><summary class="muted">Thống kê token (nâng cao)</summary>
           <div id="chat-detail" class="muted">Chưa có dữ liệu.</div>
-          <div class="muted">Nguồn dữ liệu: chỉ các fields sản phẩm liên quan + tối đa 4 lượt hội thoại gần nhất. Không gửi toàn bộ database.</div>
+          <div class="muted">Toàn bộ hội thoại được lưu local; khi gọi model chỉ truy xuất các lượt gần đây và đoạn liên quan đến câu hỏi (không tóm tắt bằng AI, không mua embedding). Không gửi toàn bộ database.</div>
         </details>
       </div>
     </div>`;
@@ -1377,6 +1386,50 @@ async function newChat(){
   const c = await api("/api/ai/conversations", {method:"POST", body:JSON.stringify({title:"Cuộc trò chuyện mới"})});
   window._chatConvId = c.id;
   await go("ai");
+}
+async function loadChatList(q=""){
+  const [active, archived] = await Promise.all([
+    api("/api/ai/conversations" + (q ? "?q=" + encodeURIComponent(q) : "")),
+    api("/api/ai/conversations?archived=1" + (q ? "&q=" + encodeURIComponent(q) : ""))
+  ]);
+  const list = $("#chat-convs");
+  if (list) list.innerHTML = active.map(c => convRow(c,false)).join("") || `<p class="muted">Không có hội thoại phù hợp.</p>`;
+  const arc = $("#chat-archived");
+  if (arc) arc.innerHTML = archived.map(c => convRow(c,true)).join("") || "Trống";
+}
+function convRow(c, archived){
+  return `<div class="chat-conv" onclick="openChat(${c.id})"><span title="${esc(c.title)}">${esc(c.title)}</span>
+    <div class="muted" style="font-size:11px">${esc((c.updated_at||"").slice(0,16))}
+    <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();renameChat(${c.id},${JSON.stringify(c.title).replace(/"/g,'&quot;')})">Đổi tên</button>
+    <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();archiveChat(${c.id},${archived})">${archived?'Khôi phục':'Lưu trữ'}</button>
+    <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();deleteChat(${c.id})">Xóa</button></div></div>`;
+}
+async function searchChats(q){ await loadChatList(q); }
+async function renameChat(id, current){
+  const title = prompt("Tên cuộc trò chuyện", current);
+  if (!title) return;
+  await api(`/api/ai/conversations/${id}/rename`, {method:"POST", body:JSON.stringify({title})});
+  await loadChatList(); if (id === window._chatConvId) await go("ai");
+}
+async function archiveChat(id, restore=false){
+  await api(`/api/ai/conversations/${id}/archive`, {method:"POST", body:JSON.stringify({restore})});
+  await loadChatList();
+}
+async function deleteChat(id){
+  if (!confirm("Xóa vĩnh viễn cuộc trò chuyện này và toàn bộ tin nhắn?")) return;
+  await api(`/api/ai/conversations/${id}`, {method:"DELETE", body:JSON.stringify({confirm:true})});
+  if (id === window._chatConvId) { window._chatConvId = null; await go("ai"); }
+  else await loadChatList();
+}
+async function previewChatContext(){
+  const input = $("#chat-input"), box = $("#chat-context-preview");
+  if (!box) return;
+  const checked = [...document.querySelectorAll(".chat-ctx:checked")].map(x => x.value);
+  const body = {message: input ? input.value.trim() : "", conversation_id: window._chatConvId,
+                contexts: checked, product_id: $("#chat-product") ? $("#chat-product").value : null};
+  box.textContent = "Đang kiểm tra ngữ cảnh…";
+  const r = await api("/api/ai/context-preview", {method:"POST", body:JSON.stringify(body)});
+  box.textContent = `Ước tính input tokens: ${r.est_input_tokens} · cắt bớt: ${r.truncated ? "có" : "không"}\n${r.preview}`.slice(0,2000);
 }
 async function openChat(id){
   window._chatConvId = id;

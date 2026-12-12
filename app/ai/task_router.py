@@ -30,9 +30,27 @@ def task_kind(message: str) -> str:
 
 def try_local(message: str, conn, conversation_id=None, product_id=None) -> str | None:
     """Answer deterministic arithmetic/queries locally. Never bills the gateway."""
-    if task_kind(message) != "LOCAL_ONLY":
+    raw = message.strip()
+    m = raw.lower()
+    # Natural Vietnamese commission/profit queries: "hoa hồng 12% của 500000",
+    # "lợi nhuận 500000 với hoa hồng 12% và chi phí 20000".
+    comm = re.search(r"(?:hoa hồng|commission)\s*(\d+(?:\.\d+)?)\s*%", m)
+    profit = re.search(r"lợi nhuận\s+([\d\.]+)", m)
+    cost = re.search(r"(?:chi phí|cost)\s+([\d\.]+)", m)
+    if comm and ("của" in m or "trên" in m or "từ" in m):
+        amount = re.search(r"(?:của|trên|từ)\s+([\d\.]+)", m)
+        if amount:
+            value = float(amount.group(1)) * float(comm.group(1)) / 100
+        return f"Hoa hồng ước tính: {value:,.0f}đ".replace(",", ".") + f" ({comm.group(1)}% của {amount.group(1)}). Tính local, không gọi AI."
+    if profit and comm:
+        rev = float(profit.group(1))
+        fee = rev * float(comm.group(1)) / 100
+        expense = float(cost.group(1)) if cost else 0.0
+        return (f"Tính local: doanh thu {rev:,.0f}đ, hoa hồng {fee:,.0f}đ, chi phí {expense:,.0f}đ, "
+                f"lợi nhuận ước tính {fee - expense:,.0f}đ. Chưa trừ thuế/hoàn hàng; không gọi AI.").replace(",", ".")
+    if task_kind(raw) != "LOCAL_ONLY":
         return None
-    expr = message.strip()[6:].strip() if message.strip().lower().startswith("/calc ") else message.strip()
+    expr = raw[6:].strip() if m.startswith("/calc ") else raw
     # Whitelist characters only — no eval of arbitrary code.
     if not re.fullmatch(r"[0-9\s\+\-\*\/\.\(\)%]+", expr):
         return "Biểu thức không hợp lệ (chỉ hỗ trợ số và + - * / . % ( ))."
@@ -47,16 +65,35 @@ def try_local(message: str, conn, conversation_id=None, product_id=None) -> str 
         return "Không tính được biểu thức. Hãy kiểm tra lại."
 
 
-def recent_history(conn, conversation_id, max_messages=MAX_HISTORY_MESSAGES) -> str:
-    """Only the last N messages — never the full stored history."""
+def recent_history(conn, conversation_id, question="", max_messages=6) -> str:
+    """Local retrieval: recent turns + older turns matching the question.
+
+    Full history stays in SQLite; only relevant slices enter the prompt.
+    No AI summarisation call after each question, no embedding API.
+    """
     if not conversation_id:
         return ""
     try:
         rows = conn.execute(
-            "SELECT role, content FROM (SELECT role, content FROM ai_messages "
+            "SELECT role, content FROM (SELECT id, role, content FROM ai_messages "
             "WHERE conversation_id=? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
             (conversation_id, max_messages)).fetchall()
-        return "\n".join(f"{r['role']}: {str(r['content'])[:500]}" for r in rows)
+        picked = list(rows)
+        # SQLite lower() is ASCII-only — match Unicode terms in Python for
+        # relevance retrieval (still local, no embedding API, no AI call).
+        terms = [t for t in re.findall(r"[\wÀ-ỹ]{3,}", question.lower())][:8]
+        if terms:
+            old = conn.execute("SELECT role, content FROM ai_messages WHERE conversation_id=? "
+                               "AND id NOT IN (SELECT id FROM ai_messages WHERE conversation_id=? "
+                               "ORDER BY id DESC LIMIT ?)",
+                               (conversation_id, conversation_id, 0)).fetchall()
+            for row in old:
+                text = str(row["content"] or "").lower()
+                if any(t in text for t in terms) and not any(row["content"] == r["content"] for r in picked):
+                    picked.append(row)
+                if len(picked) >= max_messages + 4:
+                    break
+        return "\n".join(f"{r['role']}: {str(r['content'])[:400]}" for r in picked[-max_messages - 4:])
     except Exception:
         return ""
 

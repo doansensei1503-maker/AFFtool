@@ -47,6 +47,8 @@ MIGRATIONS = (
     ("ai_usage", "provider_cost", "REAL DEFAULT -1"),
     ("ai_usage", "error_class", "TEXT"),
     ("ai_usage", "usage_mismatch", "INTEGER DEFAULT 0"),
+    ("ai_conversations", "archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("ai_conversations", "pinned", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 # One-time DATA migrations (idempotent, run after the schema exists, always

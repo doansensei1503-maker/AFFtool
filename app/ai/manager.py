@@ -707,6 +707,30 @@ class AIProviderManager:
             last = result
         return last
 
+    def complete_probe(self, provider: BaseProvider, prompt: str, max_tokens: int = 16,
+                       meta: dict | None = None) -> AIResult:
+        """Single billable connection probe through the SAME budget guard.
+
+        No cache, no fallback, no retry. Tiny prompt only — never product data.
+        """
+        meta = meta or dict(module="activation_probe", task_id="probe")
+        blocked = self._budget_blocked(prompt, max_tokens)
+        if blocked:
+            return AIResult(ok=False, provider=provider.name, error=blocked, error_class="budget")
+        reservation = self._reserve(prompt, max_tokens)
+        with self._sem:
+            try:
+                self._rate_wait()
+                result = provider.complete(prompt, max_tokens=max_tokens)
+            finally:
+                self._release(*reservation)
+        if self.usage_store:
+            em = dict(meta, payload_bytes=len(prompt.encode("utf-8")),
+                      est_input_tokens=self.estimate_tokens(prompt), max_tokens=max_tokens,
+                      usage_mismatch=usage_mismatch(max_tokens, result.usage))
+            self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
+        return result
+
     def _call_with_retry(self, provider, prompt, max_tokens, breaker, meta=None) -> AIResult:
         last = AIResult(ok=False, provider=provider.name, error="unknown", error_class="network")
         for attempt in range(self.max_retries + 1):

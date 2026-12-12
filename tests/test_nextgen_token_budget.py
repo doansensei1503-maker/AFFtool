@@ -103,3 +103,33 @@ def test_no_generation_on_navigation(c, monkeypatch):
     for p in ("/", "/api/dashboard", "/api/products", "/api/health", "/api/ai/status"):
         c.get(p)
     assert not called
+
+
+def test_natural_vietnamese_commission_is_local(c, monkeypatch):
+    called = []
+    orig = m.AIProviderManager.complete
+    def spy(self, prompt, **kw): called.append(prompt); return orig(self, prompt, **kw)
+    monkeypatch.setattr(m.AIProviderManager, "complete", spy)
+    r = c.post("/api/ai/chat", json={"message": "hoa hồng 12% của 500000", "contexts": []}).get_json()
+    assert r["local_only"] is True and "60.000" in r["text"] and not called
+
+
+def test_natural_vietnamese_profit_is_local(c, monkeypatch):
+    called = []
+    orig = m.AIProviderManager.complete
+    def spy(self, prompt, **kw): called.append(prompt); return orig(self, prompt, **kw)
+    monkeypatch.setattr(m.AIProviderManager, "complete", spy)
+    r = c.post("/api/ai/chat", json={"message": "lợi nhuận 500000 với hoa hồng 12% và chi phí 20000", "contexts": []}).get_json()
+    assert r["local_only"] is True and "40.000" in r["text"] and not called
+
+
+def test_activation_probe_goes_through_budget_guard(c):
+    from app.ai.manager import AIProviderManager, AIResult
+    class P:
+        name = "genzshop"
+        def complete(self, prompt, max_tokens=16):
+            pytest.fail("probe must be blocked by budget guard")
+    mg = AIProviderManager(providers=[P()], usage_store=None,
+                           daily_input_token_limit=1, max_retries=0)
+    r = mg.complete_probe(P(), "hello world", max_tokens=16)
+    assert r.ok is False and r.error == "daily_input_token_limit"

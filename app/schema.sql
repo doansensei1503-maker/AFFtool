@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS ai_conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
     created_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ai_messages (
@@ -334,6 +336,31 @@ CREATE TABLE IF NOT EXISTS cost_audit (
     before_json TEXT,
     after_json TEXT,
     recorded_at TEXT NOT NULL
+);
+
+-- Milestone 5 — lightweight local task queue (no external broker).
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'local',        -- local / network / ai
+    status TEXT NOT NULL DEFAULT 'queued',     -- queued / running / paused / done / cancelled / failed
+    priority INTEGER NOT NULL DEFAULT 0,
+    depends_on TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 1,
+    progress INTEGER NOT NULL DEFAULT 0,
+    payload TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_task_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    level TEXT NOT NULL,
+    message TEXT NOT NULL
 );
 
 -- Daily Action Center task state (stable task_key across restarts)

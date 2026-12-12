@@ -54,3 +54,62 @@ Branch `directive-018`, HEAD trước `5524af9`. Backup: `backups/pre-nextgen-20
 - Cần người dùng: **thay API key cũ** (đã lộ trong ảnh) trước live acceptance; xác nhận có cho phép
   tối ưu sâu hơn (potential 90%) với cùng bộ câu hỏi benchmark.
 - `docs/DIRECTIVE_018_ADDENDUM_ACCEPTANCE.md` đã đính chính EXE verification ở phiên trước.
+
+## Gate 0 — Repository Integrity (13/12/2026)
+- Local HEAD trước: `5524af9`; GitHub audit thấy 157 pytest/16 E2E vì mọi thay đổi NextGen
+  nằm ở working directory, chưa commit. `origin/directive-018` lúc đó = local.
+- Backup `backups/pre-nextgen-20261213-051951` đọc được: products=1, ai_usage=19.
+- 17 file Addendum cũ + NextGen được phân loại, quét secret (không có key), commit checkpoint
+  `66defdd` (22 file, +1973/-203). Push thành công lên `origin/directive-018` (0/0, không force).
+- `pytest.ini` mới ignore `backups/` để tránh trùng module test.
+
+## Gate 1 — Call graph (đã audit, mọi generation đi qua manager)
+```
+Web UI sendChat / ai_analyze / ai_research / ai_workflow / activation / test-connection
+  -> app.config["AI_MANAGER"].complete()  [budget guard + reservation + usage + no blind retry]
+  -> GenzShopProvider.complete() -> POST https://1gw.gwai.cloud/v1/messages
+Activation probe -> AIProviderManager.complete_probe() (guard riêng, 16 max_tokens, 1 call)
+Model discovery / test-connection GET -> urllib read-only (không generation)
+Local-only calc / router / context-preview / actions -> no outbound call
+```
+- Sửa `ai_analyze`: bỏ `_enrich()` full dict, dùng `compact_product()` + ledger idempotency.
+- Sửa activation probe: bỏ direct `GenzShopProvider.complete()`, đi qua `complete_probe()`
+  (reservation, budget, usage log một lần). Không còn call site nào bypass guard.
+
+## Hoàn thiện Token Optimization / Milestone 3-5
+- `task_router.try_local`: tiếng Việt tự nhiên `hoa hồng 12% của 500000`, `lợi nhuận ...`
+  tính local, không cần `/calc`, không gọi AI.
+- `recent_history`: FULL history trong SQLite; truy xuất last N + đoạn liên quan bằng local
+  term matching (Unicode-safe), KHÔNG AI summary, KHÔNG embedding API.
+- `app/ai/actions.py`: Tool Registry 9 tool, schema validate, read/write tách biệt,
+  write cần `confirm`, chặn field nhạy cảm shell/python/js, tối đa 4 bước/tác vụ.
+- API mới: `/api/ai/conversations/<id>/rename|archive|pin`, `DELETE` có confirm,
+  `/api/ai/context-preview`, `/api/ai/actions`, `/api/ai/actions/run`,
+  `/api/tasks` + status(log) cho queue local/network/ai.
+- UI: search, đổi tên, lưu trữ/khôi phục, xóa có xác nhận, context inspector; composer cố định.
+- Không streaming (gateway chưa xác nhận hỗ trợ) — KHÔNG tuyên bố có.
+
+## Benchmark offline mở rộng (16 scenario)
+`py scripts/benchmark_tokens.py`: baseline 7143 → new 1663 estimated input tokens
+(**76.7%** trung bình 12 prompt scenarios; KHÔNG báo 90%). Duplicate submit 2 lần
+= 1 outbound call, duplicate_suppressed=True. Local preprocessing ~40ms.
+Timeout/gateway mismatch measured bằng guard flags, không gọi live. Cột actual token,
+latency gateway, cost, chất lượng model: BLOCKED chờ key mới + phê duyệt budget.
+
+## Trạng thái nghiệm thu
+- Milestone 1-2: OFFLINE VERIFIED (200 pytest, 21 E2E sau khi thêm workspace spec).
+- Milestone 3-5: IMPLEMENTED + OFFLINE VERIFIED. Không LIVE VERIFIED.
+- Milestone 6: PARTIAL→OFFLINE VERIFIED — `py scripts/build_desktop.py` rebuild thành công
+  (146 files hashed); EXE chạy một mình chiếm cổng 5010 (PID 8552), `/api/health` ok,
+  `/api/ai/conversations|actions|tasks|status` trả 200 (DB local `%LOCALAPPDATA%`, AI chưa cấu hình),
+  shutdown sạch port 5010 free. Unsigned (không mua code-signing). Installer/shortcut/uninstaller:
+  PARTIAL (release packaging cũ chưa đổi). Không có live AI verification.
+- Business acceptance: BLOCKED (không có live API/marketplace data thật).
+- Không paid API call; provider vẫn GenzShop/gemini-4-carbon.
+
+### Test commands
+```
+py -m pytest -q                        # 200 passed
+npx playwright test                    # 21 passed (Edge channel)
+py scripts/benchmark_tokens.py         # offline, 76.7% estimated reduction
+```

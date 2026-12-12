@@ -27,6 +27,7 @@ module.exports = defineConfig({
     { name: "router", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /router\.spec\.js/ },
     { name: "watchlist", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /watchlist\.spec\.js/ },
     { name: "aicc", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_connection_center\.spec\.js/ },
+    { name: "aiworkspace", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_workspace\.spec\.js/ },
   ],
   webServer: {
     command: `${PY} tests/e2e/serve_e2e.py`,
