@@ -32,6 +32,14 @@ hạng mục chưa có bằng chứng.
 Tổng kiểm thử: **153 pytest** + **3 bộ Node** (common/background/adapters) +
 **10 Playwright spec** trên Chromium thật (9 core + 1 extension MV3).
 
+## CI trên GitHub (commit HEAD)
+- Run: https://github.com/doansensei1503-maker/AFFtool/actions/runs/49005080871
+- Commit: `c3787bd92ead429e02d29db16395a2215dc534c5` (nhánh `directive-016`) — **SUCCESS**
+- Job `test`: pytest + Node + syntax check. Job `e2e`: Playwright dưới xvfb.
+- Hai run trước đó trên `4f1d30a`/`23b9f1d` **FAILED** ở job `e2e` (workflow thiếu
+  `run:` cho `npm install`, và dùng `py` chỉ có trên Windows) — đã sửa nguyên nhân gốc.
+  Không dùng kết quả run cũ để nghiệm thu commit mới.
+
 ---
 
 ## 2. Bộ kiểm chứng và cách chạy
