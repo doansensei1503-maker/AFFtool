@@ -104,6 +104,9 @@ def classify_error(status: int | None, message: str = "") -> str:
 
 
 RETRYABLE = {"server", "timeout", "network"}
+# How long a provider health probe result is reused (network probes are slow).
+HEALTH_TTL = 30.0
+_OLLAMA_PROBE: dict = {}
 
 
 @dataclass
@@ -169,12 +172,20 @@ class OllamaProvider(BaseProvider):
         self.model = model
 
     def available(self) -> bool:
+        # Module-level cache: the probe is a real network round-trip and the
+        # status screen + action center both ask for it (Directive 017 §8.1).
+        now = time.time()
+        hit = _OLLAMA_PROBE.get(self.base_url)
+        if hit and now - hit[0] < HEALTH_TTL:
+            return hit[1]
         try:
             req = urllib.request.Request(self.base_url + "/api/tags", method="GET")
-            with urllib.request.urlopen(req, timeout=2):
-                return True
+            with urllib.request.urlopen(req, timeout=1):
+                ok = True
         except Exception:  # noqa: BLE001
-            return False
+            ok = False
+        _OLLAMA_PROBE[self.base_url] = (now, ok)
+        return ok
 
     def complete(self, prompt: str, max_tokens: int = 512, timeout: float = 120) -> AIResult:
         body = json.dumps({
@@ -324,8 +335,7 @@ class GenzShopProvider(BaseProvider):
                 "auth_mode": self.auth_mode}
 
 
-# ---------------- circuit breaker (per provider) ----------------
-@dataclass
+# ---------------- circuit breaker (per provider) ----------------@dataclass
 class CircuitBreaker:
     threshold: int = 3
     cooldown: float = 60.0
@@ -588,14 +598,21 @@ class AIProviderManager:
         return last
 
     # ---- health / status ----
-    def health(self) -> dict:
+    def health(self, fresh: bool = False) -> dict:
+        """Provider status. Cached for HEALTH_TTL seconds: `available()` for
+        network providers performs a real probe, and calling it on every
+        request made the whole app (and tests) slow (Directive 017 §8.1)."""
+        now = time.time()
+        cached = getattr(self, "_health_cache", None)
+        if not fresh and cached and now - cached[0] < HEALTH_TTL:
+            return json.loads(json.dumps(cached[1]))
         out = []
         for p in self.providers:
             h = p.health()
             b = self.breakers.get(p.name)
             h["circuit"] = "open" if b and b.is_open() else "closed"
             out.append(h)
-        return {
+        result = {
             "providers": out,
             "default_provider": self.default_provider,
             "cache_size": len(self.cache),
@@ -607,6 +624,8 @@ class AIProviderManager:
                 "requests_today": self.usage_store.requests_today() if self.usage_store else 0,
             },
         }
+        self._health_cache = (now, result)
+        return json.loads(json.dumps(result))
 
 
 def build_manager_from_env(env=None, api_key: str = "", usage_store=None,

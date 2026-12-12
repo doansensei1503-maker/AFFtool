@@ -1,7 +1,37 @@
 // Background service worker: side panel + local API proxy.
+// SECURITY: only loopback AFFtool endpoints are reachable. The extension
+// can never call arbitrary hosts/paths, and writes require the pairing token.
 chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: false }).catch?.(() => {});
 
 const DEFAULT_API = "http://127.0.0.1:5000";
+
+// --- allowlists (fail closed) ---
+const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const READ_PATTERNS = [
+  /^\/api\/health$/,
+  /^\/api\/products(\/\d+)?$/,
+  /^\/api\/extension\/pairing-status$/,
+];
+const WRITE_PATTERNS = [
+  /^\/api\/extension\/capture$/,
+  /^\/api\/extension\/pair$/,
+  /^\/api\/ai\/analyze$/,
+  /^\/api\/watchlist$/,
+  /^\/api\/products\/\d+\/(consumer|content|decision)$/,
+];
+
+function apiUrl(apiBase, path) {
+  let base, url;
+  try { base = new URL(apiBase); url = new URL(path, base); } catch { return null; }
+  if (!ALLOWED_HOSTS.has(base.hostname)) return null;
+  if (url.origin !== base.origin) return null;
+  return url;
+}
+
+function patternAllowed(pathname, method) {
+  const table = (method === "GET" || method === "HEAD") ? READ_PATTERNS : WRITE_PATTERNS;
+  return table.some((re) => re.test(pathname));
+}
 
 async function settings() {
   const s = await chrome.storage.local.get(["apiBase", "token"]);
@@ -10,15 +40,20 @@ async function settings() {
 
 async function callApi(path, { method = "GET", body = null, auth } = {}) {
   const { apiBase, token } = await settings();
+  const url = apiUrl(apiBase, path);
+  if (!url) return { ok: false, status: 0, data: { error: "blocked: non-loopback or malformed API base" } };
+  if (!patternAllowed(url.pathname, method)) {
+    return { ok: false, status: 403, data: { error: `blocked: ${method} ${url.pathname} not in extension allowlist` } };
+  }
   // Writes always carry the pairing token (single place, never per-feature).
-  if (auth === undefined) auth = method !== "GET";
+  if (auth === undefined) auth = method !== "GET" && url.pathname !== "/api/extension/pair";
 
   const headers = { "Content-Type": "application/json" };
   if (auth) headers["X-Extension-Token"] = token;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch(apiBase + path, {
+    const res = await fetch(url.toString(), {
       method, headers, signal: controller.signal,
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -42,6 +77,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const payload = { ...msg.product, source: "extension" };
         sendResponse(await callApi("/api/extension/capture",
           { method: "POST", body: payload, auth: true }));
+        break;
+      }
+      case "PAIR": {
+        // Exchange the one-time code shown in AFFtool Settings for a token.
+        const code = String(msg.pairing_code || "").trim();
+        if (!code) { sendResponse({ ok: false, status: 400, data: { error: "pairing_code required" } }); break; }
+        const res = await callApi("/api/extension/pair",
+          { method: "POST", auth: false, body: { pairing_code: code } });
+        if (res.ok && res.data && res.data.token) {
+          await chrome.storage.local.set({ token: res.data.token });
+        }
+        sendResponse(res);
         break;
       }
       case "OPEN_SIDE_PANEL":

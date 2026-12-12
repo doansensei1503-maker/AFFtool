@@ -1,22 +1,28 @@
 """Financial Service - the SINGLE source of truth for money.
 
-Every screen (Profit Analytics, Dashboard, Daily Action Center, AI Decision
-Engine) reads money through this module, so they can never disagree.
+Three DISTINCT views, never mixed (Directive 017 §1.1):
 
-Rules:
-- Commission comes ONLY from the commission ledger (latest state per
-  commission_id). We never use SUM(experiments.commission_earned).
-- Costs come from manual cost_entries (per product/campaign) PLUS per-video
-  costs stored on content_performance rows. A per-video row and a manual entry
-  are different rows, so nothing is counted twice; AI usage cost is reported
-  separately and is NOT added again if the user already logged it manually.
-- All arithmetic happens here in Python, never in the AI prompt.
+1. CURRENT POSITION  - value of every commission at its latest state. This is
+   "where the money stands now", independent of any reporting window.
+2. ACCRUAL FLOW      - how VERIFIED revenue changed INSIDE a window: new
+   confirmations (+), reductions/refunds (-), computed from each commission's
+   state before vs after the event, never by re-reading only in-window rows.
+3. CASH FLOW         - money actually received (paid) or returned (refunded/
+   cancelled after payment) inside a window.
+
+Costs come ONLY from cost_events (table cost_entries), each with its own
+incurrence timestamp. Performance snapshots are measurements, not cost rows:
+video costs are captured ONCE as events when the number is first entered.
 """
 from __future__ import annotations
 
 import math
 
 from app.profit import commission_totals, cost_totals, metrics
+from app.timeutil import iso, now_dt, overlap_minutes, parse_ts, resolve_period
+
+CONFIRMED = ("confirmed", "paid", "adjusted")
+PAID = ("paid", "adjusted")
 
 
 def _rows(conn, sql, params=()):
@@ -28,64 +34,229 @@ def _row(conn, sql, params=()):
     return dict(r) if r else {}
 
 
-def hours_in_period(conn, since: str | None, until: str | None = None) -> float:
-    """DATED working hours inside the period, as decimal hours.
+def _nonneg(x) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
 
-    Only work_sessions count (they have real timestamps). Legacy
-    experiments.hours_spent has no date, so it is excluded from period
-    reports rather than being silently attributed to an arbitrary window.
+
+# --------------------------------------------------------------------------
+# work time
+# --------------------------------------------------------------------------
+def hours_in_period(conn, since: str | None, until: str | None = None) -> float:
+    """Working hours OVERLAPPING [since, until), from individually dated rows.
+
+    A session 23:00->01:00 contributes one hour to each day it touches.
+    Sessions without timestamps (legacy experiments.hours_spent) are never
+    spliced into a window - they are reported separately as undated.
     """
-    sql = "SELECT COALESCE(SUM(duration_minutes),0) m FROM work_sessions WHERE 1=1"
+    since = since or "1970-01-01T00:00:00+00:00"
+    until = until or "9999-12-31T23:59:59+00:00"
+    total = 0.0
+    for r in _rows(conn, "SELECT started_at, ended_at, duration_minutes FROM work_sessions "
+                         "WHERE started_at < ? AND ended_at > ?", (until, since)):
+        ov = overlap_minutes(r["started_at"], r["ended_at"], since, until)
+        if ov <= 0:
+            continue
+        try:
+            full = float(r["duration_minutes"] or 0)
+        except (TypeError, ValueError):
+            full = 0.0
+        span = overlap_minutes(r["started_at"], r["ended_at"], "1970-01-01T00:00:00+00:00",
+                               "9999-12-31T23:59:59+00:00")
+        # duration_minutes may be edited; scale overlap proportionally only
+        # when it disagrees with the timestamps.
+        total += ov * (full / span) if span and full else ov
+    return round(total / 60.0, 4)
+
+
+def undated_hours(conn) -> float:
+    """Legacy experiments.hours_spent with no date - reported, never attributed."""
+    h = _row(conn, "SELECT COALESCE(SUM(hours_spent),0) h FROM experiments "
+                   "WHERE COALESCE(hours_spent,0) > 0").get("h") or 0
+    return round(float(h), 4)
+
+
+# --------------------------------------------------------------------------
+# commission identity + flows
+# --------------------------------------------------------------------------
+def _identity(row: dict) -> str:
+    """Stable key: platform-scoped when the platform is known.
+
+    Platforms may reuse the same commission id, so identity is
+    'platform:account:commission_id'. Legacy rows without an id keep their
+    ledger row id so they are never merged with anything else.
+    """
+    cid = (row.get("commission_id") or "").strip()
+    if not cid:
+        return f"ledger:{row.get('id')}"
+    plat = (row.get("platform") or "").strip().lower()
+    acct = (row.get("account") or "").strip().lower()
+    return f"{plat}:{acct}:{cid}"
+
+
+def _recognized(state: str, amount: float) -> float:
+    """Revenue recognized in the CURRENT POSITION for one state."""
+    state = (state or "").lower()
+    if state in CONFIRMED:
+        return _nonneg(amount)
+    return 0.0
+
+
+def commission_position(conn) -> dict:
+    """CURRENT POSITION: every commission at its latest state (all history)."""
+    ledger = _rows(conn, """SELECT l.*, p.platform AS product_platform
+                            FROM commission_ledger l
+                            LEFT JOIN experiments e ON e.id=l.experiment_id
+                            LEFT JOIN products p ON p.id=e.product_id
+                            ORDER BY l.id""")
+    latest: dict[str, dict] = {}
+    anonymous: list[dict] = []
+    for r in ledger:
+        r = {**r, "platform": r.get("platform") or r.get("product_platform")}
+        if r.get("superseded_by"):
+            continue
+        if r.get("commission_id"):
+            latest[_identity(r)] = r
+        else:
+            anonymous.append(r)
+    states = {k: {"state": v["state"], "amount": _nonneg(v["amount"]), "id": v["id"]}
+              for k, v in latest.items()}
+    # Explicit state totals (mirrors commission_totals but keyed by identity).
+    totals = {"forecast": 0.0, "pending": 0.0, "confirmed": 0.0, "paid": 0.0,
+              "cancelled": 0.0, "refunded": 0.0, "adjusted": 0.0, "ignored": 0,
+              "missing_id_rows": 0, "unreconciled_amount": 0.0,
+              "unreconciled_confirmed": 0.0}
+    for r in list(latest.values()) + anonymous:
+        state = str(r.get("state", "")).lower()
+        amount = _nonneg(r.get("amount"))
+        if state in totals:
+            totals[state] += amount
+        else:
+            totals["ignored"] += 1
+        if not r.get("commission_id"):
+            totals["missing_id_rows"] += 1
+            totals["unreconciled_amount"] += amount
+            if state in CONFIRMED:
+                totals["unreconciled_confirmed"] += amount
+    totals["confirmed_total"] = totals["confirmed"] + totals["paid"] + totals["adjusted"]
+    totals["verified_confirmed"] = max(totals["confirmed_total"] - totals["unreconciled_confirmed"], 0.0)
+    totals["net_confirmed"] = totals["verified_confirmed"]
+    totals["forecast_total"] = totals["forecast"] + totals["pending"]
+    totals["_state_map"] = states
+    return totals
+
+
+def _ledger_series(conn) -> dict[str, list[dict]]:
+    """Identity -> ordered history rows (append-only order by id)."""
+    rows = _rows(conn, """SELECT l.*, p.platform AS product_platform
+                          FROM commission_ledger l
+                          LEFT JOIN experiments e ON e.id=l.experiment_id
+                          LEFT JOIN products p ON p.id=e.product_id
+                          ORDER BY l.id""")
+    series: dict[str, list[dict]] = {}
+    for r in rows:
+        r = {**r, "platform": r.get("platform") or r.get("product_platform")}
+        series.setdefault(_identity(r), []).append(r)
+    return series
+
+
+def period_flows(conn, since: str | None, until: str | None = None) -> dict:
+    """ACCRUAL + CASH flows for a window, from state-before vs state-after.
+
+    For every commission we replay its history and only count the CHANGE that
+    happened inside the window, so confirmed(month 1) -> paid(month 2) adds 0
+    revenue in month 2 while cash increases by the paid amount.
+    """
+    since = since or "1970-01-01T00:00:00+00:00"
+    until = until or "9999-12-31T23:59:59+00:00"
+    s_dt, u_dt = parse_ts(since), parse_ts(until)
+    accrual = {"new_confirmed": 0.0, "adjustments": 0.0, "reductions": 0.0, "net": 0.0,
+               "unreconciled_new_confirmed": 0.0, "unreconciled_reductions": 0.0}
+    cash = {"received": 0.0, "refunded": 0.0, "net": 0.0, "unreconciled_received": 0.0}
+    changed = 0
+    for ident, history in _ledger_series(conn).items():
+        prev_rec = 0.0
+        prev_state = None
+        for r in history:
+            if r.get("superseded_by"):
+                continue
+            if prev_state is None and not r.get("commission_id"):
+                prev_rec = 0.0
+            state = str(r.get("state", "")).lower()
+            amount = _nonneg(r.get("amount"))
+            rec = _recognized(state, amount)
+            ts = parse_ts(r.get("recorded_at"))
+            in_window = bool(ts and s_dt <= ts < u_dt)
+            anonymous = not r.get("commission_id")
+            if in_window:
+                delta = rec - prev_rec
+                if abs(delta) > 1e-9:
+                    changed += 1
+                    # Unreconciled money is reported separately, never as
+                    # verified accrual (Directive 016 split, kept in 017).
+                    if anonymous:
+                        key = "unreconciled_new_confirmed" if delta > 0 else "unreconciled_reductions"
+                        accrual[key] += abs(delta)
+                    elif prev_state is None:
+                        if delta > 0:
+                            accrual["new_confirmed"] += delta
+                        else:
+                            accrual["reductions"] += -delta
+                    elif delta > 0:
+                        accrual["adjustments"] += delta
+                    else:
+                        accrual["reductions"] += -delta
+                if state == "paid" and prev_state not in PAID:
+                    if anonymous:
+                        cash["unreconciled_received"] += amount
+                    else:
+                        cash["received"] += amount
+                elif state in ("refunded", "cancelled") and prev_state in PAID:
+                    if not anonymous:
+                        cash["refunded"] += amount
+            prev_rec, prev_state = rec, state
+    accrual["net"] = round(accrual["new_confirmed"] + accrual["adjustments"] - accrual["reductions"], 2)
+    for k in ("new_confirmed", "adjustments", "reductions",
+              "unreconciled_new_confirmed", "unreconciled_reductions"):
+        accrual[k] = round(accrual[k], 2)
+    cash["net"] = round(cash["received"] - cash["refunded"], 2)
+    for k in ("received", "refunded", "unreconciled_received"):
+        cash[k] = round(cash[k], 2)
+    return {"accrual": accrual, "cash": cash, "changed_transactions": changed,
+            "window": {"since": since, "until": until}}
+
+
+# --------------------------------------------------------------------------
+# costs - single event source
+# --------------------------------------------------------------------------
+def cost_events(conn, since: str | None = None, until: str | None = None,
+                product_id: int | None = None, campaign_id: int | None = None) -> list[dict]:
+    sql = "SELECT * FROM cost_entries WHERE 1=1"
     params: list = []
     if since:
-        sql += " AND started_at>=?"
+        sql += " AND recorded_at>=?"
         params.append(since)
     if until:
-        sql += " AND started_at<?"
+        sql += " AND recorded_at<?"
         params.append(until)
-    minutes = _row(conn, sql, params).get("m") or 0
-    return round(float(minutes) / 60.0, 4)
+    if product_id is not None:
+        sql += " AND product_id=?"
+        params.append(product_id)
+    if campaign_id is not None:
+        sql += " AND campaign_id=?"
+        params.append(campaign_id)
+    return _rows(conn, sql + " ORDER BY recorded_at, id", params)
 
 
-def product_finance(conn, product_id: int) -> dict:
-    """Full financial picture for one product, computed in code."""
-    ledger = _rows(conn, "SELECT * FROM commission_ledger WHERE experiment_id IN "
-                         "(SELECT id FROM experiments WHERE product_id=?) ORDER BY id", (product_id,))
-    totals = commission_totals(ledger)
-
-    manual = _rows(conn, "SELECT bucket, amount FROM cost_entries WHERE product_id=? ORDER BY id", (product_id,))
-    cost_map: dict[str, float] = {}
-    for row in manual:
-        cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
-
-    # content_performance rows are SNAPSHOTS of one video's current state:
-    # for each content item only its LATEST row counts (never SUM of history,
-    # which would double-count re-entered cumulative numbers).
-    video = _rows(conn, """SELECT COALESCE(SUM(p.cost_gemini),0) g,
-                                  COALESCE(SUM(p.cost_production),0) p, COALESCE(SUM(p.orders),0) o,
-                                  COALESCE(SUM(p.clicks),0) c, COALESCE(SUM(p.commission),0) comm,
-                                  COALESCE(SUM(p.hours_spent),0) h
-                           FROM content_performance p
-                           JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                 GROUP BY content_item_id) latest ON p.id = latest.mid
-                           WHERE p.content_item_id IN
-                           (SELECT id FROM content_items WHERE product_id=?)""", (product_id,))[0]
-    # Per-video costs are their own rows: add them into their buckets.
-    cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
-    cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
-    ct = cost_totals(cost_map)
-
-    m = metrics(clicks=int(video["c"]), orders=int(video["o"]),
-                commission_confirmed=totals["net_confirmed"],
-                commission_pending=totals["forecast_total"], spend=0.0,
-                hours=float(video["h"]), costs=cost_map)
-    return {
-        "commission": totals,
-        "costs": ct,
-        "metrics": m,
-        "profit_before_tax": m["profit"],
-        "warnings": _warnings(totals),
-    }
+def _cost_map(events: list[dict]) -> dict:
+    m: dict[str, float] = {}
+    for e in events:
+        bucket = e.get("bucket") or "other"
+        m[bucket] = m.get(bucket, 0.0) + _nonneg(e.get("amount"))
+    return m
 
 
 def _warnings(totals: dict) -> list[str]:
@@ -97,127 +268,167 @@ def _warnings(totals: dict) -> list[str]:
     return out
 
 
-def portfolio_finance(conn, since: str | None = None, until: str | None = None) -> dict:
-    """Totals across all products (for dashboard / action center).
+# --------------------------------------------------------------------------
+# public API
+# --------------------------------------------------------------------------
+def product_finance(conn, product_id: int) -> dict:
+    """Full financial picture for one product (all history, all cost events)."""
+    ledger = _rows(conn, """SELECT l.*, p.platform AS product_platform
+                            FROM commission_ledger l
+                            JOIN experiments e ON e.id=l.experiment_id
+                            JOIN products p ON p.id=e.product_id
+                            WHERE e.product_id=? ORDER BY l.id""", (product_id,))
+    latest: dict[str, dict] = {}
+    anon: list[dict] = []
+    for r in ledger:
+        r = {**r, "platform": r.get("product_platform")}
+        if r.get("superseded_by"):
+            continue
+        if r.get("commission_id"):
+            latest[_identity(r)] = r
+        else:
+            anon.append(r)
+    totals = commission_totals(list(latest.values()) + anon)
 
-    since/until (ISO timestamps) scope BOTH sides to the same window: ledger
-    rows and cost rows recorded inside it, and DATED work sessions. Nothing is
-    estimated; legacy undated hours are never attributed to a window.
-    """
-    conds, params = [], []
-    if since:
-        conds.append("recorded_at>=?")
-        params.append(since)
-    if until:
-        conds.append("recorded_at<?")
-        params.append(until)
-    where = (" WHERE " + " AND ".join(conds)) if conds else ""
-    all_ledger = _rows(conn, f"SELECT * FROM commission_ledger{where} ORDER BY id", tuple(params))
-    totals = commission_totals(all_ledger)
-    manual = _rows(conn, f"SELECT bucket, amount FROM cost_entries{where}", tuple(params))
-    cost_map: dict[str, float] = {}
-    for row in manual:
-        cost_map[row["bucket"]] = cost_map.get(row["bucket"], 0.0) + float(row["amount"] or 0)
-    vconds = ([f"p.{c}" for c in conds]) if conds else []
-    vwhere = (" WHERE " + " AND ".join(vconds)) if vconds else ""
-    video = _row(conn, f"""SELECT COALESCE(SUM(p.cost_gemini),0) g,
-                                  COALESCE(SUM(p.cost_production),0) p
-                           FROM content_performance p
-                           JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                 GROUP BY content_item_id) latest ON p.id = latest.mid
-                           {vwhere}""", tuple(params))
-    cost_map["gemini"] = cost_map.get("gemini", 0.0) + float(video["g"])
-    cost_map["content_production"] = cost_map.get("content_production", 0.0) + float(video["p"])
+    events = cost_events(conn, product_id=product_id)
+    cost_map = _cost_map(events)
     ct = cost_totals(cost_map)
-    profit = round(totals["net_confirmed"] - ct["total"], 2)
-    hours = hours_in_period(conn, since, until)
+
+    perf = _row(conn, """SELECT COALESCE(SUM(p.clicks),0) c, COALESCE(SUM(p.orders),0) o
+                         FROM content_performance p
+                         JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                               GROUP BY content_item_id) latest ON p.id=latest.mid
+                         WHERE p.content_item_id IN
+                         (SELECT id FROM content_items WHERE product_id=?)""", (product_id,))
+    m = metrics(clicks=perf.get("c") or 0, orders=perf.get("o") or 0,
+                commission_confirmed=totals["net_confirmed"], spend=0.0,
+                hours=0.0, costs=cost_map)
+    m["profit_per_hour"] = None  # product-level hours need explicit sessions
     return {
         "commission": totals,
         "costs": ct,
-        "profit_before_tax": profit,
-        "hours_logged": hours,
-        "hours_source": "work_sessions",
-        "profit_per_hour": round(profit / hours, 2) if hours else None,
+        "cost_events_count": len(events),
+        "metrics": m,
+        "profit_before_tax": m["profit"],
+        "undated_hours": undated_hours(conn),
         "warnings": _warnings(totals),
     }
 
 
-def period_start(period: str) -> str | None:
-    """ISO start (Asia/Ho_Chi_Minh) for day/week/month/all. None means all time."""
-    from datetime import datetime, timedelta, timezone
-    now = datetime.now(timezone(timedelta(hours=7)))
-    if period == "day":
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    elif period == "week":
-        start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    elif period == "month":
-        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    else:
-        return None
-    return start.strftime("%Y-%m-%dT%H:%M:%S")
+def portfolio_finance(conn, since: str | None = None, until: str | None = None,
+                      include_position: bool = True) -> dict:
+    """Portfolio view for one window.
+
+    - `commission` = CURRENT POSITION (all history, latest state per identity).
+    - `flows`      = accrual + cash changes INSIDE the window.
+    - `costs`      = cost events recorded inside the window.
+    - `profit_before_tax` uses ACCRUAL revenue inside the window minus costs
+      inside the window, so "lợi nhuận kỳ này" never counts last month's money.
+    """
+    position = commission_position(conn)
+    flows = period_flows(conn, since, until)
+    events = cost_events(conn, since, until)
+    cost_map = _cost_map(events)
+    ct = cost_totals(cost_map)
+    accrual_revenue = flows["accrual"]["net"]
+    profit = round(accrual_revenue - ct["total"], 2)
+    hours = hours_in_period(conn, since, until)
+    out = {
+        "commission": {k: v for k, v in position.items() if k != "_state_map"},
+        "unreconciled": {"accrual": flows["accrual"]["unreconciled_new_confirmed"]
+                         - flows["accrual"]["unreconciled_reductions"],
+                         "cash": flows["cash"]["unreconciled_received"],
+                         "note": "Tiền chưa có commission_id: hiển thị riêng, không tính vào doanh thu xác minh."},
+        "flows": flows,
+        "costs": ct,
+        "cost_events_count": len(events),
+        "accrual_revenue": accrual_revenue,
+        "cash_received": flows["cash"]["received"],
+        "profit_before_tax": profit,
+        "hours_logged": hours,
+        "hours_source": "work_sessions",
+        "undated_hours": undated_hours(conn),
+        "profit_per_hour": round(profit / hours, 2) if hours else None,
+        "warnings": _warnings(position),
+        "window": {"since": since, "until": until},
+    }
+    if include_position:
+        out["position"] = {
+            "verified": position["verified_confirmed"],
+            "pending": position["forecast_total"],
+            "unreconciled": position["unreconciled_amount"],
+        }
+    return out
 
 
-def period_bounds(period: str) -> tuple[str | None, str | None]:
-    """(since, until) for a named period or 'YYYY-MM-DD..YYYY-MM-DD' custom range."""
-    from datetime import datetime, timedelta, timezone
-    tz = timezone(timedelta(hours=7))
-    if period and ".." in period:
-        a, b = period.split("..", 1)
-        try:
-            start = datetime.strptime(a, "%Y-%m-%d").replace(tzinfo=tz)
-            end = datetime.strptime(b, "%Y-%m-%d").replace(tzinfo=tz) + timedelta(days=1)
-            return start.strftime("%Y-%m-%dT%H:%M:%S"), end.strftime("%Y-%m-%dT%H:%M:%S")
-        except ValueError:
-            return None, None
-    since = period_start(period)
-    return since, None
+def campaign_finance(conn, since: str | None = None, until: str | None = None) -> dict:
+    """Campaign attribution with guaranteed portfolio reconciliation.
 
-
-def campaign_finance(conn) -> dict:
-    """Money attributed to campaigns ONLY - never the whole product again.
-
-    A ledger row belongs to a campaign when its experiment belongs to that
-    campaign or the row itself carries campaign_id. Cost entries belong by
-    cost_entries.campaign_id. Anything not attributed is reported once in
-    'unallocated' (both sides); it is never copied into each campaign.
+    Revenue/costs attach to a campaign ONLY with evidence (ledger campaign_id
+    or experiment.campaign_id; cost_entries.campaign_id). Everything else is
+    reported once under `unallocated`. The sum of campaign rows + unallocated
+    EQUALS the portfolio totals for the same window.
     """
     camps = _rows(conn, "SELECT id, name, status, product_id, affiliate_link_id FROM campaigns ORDER BY id")
     exp_campaign = {r["id"]: r["campaign_id"] for r in
                     _rows(conn, "SELECT id, campaign_id FROM experiments")}
-    campaign_exps: dict = {}
-    for exp_id, camp_id in exp_campaign.items():
-        if camp_id is not None:
-            campaign_exps.setdefault(camp_id, set()).add(exp_id)
-    ledger = _rows(conn, "SELECT * FROM commission_ledger ORDER BY id")
-    cost_rows = _rows(conn, "SELECT campaign_id, amount FROM cost_entries")
+    series = _ledger_series(conn)
+    s_dt, u_dt = parse_ts(since or "1970-01-01T00:00:00+00:00"), parse_ts(until or "9999-12-31T23:59:59+00:00")
 
-    allocated_ledger: dict = {}
-    unallocated_ledger = []
-    for row in ledger:
-        camp = row.get("campaign_id")
-        if camp is None and row.get("experiment_id") in exp_campaign:
-            camp = exp_campaign[row["experiment_id"]]
+    def row_campaign(r: dict):
+        camp = r.get("campaign_id")
+        if camp is None and r.get("experiment_id") in exp_campaign:
+            camp = exp_campaign[r["experiment_id"]]
+        return camp
+
+    # Accrual delta per campaign, replaying each identity once.
+    rev_by_camp: dict = {}
+    rev_unallocated = 0.0
+    for ident, history in series.items():
+        prev_rec = 0.0
+        prev_state = None
+        for r in history:
+            if r.get("superseded_by"):
+                continue
+            state = str(r.get("state", "")).lower()
+            rec = _recognized(state, _nonneg(r.get("amount")))
+            ts = parse_ts(r.get("recorded_at"))
+            if ts and s_dt <= ts < u_dt:
+                delta = rec - prev_rec
+                if abs(delta) > 1e-9:
+                    camp = row_campaign(r)
+                    if camp is None:
+                        rev_unallocated += delta
+                    else:
+                        rev_by_camp[camp] = rev_by_camp.get(camp, 0.0) + delta
+            prev_rec, prev_state = rec, state
+
+    events = cost_events(conn, since, until)
+    cost_by_camp: dict = {}
+    cost_unallocated = 0.0
+    for e in events:
+        camp = e.get("campaign_id")
         if camp is None:
-            unallocated_ledger.append(row)
+            cost_unallocated += _nonneg(e.get("amount"))
         else:
-            allocated_ledger.setdefault(camp, []).append(row)
+            cost_by_camp[camp] = cost_by_camp.get(camp, 0.0) + _nonneg(e.get("amount"))
 
-    out = {"campaigns": [], "unallocated": {}}
-    total_cost = 0.0
-    allocated_cost = 0.0
+    out = {"campaigns": [], "window": {"since": since, "until": until}}
     for camp in camps:
-        t = commission_totals(allocated_ledger.get(camp["id"], []))
-        costs = round(sum(float(r["amount"] or 0) for r in cost_rows if r["campaign_id"] == camp["id"]), 2)
-        total_cost += costs
-        allocated_cost += costs
-        out["campaigns"].append({**camp, "commission": t, "costs": costs,
-                                 "profit_before_tax": round(t["net_confirmed"] - costs, 2)})
-    un_cost = round(sum(float(r["amount"] or 0) for r in cost_rows if r["campaign_id"] is None), 2)
-    total_cost += un_cost
-    ut = commission_totals(unallocated_ledger)
-    out["unallocated"] = {"commission": ut, "costs": un_cost,
-                          "profit_before_tax": round(ut["net_confirmed"] - un_cost, 2)}
-    out["totals"] = {"allocated_costs": round(allocated_cost, 2), "costs": round(total_cost, 2)}
+        rev = round(rev_by_camp.get(camp["id"], 0.0), 2)
+        cost = round(cost_by_camp.get(camp["id"], 0.0), 2)
+        out["campaigns"].append({**camp, "accrual_revenue": rev, "costs": cost,
+                                 "profit_before_tax": round(rev - cost, 2)})
+    rev_unallocated = round(rev_unallocated, 2)
+    cost_unallocated = round(cost_unallocated, 2)
+    out["unallocated"] = {"accrual_revenue": rev_unallocated, "costs": cost_unallocated,
+                          "profit_before_tax": round(rev_unallocated - cost_unallocated, 2)}
+    out["totals"] = {
+        "accrual_revenue": round(sum(c["accrual_revenue"] for c in out["campaigns"]) + rev_unallocated, 2),
+        "costs": round(sum(c["costs"] for c in out["campaigns"]) + cost_unallocated, 2),
+        "profit_before_tax": round(sum(c["profit_before_tax"] for c in out["campaigns"])
+                                   + out["unallocated"]["profit_before_tax"], 2),
+    }
     return out
 
 
@@ -240,9 +451,8 @@ def finance_facts(conn, product_id: int) -> dict:
     }
 
 
-def _finite(x) -> float:
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return 0.0
-    return v if math.isfinite(v) else 0.0
+__all__ = [
+    "campaign_finance", "commission_position", "cost_events", "finance_facts",
+    "hours_in_period", "iso", "now_dt", "period_flows", "portfolio_finance",
+    "product_finance", "resolve_period", "undated_hours",
+]

@@ -1,9 +1,11 @@
 """Launch the AFFtool local server on 127.0.0.1 and open the browser.
 
-- Refuses to start a second server on the same port.
-- Waits for /api/health before opening the browser.
-- Logs to logs/afftool.log; Ctrl+C (or stop_afftool.bat) stops it cleanly.
+- Verifies /api/health identity (app + version) before opening the browser,
+  so a foreign process on the port is never mistaken for AFFtool.
+- Writes logs/afftool.pid so stop_afftool.bat stops ONLY this process.
+- Refuses a second instance when the PID file shows a live AFFtool.
 """
+import json
 import os
 import socket
 import sys
@@ -16,6 +18,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 HOST, PORT = "127.0.0.1", int(os.environ.get("AFFTOOL_PORT", "5000"))
+PID_FILE = os.path.join(ROOT, "logs", "afftool.pid")
+HEALTH_URL = f"http://{HOST}:{PORT}/api/health"
 
 
 def port_in_use() -> bool:
@@ -24,32 +28,85 @@ def port_in_use() -> bool:
         return s.connect_ex((HOST, PORT)) == 0
 
 
+def fetch_health(timeout=1):
+    with urllib.request.urlopen(HEALTH_URL, timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8", "replace"))
+
+
+def is_afftool(timeout=1) -> bool:
+    try:
+        status, data = fetch_health(timeout)
+        return status == 200 and isinstance(data, dict) and "database" in data and "runtime" in data
+    except Exception:
+        return False
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def existing_pid():
+    try:
+        with open(PID_FILE, encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def write_pid():
+    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+    with open(PID_FILE, "w", encoding="ascii") as fh:
+        fh.write(str(os.getpid()))
+
+
+def remove_pid():
+    try:
+        os.remove(PID_FILE)
+    except OSError:
+        pass
+
+
 def wait_health(timeout=20) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/health", timeout=1) as r:
-                if r.status == 200:
-                    return True
-        except OSError:
-            time.sleep(0.3)
+        if is_afftool(1):
+            return True
+        time.sleep(0.3)
     return False
 
 
 def main() -> int:
-    if port_in_use():
-        print(f"Cổng {PORT} đang được dùng - AFFtool có thể đã chạy. Mở http://{HOST}:{PORT}")
+    pid = existing_pid()
+    if pid and pid_alive(pid) and is_afftool(1):
+        print(f"AFFtool đã chạy (PID {pid}). Mở http://{HOST}:{PORT}")
         webbrowser.open(f"http://{HOST}:{PORT}")
         return 0
+    if port_in_use() and is_afftool(1):
+        print(f"Cổng {PORT} đang phục vụ AFFtool. Mở http://{HOST}:{PORT}")
+        webbrowser.open(f"http://{HOST}:{PORT}")
+        return 0
+    if port_in_use():
+        print(f"ERROR: cổng {PORT} bị chiếm bởi tiến trình khác (không phải AFFtool). Không mở trình duyệt nhầm; hãy dừng tiến trình đó hoặc đổi AFFTOOL_PORT.")
+        return 1
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
-    from app import create_app
-
-    app = create_app()
-    threading.Thread(target=lambda: (wait_health() and webbrowser.open(f"http://{HOST}:{PORT}")),
-                     daemon=True).start()
-    print(f"AFFtool đang chạy tại http://{HOST}:{PORT}  (Ctrl+C để dừng)")
-    app.run(host=HOST, port=PORT, debug=False, use_reloader=False)
+    write_pid()
+    try:
+        from app import create_app
+        app = create_app()
+        threading.Thread(target=lambda: (wait_health() and webbrowser.open(f"http://{HOST}:{PORT}")),
+                         daemon=True).start()
+        print(f"AFFtool đang chạy tại http://{HOST}:{PORT} (PID {os.getpid()}); Ctrl+C để dừng")
+        app.run(host=HOST, port=PORT, debug=False, use_reloader=False)
+    finally:
+        if existing_pid() == os.getpid():
+            remove_pid()
     return 0
 
 

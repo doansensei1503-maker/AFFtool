@@ -210,15 +210,19 @@ async function updateConnectionStatus() {
 }
 
 async function pairToken() {
-  setText("#s-out", "Đang lấy token…");
-  const res = await send({ type: "API", path: "/api/extension/pair", opts: { method: "POST" } });
-  if (res.ok && res.data.token) {
-    $("#s-token").value = res.data.token;
-    await saveSettings();
+  const code = ($("#s-pair-code")?.value || "").trim();
+  if (!code) { setText("#s-out", "Nhập mã ghép nối 6 số từ AFFtool Settings trước (hạn 5 phút)."); return; }
+  setText("#s-out", "Đang ghép nối…");
+  const res = await send({ type: "PAIR", pairing_code: code });
+  if (res.ok && res.data?.token) {
+    const apiBase = $("#s-api")?.value.trim() || "http://127.0.0.1:5000";
+    if ($("#s-token")) $("#s-token").value = res.data.token;
+    await chrome.storage.local.set({ apiBase, token: res.data.token });
     setText("#s-out", "Đã ghép nối với AFFtool.");
   } else {
-    setText("#s-out", `Không lấy được token (${res.status}). Mở AFFtool rồi thử lại.`);
+    setText("#s-out", `Ghép nối thất bại (${res.status}): ${res.data?.error || "kiểm tra mã/hạn 5 phút"}`);
   }
+  updateConnectionStatus();
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

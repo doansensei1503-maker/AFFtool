@@ -38,7 +38,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-__version__ = "0.7.0"
+class _HealthProbeRollback(Exception):
+    """Raised inside health()'s write probe to roll the transaction back."""
+    pass
+
+
+__version__ = "0.8.0"
+
+# Analysis thresholds are CONFIG, not hidden magic numbers (Directive 017 §7.3).
+GOOD_VIDEO_MIN_VIEWS = int(os.environ.get("AFFTOOL_GOOD_VIDEO_VIEWS", "1000"))
+MIN_SAMPLE_ORDERS = int(os.environ.get("AFFTOOL_MIN_SAMPLE_ORDERS", "10"))
 
 
 def create_app(config: dict | None = None) -> Flask:
@@ -136,7 +145,7 @@ def create_app(config: dict | None = None) -> Flask:
                 if origin and origin.startswith("chrome-extension://"):
                     token = request.headers.get("X-Extension-Token", "")
                     expected = app.config["EXTENSION_TOKEN"]
-                    if request.path != "/api/extension/pair" and \
+                    if request.path not in ("/api/extension/pair", "/api/extension/pair-code") and \
                             not (expected and secrets.compare_digest(token, expected)):
                         return jsonify(error="unauthorized"), 401
         return None
@@ -159,9 +168,15 @@ def create_app(config: dict | None = None) -> Flask:
         db_ok, db_writable = True, True
         try:
             c.execute("SELECT 1").fetchone()
-            c.execute("CREATE TEMP TABLE IF NOT EXISTS _health_probe (x INTEGER)")
-            c.execute("INSERT INTO _health_probe VALUES (1)")
-            c.execute("DROP TABLE _health_probe")
+            # REAL main-DB write probe with rollback (no temp tables):
+            # a read-only file must be reported, not hidden.
+            with c:
+                c.execute("INSERT INTO settings (key, value, updated_at) VALUES ('_health_probe','1',?) "
+                          "ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at", (_now(),))
+                c.execute("DELETE FROM settings WHERE key='_health_probe'")
+                raise _HealthProbeRollback()
+        except _HealthProbeRollback:
+            pass
         except Exception:  # noqa: BLE001
             db_ok, db_writable = False, False
         manager = app.config["AI_MANAGER"]
@@ -358,6 +373,47 @@ def create_app(config: dict | None = None) -> Flask:
                                    WHERE ok=0 ORDER BY id DESC LIMIT 50""")
         return jsonify(rows)
 
+    def ai_status_dict() -> dict:
+        """Single AI state machine - used by every endpoint (Directive 017 §8.1).
+
+        `live_usable` is TRUE only for a NON-MOCK provider that was verified.
+        The existence of a mock provider never counts as "AI works".
+        """
+        manager = app.config["AI_MANAGER"]
+        health = manager.health()
+        providers = health.get("providers") or []
+        real = [p for p in providers if p.get("provider") != "mock"]
+        key_configured = ai_secrets.has_api_key(secret_path())
+        last_ok = get_setting("ai_last_check_ok", "") == "1"
+        last_check = get_setting("ai_last_check", "")
+        err_class = get_setting("ai_last_check_error_class", "")
+        active = bool(key_configured and ai_settings().get("default_provider") == "genzshop")
+        if not key_configured and not real:
+            state = "NOT_CONFIGURED"
+        elif not real:
+            state = "MOCK_ONLY"
+        elif active and last_ok:
+            state = "VERIFIED"
+        elif err_class == "auth":
+            state = "AUTH_ERROR"
+        elif err_class == "rate_limit":
+            state = "RATE_LIMITED"
+        elif err_class == "not_found":
+            state = "MODEL_ERROR"
+        elif err_class == "server":
+            state = "GATEWAY_ERROR"
+        elif err_class == "timeout":
+            state = "TIMEOUT"
+        elif last_check and not last_ok:
+            state = "LAST_CHECK_FAILED"
+        else:
+            state = "CONFIGURED_NOT_VERIFIED"
+        return {"status": state, "live_usable": state == "VERIFIED",
+                "mock_only": not real, "key_configured": key_configured,
+                "active_provider": ai_settings().get("default_provider") or "",
+                "providers": [p.get("provider") for p in providers],
+                "last_check": last_check, "last_error": get_setting("ai_last_check_error", "")}
+
     @app.get("/api/ai/status")
     def ai_status():
         manager = app.config["AI_MANAGER"]
@@ -369,24 +425,10 @@ def create_app(config: dict | None = None) -> Flask:
                                    and status["settings"].get("default_provider") == "genzshop")
         status["last_check"] = get_setting("ai_last_check", "")
         status["last_check_ok"] = get_setting("ai_last_check_ok", "") == "1"
-        # Explicit connection state machine (Directive 008).
-        if not status["key_configured"]:
-            state = "NOT_CONFIGURED"
-        elif status["ai_active"] and status["last_check_ok"]:
-            state = "VERIFIED"
-        elif status["ai_active"]:
-            state = "CONFIGURED"
-        elif get_setting("ai_last_check_error_class", "") == "auth":
-            state = "AUTH_ERROR"
-        elif get_setting("ai_last_check_error_class", "") == "rate_limit":
-            state = "RATE_LIMITED"
-        elif get_setting("ai_last_check_error_class", "") == "not_found":
-            state = "MODEL_ERROR"
-        elif get_setting("ai_last_check_error_class", "") == "server":
-            state = "GATEWAY_ERROR"
-        else:
-            state = "CONFIGURED"
-        status["state"] = state
+        machine = ai_status_dict()
+        status["state"] = machine["status"]
+        status["live_usable"] = machine["live_usable"]
+        status["mock_only"] = machine["mock_only"]
         status["last_error"] = get_setting("ai_last_check_error", "")
         return jsonify(status)
 
@@ -582,9 +624,13 @@ def create_app(config: dict | None = None) -> Flask:
     # ---------- Dashboard ----------
     @app.get("/api/dashboard")
     def dashboard():
-        from app.finance import period_bounds, portfolio_finance
+        from app.finance import portfolio_finance
+        from app.timeutil import resolve_period
         period = request.args.get("period", "all")
-        since, until = period_bounds(period)
+        try:
+            since, until = resolve_period(period)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         c = conn()
         total = db.query(c, "SELECT COUNT(*) AS n FROM products")[0]["n"]
         by_platform = db.query(c, "SELECT COALESCE(platform,'?') AS platform, COUNT(*) AS n FROM products GROUP BY platform")
@@ -601,7 +647,7 @@ def create_app(config: dict | None = None) -> Flask:
         views_by_item = db.query(c, """SELECT p.content_item_id, p.views FROM content_performance p
                                        JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
                                              GROUP BY content_item_id) latest ON p.id = latest.mid""")
-        good = [r for r in views_by_item if (r["views"] or 0) >= 1000]
+        good = [r for r in views_by_item if (r["views"] or 0) >= GOOD_VIDEO_MIN_VIEWS]
         return jsonify(period=period, since=since, until=until, products=total, by_platform=by_platform,
                        data_status={r["s"]: r["n"] for r in st},
                        content_status={r["status"]: r["n"] for r in content_st},
@@ -620,13 +666,18 @@ def create_app(config: dict | None = None) -> Flask:
                                 "unreconciled_commission": fin["commission"]["unreconciled_amount"],
                                 "unreconciled_rows": fin["commission"]["missing_id_rows"],
                                 "costs_total": fin["costs"]["total"],
+                                "accrual_revenue": fin["accrual_revenue"],
+                                "cash_received": fin["cash_received"],
                                 "profit_before_tax": fin["profit_before_tax"],
                                 "hours_logged": fin["hours_logged"],
+                                "undated_hours": fin["undated_hours"],
                                 "profit_per_hour": fin["profit_per_hour"],
+                                "flows": fin["flows"],
                                 "warnings": fin["warnings"]})
 
-    # ---------- extension pairing ----------
+    # ---------- extension pairing (one-time code, user consent) ----------
     PAIR_KEY = "extension_pairing_token"
+    PAIR_CODE_TTL_SECONDS = 300
 
     def _pairing_token() -> str:
         """Persisted pairing secret: survives restarts, readable only locally.
@@ -643,13 +694,59 @@ def create_app(config: dict | None = None) -> Flask:
         app.config["EXTENSION_TOKEN"] = tok
         return tok
 
+    def _hash_pair_code(code: str) -> str:
+        import hashlib
+        return hashlib.sha256(code.encode()).hexdigest()
+
+    @app.post("/api/extension/pair-code")
+    def create_pair_code():
+        """Generate a short-lived ONE-TIME pairing code (shown in Settings).
+
+        The plaintext code is returned ONCE to the local browser UI; only its
+        SHA-256 hash is stored. The extension (a different origin) can never
+        obtain the secret token without the user pasting this code.
+        """
+        import secrets as _secrets
+        from datetime import timedelta
+        code = f"{_secrets.randbelow(1_000_000):06d}"
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=PAIR_CODE_TTL_SECONDS)
+        c = conn()
+        with c:
+            c.execute("DELETE FROM extension_pairing_codes WHERE used_at IS NOT NULL OR expires_at < ?",
+                      (now.isoformat(timespec="seconds"),))
+            c.execute("""INSERT INTO extension_pairing_codes (code_hash, created_at, expires_at, origin)
+                         VALUES (?,?,?,?)""",
+                      (_hash_pair_code(code), now.isoformat(timespec="seconds"),
+                       expires.isoformat(timespec="seconds"), "settings-ui"))
+        return jsonify(pairing_code=code, expires_in_seconds=PAIR_CODE_TTL_SECONDS), 201
+
     @app.post("/api/extension/pair")
     def pair_extension():
-        # Pairing is only allowed from the extension's own origin.
+        # Exchange a one-time pairing code (issued in Settings) for the token.
+        # The extension origin alone is NOT proof of user consent.
         origin = request.headers.get("Origin", "")
         if not origin.startswith("chrome-extension://"):
             return jsonify(error="pairing allowed only from chrome extension"), 403
-        return jsonify(token=_pairing_token())
+        data = request.get_json(silent=True) or {}
+        code = str(data.get("pairing_code") or data.get("code") or "").strip()
+        if not code:
+            return jsonify(error="pairing_code required – tạo mã trong AFFtool Settings trước"), 400
+        if len(code) > 32:
+            return jsonify(error="pairing_code không hợp lệ"), 400
+        now_iso = _now()
+        c = conn()
+        with c:
+            row = c.execute("SELECT * FROM extension_pairing_codes WHERE code_hash=? AND used_at IS NULL",
+                            (_hash_pair_code(code),)).fetchone()
+            if not row:
+                return jsonify(error="mã ghép nối không đúng hoặc đã dùng"), 401
+            row = dict(row)
+            if row["expires_at"] < now_iso:
+                return jsonify(error="mã ghép nối đã hết hạn – tạo mã mới trong Settings"), 401
+            c.execute("UPDATE extension_pairing_codes SET used_at=?, origin=? WHERE code_hash=?",
+                      (now_iso, origin, _hash_pair_code(code)))
+        return jsonify(token=_pairing_token(), extension_id=origin.split("://", 1)[-1])
 
     @app.get("/api/extension/pairing-status")
     def pairing_status():
@@ -1216,48 +1313,100 @@ def create_app(config: dict | None = None) -> Flask:
                        total=len(rows), unscheduled=unscheduled)
 
     # ---------- Performance & profit ----------
+    def _record_video_costs_once(c, item: dict, sent: dict) -> list[str]:
+        """Turn a snapshot's cost fields into ONE cost event each (idempotent).
+
+        Runs inside the caller's transaction. The FIRST entry creates the
+        event; a later CORRECTION updates that same event's amount while
+        keeping its original incurrence timestamp - so updating views on an
+        old video never moves its production cost into another month.
+        """
+        import json as _json
+        created = []
+        for bucket, field in (("gemini", "cost_gemini"), ("content_production", "cost_production")):
+            amount = sent.get(field)
+            if amount is None or float(amount) <= 0:
+                continue
+            external = f"video-cost:{bucket}:{item['id']}"
+            exists = c.execute("SELECT * FROM cost_entries WHERE external_id=?", (external,)).fetchone()
+            if exists:
+                if abs(float(exists["amount"] or 0) - float(amount)) > 1e-9:
+                    before = dict(exists)
+                    c.execute("UPDATE cost_entries SET amount=? WHERE id=?", (float(amount), exists["id"]))
+                    after = dict(c.execute("SELECT * FROM cost_entries WHERE id=?", (exists["id"],)).fetchone())
+                    c.execute("""INSERT INTO cost_audit (cost_id, action, before_json, after_json, recorded_at)
+                                 VALUES (?,?,?,?,?)""",
+                              (exists["id"], "update", _json.dumps(before), _json.dumps(after), _now()))
+                continue
+            now = _now()
+            c.execute("""INSERT INTO cost_entries (product_id, campaign_id, content_item_id, bucket,
+                           amount, recorded_at, incurred_at, currency, source, external_id, status, note)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (item.get("product_id"), item.get("campaign_id"), item["id"], bucket,
+                       float(amount), now, now, "VND", "video", external, "confirmed",
+                       "chi phí video (ghi nhận một lần khi nhập số liệu)"))
+            created.append(bucket)
+        return created
+
     @app.post("/api/content-items/<int:cid>/performance")
     def add_performance(cid):
-        """New snapshot row. Fields NOT sent inherit the latest snapshot;
-        an explicit 0 is stored as 0; null/"" means 'unknown' and inherits
-        too (we never turn missing data into a real 0)."""
+        """New MEASUREMENT snapshot. Fields NOT sent inherit the latest snapshot;
+        an explicit 0 is stored as 0; null/"" means 'unknown' and inherits too.
+
+        Directive 017: snapshots are measurements, not cost rows. Cost fields
+        (cost_gemini / cost_production) on a snapshot become exactly ONE cost
+        event for the content item, created when the number is first entered -
+        later snapshots updating views never move that cost to another month.
+        The legacy `cost_muse` field is REJECTED (HTTP 400).
+        """
         data = request.get_json(silent=True) or {}
+        if "cost_muse" in data:
+            return jsonify(error="cost_muse đã bị loại bỏ (Directive 014). Dùng cost_production."), 400
         from app.validation import InvalidNumber, parse_count, parse_money
-        # cost_muse is a LEGACY column (Directive 014): its historical values
-        # were migrated into cost_production. It is no longer a business bucket.
-        money = {"commission", "cost_gemini", "cost_muse", "cost_production"}
+        money = {"commission", "cost_gemini", "cost_production"}
         counts = {"views", "impressions", "likes", "comments", "shares", "saves", "clicks",
                   "orders", "confirmed_orders", "cancelled_orders"}
         cols = ("views impressions avg_watch_time completion_rate likes comments shares saves "
                 "clicks orders confirmed_orders cancelled_orders commission cost_gemini cost_muse "
                 "cost_production hours_spent").split()
-        if not db.query(conn(), "SELECT id FROM content_items WHERE id=?", (cid,)):
+        c = conn()
+        item = db.query(c, "SELECT * FROM content_items WHERE id=?", (cid,))
+        if not item:
             return jsonify(error="content item not found"), 404
-        prev = db.query(conn(), "SELECT * FROM content_performance WHERE content_item_id=? "
-                                "ORDER BY id DESC LIMIT 1", (cid,))
+        item = item[0]
+        prev = db.query(c, "SELECT * FROM content_performance WHERE content_item_id=? "
+                           "ORDER BY id DESC LIMIT 1", (cid,))
         prev = prev[0] if prev else {}
         values, sent = [], {}
         try:
-            for c in cols:
-                if c in data and data[c] is not None and data[c] != "":
-                    raw = data[c]
-                    if c in money:
-                        v = parse_money(raw, c)
-                    elif c in counts:
-                        v = parse_count(raw, c)
+            for col in cols:
+                if col in data and data[col] is not None and data[col] != "":
+                    raw = data[col]
+                    if col in money:
+                        v = parse_money(raw, col)
+                    elif col in counts:
+                        v = parse_count(raw, col)
                     else:
-                        v = parse_money(raw, c)  # rates, watch time, hours
-                    sent[c] = v
+                        v = parse_money(raw, col)  # rates, watch time, hours
+                    sent[col] = v
                 else:
                     # inherit the previous snapshot; first snapshot -> NULL (unknown)
-                    v = prev.get(c) if prev else None
+                    v = prev.get(col) if prev else None
                 values.append(v)
         except InvalidNumber as exc:
             return jsonify(error=str(exc)), 400
-        per_id = db.execute(conn(), f"""INSERT INTO content_performance (content_item_id, recorded_at,
-            {', '.join(cols)}) VALUES (?,?,{', '.join('?' for _ in cols)})""",
-            (cid, _now(), *values))
-        return jsonify(id=per_id, inherited=[c for c in cols if c not in sent]), 201
+        cost_events = []
+        try:
+            with c:  # snapshot + first-time cost events commit together
+                cur = c.execute(f"""INSERT INTO content_performance (content_item_id, recorded_at,
+                    {', '.join(cols)}) VALUES (?,?,{', '.join('?' for _ in cols)})""",
+                    (cid, _now(), *values))
+                per_id = cur.lastrowid
+                cost_events = _record_video_costs_once(c, item, sent)
+        except Exception:
+            return jsonify(error="lưu số liệu thất bại, không có gì thay đổi"), 500
+        return jsonify(id=per_id, inherited=[col for col in cols if col not in sent],
+                       cost_events_created=cost_events), 201
 
     @app.get("/api/content-items/<int:cid>/performance")
     def list_performance(cid):
@@ -1321,8 +1470,8 @@ def create_app(config: dict | None = None) -> Flask:
                              "evidence": {"profit": m["profit"], "spend": m["spend"]},
                              "fix": "Giảm chi phí hoặc cải thiện chuyển đổi"})
         out = {"content_item_id": cid, "metrics": m, "findings": findings,
-               "data_source": "performance_snapshot", "ai_available":
-               bool(app.config["AI_MANAGER"].health().get("providers"))}
+               "data_source": "performance_snapshot",
+               "ai_available": ai_status_dict()["live_usable"]}
         if request.args.get("ai") == "1" and out["ai_available"]:
             res = intelligence.analyze(
                 app.config["AI_MANAGER"], conn(), {}, "performance_diagnosis",
@@ -1386,21 +1535,65 @@ def create_app(config: dict | None = None) -> Flask:
             db.execute(conn(), "UPDATE content_versions SET status=? WHERE id=?", (status, vid))
         return jsonify(db.query(conn(), "SELECT * FROM content_versions WHERE id=?", (vid,))[0])
 
+    # ---------- cost events (the ONLY cost source) ----------
+    def _cost_payload(data: dict) -> tuple[dict | None, tuple | None]:
+        """Validate cost-event fields. Returns (fields, error_response)."""
+        import json as _json  # noqa: F401  (kept for clarity of return shape)
+        from app.profit import COST_BUCKETS
+        from app.timeutil import iso, parse_ts
+        from app.validation import InvalidNumber, parse_money
+        out: dict = {}
+        if data.get("bucket") is not None:
+            if data["bucket"] not in COST_BUCKETS:
+                return None, ({"error": f"bucket must be one of {list(COST_BUCKETS)}"}, 400)
+            out["bucket"] = data["bucket"]
+        for key in ("amount",):
+            if data.get(key) is not None:
+                try:
+                    out[key] = parse_money(data[key], key)
+                except InvalidNumber as exc:
+                    return None, ({"error": str(exc)}, 400)
+        for key in ("incurred_at", "recorded_at"):
+            if data.get(key):
+                dt = parse_ts(data[key])
+                if not dt:
+                    return None, ({"error": f"{key} phải là thời gian hợp lệ (ISO)"}, 400)
+                out[key] = iso(dt)
+        if data.get("currency") is not None:
+            cur = str(data["currency"]).upper()[:3]
+            if cur != "VND":
+                return None, ({"error": "chỉ hỗ trợ VND – không quy đổi ngoại tệ khi chưa có tỷ giá xác minh"}, 400)
+            out["currency"] = cur
+        if data.get("status") is not None:
+            if data["status"] not in ("confirmed", "unallocated"):
+                return None, ({"error": "status phải là confirmed hoặc unallocated"}, 400)
+            out["status"] = data["status"]
+        if data.get("note") is not None:
+            if not isinstance(data["note"], str) or len(data["note"]) > 1000:
+                return None, ({"error": "note must be a string (max 1000 chars)"}, 400)
+            out["note"] = data["note"]
+        return out, None
+
     @app.post("/api/products/<int:pid>/costs")
     def add_cost(pid):
         data = request.get_json(silent=True) or {}
-        from app.profit import COST_BUCKETS
-        bucket = data.get("bucket")
-        if bucket not in COST_BUCKETS:
-            return jsonify(error=f"bucket must be one of {COST_BUCKETS}"), 400
-        from app.validation import InvalidNumber, parse_money
-        try:
-            amount = parse_money(data.get("amount"), "amount")
-        except InvalidNumber as exc:
-            return jsonify(error=str(exc)), 400
-        cid = db.execute(conn(), """INSERT INTO cost_entries (product_id, campaign_id, bucket, amount,
-            recorded_at, note) VALUES (?,?,?,?,?,?)""",
-            (pid, data.get("campaign_id"), bucket, amount, _now(), data.get("note")))
+        fields, err = _cost_payload(data)
+        if err:
+            return jsonify(err[0]), err[1]
+        if fields.get("bucket") is None or fields.get("amount") is None:
+            return jsonify(error="bucket and amount are required"), 400
+        if not db.query(conn(), "SELECT id FROM products WHERE id=?", (pid,)):
+            return jsonify(error="product not found"), 404
+        c = conn()
+        recorded = fields.get("recorded_at") or _now()
+        incurred = fields.get("incurred_at") or recorded
+        cid = db.execute(c, """INSERT INTO cost_entries (product_id, campaign_id, content_item_id,
+            bucket, amount, recorded_at, incurred_at, currency, source, external_id, status, note)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (pid, data.get("campaign_id"), data.get("content_item_id"), fields["bucket"],
+             fields["amount"], recorded, incurred, fields.get("currency", "VND"),
+             data.get("source", "manual"), data.get("external_id"),
+             fields.get("status", "confirmed"), fields.get("note")))
         return jsonify(id=cid), 201
 
     @app.get("/api/products/<int:pid>/costs")
@@ -1411,41 +1604,37 @@ def create_app(config: dict | None = None) -> Flask:
             sql += " AND bucket=?"
             params.append(args["bucket"])
         if args.get("since"):
-            sql += " AND recorded_at>=?"
+            sql += " AND COALESCE(incurred_at, recorded_at)>=?"
             params.append(args["since"])
-        return jsonify(db.query(conn(), sql + " ORDER BY id DESC", params))
+        return jsonify(db.query(conn(), sql + " ORDER BY COALESCE(incurred_at, recorded_at) DESC, id DESC",
+                                params))
 
     @app.patch("/api/costs/<int:cid>")
     def update_cost(cid):
+        """Edit a cost event ATOMICALLY: the update and its audit row commit
+        together or not at all (Directive 017 §1.7)."""
         import json as _json
-        from app.profit import COST_BUCKETS
-        from app.validation import InvalidNumber, parse_money
-        rows = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))
-        if not rows:
-            return jsonify(error="not found"), 404
-        before = rows[0]
-        data = request.get_json(silent=True) or {}
-        fields = {}
-        if data.get("bucket") is not None:
-            if data["bucket"] not in COST_BUCKETS:
-                return jsonify(error=f"bucket must be one of {COST_BUCKETS}"), 400
-            fields["bucket"] = data["bucket"]
-        if data.get("amount") is not None:
-            try:
-                fields["amount"] = parse_money(data["amount"], "amount")
-            except InvalidNumber as exc:
-                return jsonify(error=str(exc)), 400
-        if data.get("note") is not None:
-            if not isinstance(data["note"], str) or len(data["note"]) > 1000:
-                return jsonify(error="note must be a string (max 1000 chars)"), 400
-            fields["note"] = data["note"]
-        if not fields:
-            return jsonify(error="no fields"), 400
-        sets = ", ".join(f"{k}=?" for k in fields)
-        db.execute(conn(), f"UPDATE cost_entries SET {sets} WHERE id=?", [*fields.values(), cid])
-        after = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))[0]
-        db.execute(conn(), """INSERT INTO cost_audit (cost_id, action, before_json, after_json, recorded_at)
-            VALUES (?,?,?,?,?)""", (cid, "update", _json.dumps(before), _json.dumps(after), _now()))
+        c = conn()
+        try:
+            with c:  # one transaction for read + update + audit
+                row = c.execute("SELECT * FROM cost_entries WHERE id=?", (cid,)).fetchone()
+                if not row:
+                    return jsonify(error="not found"), 404
+                before = dict(row)
+                data = request.get_json(silent=True) or {}
+                fields, err = _cost_payload(data)
+                if err:
+                    return jsonify(err[0]), err[1]
+                if not fields:
+                    return jsonify(error="no fields"), 400
+                sets = ", ".join(f"{k}=?" for k in fields)
+                c.execute(f"UPDATE cost_entries SET {sets} WHERE id=?", [*fields.values(), cid])
+                after = dict(c.execute("SELECT * FROM cost_entries WHERE id=?", (cid,)).fetchone())
+                c.execute("""INSERT INTO cost_audit (cost_id, action, before_json, after_json, recorded_at)
+                             VALUES (?,?,?,?,?)""",
+                          (cid, "update", _json.dumps(before), _json.dumps(after), _now()))
+        except Exception:
+            return jsonify(error="update failed, nothing changed"), 500
         return jsonify(after)
 
     @app.get("/api/costs/<int:cid>/audit")
@@ -1455,13 +1644,13 @@ def create_app(config: dict | None = None) -> Flask:
     @app.delete("/api/costs/<int:cid>")
     def delete_cost(cid):
         import json as _json
-        rows = db.query(conn(), "SELECT * FROM cost_entries WHERE id=?", (cid,))
-        if not rows:
-            return jsonify(error="not found"), 404
-        before = rows[0]
         c = conn()
         try:
             with c:  # atomic: the audit row and the delete succeed or fail together
+                row = c.execute("SELECT * FROM cost_entries WHERE id=?", (cid,)).fetchone()
+                if not row:
+                    return jsonify(error="not found"), 404
+                before = dict(row)
                 c.execute("DELETE FROM cost_entries WHERE id=?", (cid,))
                 c.execute("""INSERT INTO cost_audit (cost_id, action, before_json, after_json,
                              recorded_at) VALUES (?,?,?,?,?)""",
@@ -1540,7 +1729,8 @@ def create_app(config: dict | None = None) -> Flask:
                                                        "observed_views", "data_status")} for r in rows],
                  "engagement_by_id": eng}
         out = {"observed": facts, "hypotheses": None,
-               "ai_available": bool(app.config["AI_MANAGER"].health().get("providers"))}
+               "ai_available": ai_status_dict()["live_usable"],
+               "ai_status": ai_status_dict()["status"]}
         if out["ai_available"] and data.get("ai", True):
             res = intelligence.analyze(
                 app.config["AI_MANAGER"], conn(), {}, "viral_analysis",
@@ -1588,15 +1778,15 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/work-sessions")
     def list_work_sessions():
-        from app.finance import period_bounds
-        since, until = period_bounds(request.args.get("period", "all"))
+        from app.timeutil import resolve_period
+        try:
+            since, until = resolve_period(request.args.get("period", "all"))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         sql, params = "SELECT * FROM work_sessions WHERE 1=1", []
-        if since:
-            sql += " AND started_at>=?"
-            params.append(since)
-        if until:
-            sql += " AND started_at<?"
-            params.append(until)
+        # Overlap, not containment: a session crossing midnight belongs to both days.
+        sql += " AND started_at < ? AND ended_at > ?"
+        params.extend([until, since])
         if request.args.get("product_id"):
             sql += " AND product_id=?"
             params.append(request.args["product_id"])
@@ -1704,43 +1894,54 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/finance/export.csv")
     def finance_export():
-        """CSV export: per-product (default), per-campaign or summary."""
+        """CSV export: per-product (default), per-campaign or summary.
+
+        `period` scopes revenue/costs to the same window everywhere, so the
+        file reconciles with the Finance Center on screen.
+        """
         import csv as _csv
         import io
         from app.finance import campaign_finance, portfolio_finance, product_finance
+        from app.timeutil import resolve_period
         kind = request.args.get("kind", "products")
         if kind not in ("products", "campaigns", "summary"):
             return jsonify(error="kind must be products, campaigns or summary"), 400
+        try:
+            since, until = resolve_period(request.args.get("period", "all"))
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         buf = io.StringIO()
         w = _csv.writer(buf)
         c = conn()
         if kind == "campaigns":
-            cf = campaign_finance(c)
+            cf = campaign_finance(c, since, until)
             w.writerow(["row", "campaign_id", "name", "status", "product_id", "affiliate_link_id",
-                        "verified_commission", "pending_commission", "unreconciled_commission",
-                        "costs", "profit_before_tax"])
+                        "accrual_revenue", "costs", "profit_before_tax", "period_since", "period_until"])
             for camp in cf["campaigns"]:
-                t = camp["commission"]
                 w.writerow(["campaign", camp["id"], _csv_safe(camp["name"]), camp["status"],
-                            camp["product_id"], camp["affiliate_link_id"], t["net_confirmed"],
-                            t["forecast_total"], t["unreconciled_amount"], camp["costs"],
-                            camp["profit_before_tax"]])
+                            camp["product_id"], camp["affiliate_link_id"], camp["accrual_revenue"],
+                            camp["costs"], camp["profit_before_tax"], since, until])
             u = cf["unallocated"]
             w.writerow(["unallocated", "", "Chưa gán chiến dịch", "", "", "",
-                        u["commission"]["net_confirmed"], u["commission"]["forecast_total"],
-                        u["commission"]["unreconciled_amount"], u["costs"],
-                        u["profit_before_tax"]])
+                        u["accrual_revenue"], u["costs"], u["profit_before_tax"], since, until])
+            w.writerow(["TOTAL", "", "", "", "", "", cf["totals"]["accrual_revenue"],
+                        cf["totals"]["costs"], cf["totals"]["profit_before_tax"], since, until])
         elif kind == "summary":
-            f = portfolio_finance(c)
+            f = portfolio_finance(c, since, until)
             w.writerow(["metric", "value"])
-            for k, v in (("verified_commission", f["commission"]["net_confirmed"]),
-                         ("pending_commission", f["commission"]["forecast_total"]),
+            for k, v in (("period_since", since), ("period_until", until),
+                         ("verified_commission_position", f["commission"]["net_confirmed"]),
+                         ("pending_commission_position", f["commission"]["forecast_total"]),
                          ("unreconciled_commission", f["commission"]["unreconciled_amount"]),
                          ("missing_id_rows", f["commission"]["missing_id_rows"]),
-                         ("refunded", f["commission"]["refunded"]),
-                         ("cancelled", f["commission"]["cancelled"]),
-                         ("costs_total", f["costs"]["total"]),
-                         ("profit_before_tax", f["profit_before_tax"])):
+                         ("accrual_revenue_in_period", f["accrual_revenue"]),
+                         ("cash_received_in_period", f["cash_received"]),
+                         ("refunded_position", f["commission"]["refunded"]),
+                         ("cancelled_position", f["commission"]["cancelled"]),
+                         ("costs_in_period", f["costs"]["total"]),
+                         ("profit_before_tax_in_period", f["profit_before_tax"]),
+                         ("hours_logged_in_period", f["hours_logged"]),
+                         ("profit_per_hour", f["profit_per_hour"])):
                 w.writerow([k, v])
         else:
             w.writerow(["product_id", "name", "platform", "permission", "verified_commission",
@@ -1922,12 +2123,12 @@ def create_app(config: dict | None = None) -> Flask:
                  screen="finance")
 
         budget = app.config["AI_MANAGER"].health().get("budget") or {}
+        machine = ai_status_dict()
         warnings = []
-        if not app.config["AI_MANAGER"].health().get("providers"):
-            warnings.append("AI chưa cấu hình.")
-        ai_ok = app.config.get("AI_LAST_OK")
-        if ai_ok is False:
-            warnings.append("Gemini API đang lỗi – một số tác vụ AI tạm không dùng được.")
+        if machine["mock_only"]:
+            warnings.append("AI: chỉ có mock provider – không phải AI thật (không dùng cho nghiên cứu).")
+        elif not machine["live_usable"]:
+            warnings.append(f"AI chưa sẵn sàng ({machine['status']}) – dùng chế độ code-first.")
         blocked = [p["name"] for p, s in scored if not compliance_gate(p)["passed"]]
         if blocked:
             warnings.append(f"{len(blocked)} sản phẩm bị chặn bởi compliance gate.")
@@ -1943,7 +2144,8 @@ def create_app(config: dict | None = None) -> Flask:
                        "requests_today": budget.get("requests_today"),
                        "request_limit": budget.get("request_limit")},
             "warnings": warnings, "products": len(products),
-            "ai_available": bool(app.config["AI_MANAGER"].health().get("providers")),
+            "ai_available": machine["live_usable"],
+            "ai_status": machine["status"],
         }
 
     @app.get("/api/action-center")
@@ -1961,10 +2163,12 @@ def create_app(config: dict | None = None) -> Flask:
         plan = daily_plan(c, ac["tasks"], fin)
         plan["warnings"] = ac["warnings"]
         manager = app.config["AI_MANAGER"]
+        machine = ai_status_dict()
         ai = None
-        if request.args.get("ai") == "1" and manager.health().get("providers"):
+        if request.args.get("ai") == "1" and machine["live_usable"]:
             from app import intelligence
             facts = {"tasks": [t["name"] for t in ac["tasks"][:8]],
+                     "accrual_revenue": fin["accrual_revenue"],
                      "profit_before_tax": fin["profit_before_tax"],
                      "profit_per_hour": fin["profit_per_hour"],
                      "verified_commission": fin["commission"]["net_confirmed"],
@@ -1972,17 +2176,25 @@ def create_app(config: dict | None = None) -> Flask:
             res = intelligence.analyze(manager, c, {}, "operator_daily", operator_prompt(facts))
             ai = res if res.get("ok") else {"error": res.get("error"), "error_class": res.get("error_class")}
         plan["ai"] = ai
-        plan["ai_available"] = bool(manager.health().get("providers"))
+        plan["ai_available"] = machine["live_usable"]
+        plan["ai_status"] = machine["status"]
         return jsonify(plan)
 
     @app.get("/api/operator/weekly")
     def operator_weekly():
-        from app.finance import period_bounds
         from app.operator import weekly_review
+        from app.timeutil import resolve_period
         period = request.args.get("period", "week")
-        since, until = period_bounds(period)
+        try:
+            since, until = resolve_period(period)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
         rep = weekly_review(conn(), since, until)
-        rep["ai_available"] = bool(app.config["AI_MANAGER"].health().get("providers"))
+        from app.timeutil import previous_window
+        prev = previous_window(period)
+        rep["previous"] = weekly_review(conn(), prev[0], prev[1]) if prev else None
+        rep["ai_available"] = ai_status_dict()["live_usable"]
+        rep["ai_status"] = ai_status_dict()["status"]
         return jsonify(rep)
 
     @app.post("/api/action-center/tasks/<task_key>")

@@ -75,8 +75,10 @@ def daily_plan(conn, tasks: list, finance: dict) -> dict:
 def weekly_review(conn, since: str | None, until: str | None = None) -> dict:
     """Real period facts. Missing data stays None - never faked.
 
-    Content ranking is scoped to snapshots recorded INSIDE the period, so a
-    video is never labelled 'best of the week' from all-time data.
+    Revenue here is ACCRUAL revenue inside the window (state changes), costs
+    are events inside the window, so "lợi nhuận tuần này" never includes money
+    confirmed last month. Content ranking is scoped to snapshots recorded
+    INSIDE the period.
     """
     from app.finance import portfolio_finance
     cur = portfolio_finance(conn, since, until)
@@ -96,16 +98,20 @@ def weekly_review(conn, since: str | None, until: str | None = None) -> dict:
                      GROUP BY content_item_id) latest ON p.id = latest.mid{where}"""
     best_content = _rows(conn, base + " ORDER BY p.commission DESC LIMIT 5", tuple(params))
     worst_content = _rows(conn, base + " ORDER BY p.commission ASC LIMIT 5", tuple(params))
-    decisions = _rows(conn, "SELECT product_id, kind, data_status, created_at FROM ai_analyses "
-                            "ORDER BY id DESC LIMIT 10")
+    decisions = _rows(conn, "SELECT id, action, status, expected_impact, created_at, measured_result "
+                            "FROM operator_decisions ORDER BY id DESC LIMIT 10")
     return {
         "period_since": since,
+        "period_until": until,
         "content_scoped_to_period": bool(since),
+        "accrual_revenue": cur["accrual_revenue"],
+        "cash_received": cur["cash_received"],
         "profit_before_tax": profit,
-        "verified_commission": cur["commission"]["net_confirmed"],
-        "pending_commission": cur["commission"]["forecast_total"],
+        "verified_commission_position": cur["commission"]["net_confirmed"],
+        "pending_commission_position": cur["commission"]["forecast_total"],
         "costs_total": cur["costs"]["total"],
         "hours_logged": hours,
+        "undated_hours": cur["undated_hours"],
         "profit_per_hour": cur["profit_per_hour"],
         "best_content": best_content,
         "worst_content": worst_content,

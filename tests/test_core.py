@@ -641,10 +641,14 @@ def test_campaign_export_attributes_money_once(client, product_payload):
     camp_rows = [r for r in rows if r["row"] == "campaign"]
     un = [r for r in rows if r["row"] == "unallocated"][0]
     assert len(camp_rows) == 3
-    assert sum(float(r["verified_commission"]) for r in camp_rows) == 300_000
-    assert all(float(r["verified_commission"]) == 100_000 for r in camp_rows)  # no duplication
+    assert sum(float(r["accrual_revenue"]) for r in camp_rows) == 300_000
+    assert all(float(r["accrual_revenue"]) == 100_000 for r in camp_rows)  # no duplication
     assert sum(float(r["costs"]) for r in camp_rows) == 30_000
-    assert float(un["verified_commission"]) == 50_000
+    assert float(un["accrual_revenue"]) == 50_000
+    # the reconciliation invariant: campaigns + unallocated == TOTAL row
+    total = [r for r in rows if r["row"] == "TOTAL"][0]
+    assert float(total["accrual_revenue"]) == 350_000
+    assert float(total["costs"]) == 30_000
     # the export never counts the same money twice
     portfolio = client.get("/api/finance/export.csv?kind=summary").get_data(as_text=True)
     assert "350000" in portfolio
@@ -689,14 +693,23 @@ def test_muse_costs_are_migrated_without_changing_totals(tmp_path):
                  "VALUES (1,'x',300,200)")
     conn.execute("DELETE FROM settings WHERE key='data-migration:muse_cost_entries'")
     conn.execute("DELETE FROM settings WHERE key='data-migration:muse_video_costs'")
+    conn.execute("DELETE FROM settings WHERE key='video-cost:content_production:1'")
+    conn.execute("DELETE FROM cost_entries WHERE source='video'")
     conn.commit()
     conn.close()
     db.init_db(path)  # runs the data migration again (with backup)
     conn = sqlite3.connect(path)
-    buckets = dict(conn.execute("SELECT bucket, amount FROM cost_entries").fetchall())
-    assert buckets.get("muse") is None and buckets["content_production"] == 700
+    # No 'muse' bucket survives; the manual entry moved to content_production.
+    buckets = dict(conn.execute("SELECT bucket, SUM(amount) FROM cost_entries GROUP BY bucket").fetchall())
+    assert "muse" not in buckets
+    video = conn.execute("SELECT amount, recorded_at, incurred_at FROM cost_entries "
+                         "WHERE source='video' AND bucket='content_production'").fetchone()
     row = conn.execute("SELECT cost_muse, cost_production FROM content_performance").fetchone()
     assert row == (0, 500)  # 200 + 300, nothing lost
+    # Directive 017: the video cost became ONE event with its original timestamp,
+    # and the total money across both tables is unchanged (700 + 500, not 500).
+    assert video[0] == 500 and video[1] == video[2]
+    assert buckets["content_production"] == 700 + 500
     conn.close()
 
 
@@ -737,7 +750,9 @@ def test_operator_daily_and_weekly(client, product_payload):
         assert {"action", "reason", "supporting_data", "confidence", "expected_impact",
                 "estimated_effort", "next_step"} <= set(it)
     weekly = client.get("/api/operator/weekly").get_json()
-    assert weekly["verified_commission"] == 0 and weekly["lessons"]
+    # anonymous (no commission_id) rows never count as verified revenue
+    assert weekly["verified_commission_position"] == 0 and weekly["lessons"]
+    assert weekly["accrual_revenue"] == 0 and weekly["previous"] is not None
 
 
 def test_viral_references_manual_only(client, product_payload):
@@ -836,22 +851,41 @@ def test_work_session_validation(client, product_payload):
     assert client.delete(f"/api/work-sessions/{wid}").status_code == 404
 
 
+def _pair_token(client, origin=None):
+    """Create a one-time pairing code in Settings UI, exchange it as extension."""
+    origin = origin or {"Origin": "chrome-extension://abc"}
+    code = client.post("/api/extension/pair-code").get_json()["pairing_code"]
+    r = client.post("/api/extension/pair", json={"pairing_code": code}, headers=origin)
+    assert r.status_code == 200, r.get_json()
+    return r.get_json()["token"], code
+
+
 def test_health_and_pairing_persistence(client):
     h = client.get("/api/health").get_json()
     assert h["status"] == "ok" and h["database"]["writable"] is True
     assert "version" in h and h["extension"]["pairing_token_configured"] in (True, False)
     assert len(str(h.get("extension", {}))) < 60  # status flag only, never the token
-    # pairing only from extension origin; token persists across app instances
+    # pairing only from extension origin AND only with a one-time code
     assert client.post("/api/extension/pair").status_code == 403
     origin = {"Origin": "chrome-extension://abc"}
-    t1 = client.post("/api/extension/pair", headers=origin).get_json()["token"]
-    t2 = client.post("/api/extension/pair", headers=origin).get_json()["token"]
-    assert t1 == t2 and len(t1) > 5  # stable across calls (persisted)
+    # origin alone (no user-consent code) must NOT hand out the token
+    assert client.post("/api/extension/pair", headers=origin).status_code == 400
+    t1, code1 = _pair_token(client, origin)
+    # code is single-use: replay fails
+    assert client.post("/api/extension/pair", json={"pairing_code": code1}, headers=origin).status_code == 401
+    # wrong code fails
+    assert client.post("/api/extension/pair", json={"pairing_code": "000000"}, headers=origin).status_code == 401
+    t2, _ = _pair_token(client, origin)
+    assert t1 == t2 and len(t1) > 5  # persistent token stable across pairings
     assert client.get("/api/extension/pairing-status").get_json()["configured"] is True
     new = client.post("/api/extension/revoke").get_json()
     assert new["rotated"] is True
-    t3 = client.post("/api/extension/pair", headers=origin).get_json()["token"]
+    t3, _ = _pair_token(client, origin)
     assert t3 != t1
+    # old token no longer authorizes captures
+    r = client.post("/api/extension/capture", json={"name": "X"},
+                    headers={**origin, "X-Extension-Token": t1})
+    assert r.status_code == 401
 
 
 def test_extension_capture_dedupes_and_requires_token(client, product_payload):
@@ -859,7 +893,7 @@ def test_extension_capture_dedupes_and_requires_token(client, product_payload):
     payload = {**product_payload, "platform": "tiktok", "product_id": "TT123",
                "product_url": "https://tiktok.com/x"}
     assert client.post("/api/extension/capture", json=payload, headers=origin).status_code == 401
-    token = client.post("/api/extension/pair", headers=origin).get_json()["token"]
+    token, _code = _pair_token(client, origin)
     h = {**origin, "X-Extension-Token": token}
     r1 = client.post("/api/extension/capture", json=payload, headers=h)
     assert r1.status_code == 201 and r1.get_json()["created"] is True
@@ -937,7 +971,7 @@ def test_business_workflow_end_to_end(client, product_payload):
     import csv as _csv, io
     rows = [r for r in _csv.DictReader(io.StringIO(text)) if r["row"] == "campaign"]
     mine = [r for r in rows if r["campaign_id"] == str(camp)][0]
-    assert float(mine["verified_commission"]) == 240000 and float(mine["costs"]) == 10000
+    assert float(mine["accrual_revenue"]) == 240000 and float(mine["costs"]) == 15000
     # dashboard reflects it, and the content appears in the calendar
     d = client.get("/api/dashboard?period=all").get_json()
     assert d["finance"]["confirmed_commission"] >= 240000
@@ -1153,8 +1187,11 @@ def test_origin_validation(client):
 
 def test_pairing_requires_extension_origin(client):
     assert client.post("/api/extension/pair").status_code == 403
-    r = client.post("/api/extension/pair", headers={"Origin": "chrome-extension://abcdef"})
-    assert r.status_code == 200 and r.get_json()["token"]
+    # extension origin alone is not consent: a code issued in Settings is required
+    assert client.post("/api/extension/pair",
+                       headers={"Origin": "chrome-extension://abcdef"}).status_code == 400
+    token, _code = _pair_token(client, {"Origin": "chrome-extension://abcdef"})
+    assert token
 
 
 def test_csrf_rejects_form_post(client):

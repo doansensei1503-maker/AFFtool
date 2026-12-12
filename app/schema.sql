@@ -206,14 +206,21 @@ CREATE TABLE IF NOT EXISTS content_performance (
     hours_spent REAL DEFAULT 0
 );
 
--- Manual cost entries (Muse, sample product, ads...) per product/campaign
+-- Manual cost events (the ONLY source of costs). Performance snapshots are
+-- measurements, not cost rows: video costs become an event once, when entered.
 CREATE TABLE IF NOT EXISTS cost_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     product_id INTEGER REFERENCES products(id) ON DELETE CASCADE,
     campaign_id INTEGER REFERENCES campaigns(id) ON DELETE SET NULL,
-    bucket TEXT NOT NULL,   -- gemini/muse/sample_product/ads/content_production/other
+    content_item_id INTEGER REFERENCES content_items(id) ON DELETE SET NULL,
+    bucket TEXT NOT NULL,   -- gemini/sample_product/ads/content_production/other
     amount REAL NOT NULL,
-    recorded_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,                                  -- when we logged it (UTC)
+    incurred_at TEXT,                                           -- when the money was spent (UTC)
+    currency TEXT NOT NULL DEFAULT 'VND',
+    source TEXT NOT NULL DEFAULT 'manual',                      -- manual / video / import
+    external_id TEXT,                                           -- avoid duplicate imports
+    status TEXT NOT NULL DEFAULT 'confirmed',                   -- confirmed / unallocated
     note TEXT
 );
 
@@ -292,4 +299,33 @@ CREATE TABLE IF NOT EXISTS action_tasks (
     priority_override TEXT,
     deadline TEXT,
     updated_at TEXT NOT NULL
+);
+
+-- Operator decisions: what was recommended, and what actually happened
+-- (Phase 8 §9 "theo dõi kết quả quyết định trước đó"). Measured results are
+-- recorded LATER by the user or by a script - never auto-invented.
+CREATE TABLE IF NOT EXISTS operator_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    reason TEXT,
+    evidence_json TEXT,
+    confidence TEXT,
+    expected_impact TEXT,
+    risk TEXT,
+    next_step TEXT,
+    stop_criteria TEXT,
+    source TEXT NOT NULL DEFAULT 'operator',   -- operator / user
+    status TEXT NOT NULL DEFAULT 'open',       -- open / in_progress / done / dropped
+    measured_result TEXT,
+    measured_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- Extension pairing: short-lived one-time codes (never stored in plaintext)
+CREATE TABLE IF NOT EXISTS extension_pairing_codes (
+    code_hash TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    origin TEXT
 );

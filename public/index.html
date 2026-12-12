@@ -589,9 +589,11 @@ const views = {
         </tbody></table></div>
       <div class="card"><h3>CHROME EXTENSION PAIRING</h3>
         <p class="muted">Extension dùng chung Gemini qua backend AFFtool – không nhập API key trong extension.</p>
-        <button class="btn" onclick="pairExt()">Tạo / xem token</button>
+        <p class="muted">Bấm tạo mã, rồi nhập mã 6 số trong Options của extension trong 5 phút. Mã dùng một lần và chỉ lưu bản băm.</p>
+        <button class="btn" onclick="pairExt()">Tạo mã ghép nối (5 phút, dùng 1 lần)</button>
+        <button class="btn ghost" onclick="revokeExt()">Thu hồi token cũ</button>
         <pre class="out hidden" id="pair-out"></pre>
-        <p class="muted" style="margin-top:8px">Dán token vào Options của extension.</p>
+        <p class="muted" style="margin-top:8px">Token thật không hiển thị ở đây; extension nhận token sau khi đổi mã thành công.</p>
         <p class="muted">Hệ thống v${h.version} · ${h.time}</p></div>
     </div>`;
   },
@@ -1012,8 +1014,21 @@ async function loadUsage(){
 }
 
 async function pairExt(){
-  const r = await api("/api/extension/pair", {method:"POST"});
-  const out = $("#pair-out"); out.textContent = r.token; out.classList.remove("hidden");
+  const out = $("#pair-out");
+  const r = await api("/api/extension/pair-code", {method:"POST"});
+  if (r.pairing_code){
+    out.textContent = `Mã ghép nối: ${r.pairing_code}\nHết hạn sau ${Math.round((r.expires_in_seconds||300)/60)} phút. Nhập mã trong Options của extension.`;
+  } else {
+    out.textContent = r.error || "Không tạo được mã ghép nối.";
+  }
+  out.classList.remove("hidden");
+}
+
+async function revokeExt(){
+  const out = $("#pair-out");
+  const r = await api("/api/extension/revoke", {method:"POST"});
+  out.textContent = r.rotated ? "Đã thu hồi token cũ. Extension cần ghép nối lại bằng mã mới." : (r.error || "Thu hồi thất bại.");
+  out.classList.remove("hidden");
 }
 
 async function saveAiConfig(){
