@@ -144,6 +144,19 @@ const views = {
         <span class="muted" id="import-msg"></span></div>
       </div>
       <div class="card" style="margin-top:14px">
+        <h3>PROFIT SCENARIO (dự phóng – không phải dữ liệu quan sát)</h3>
+        <div class="toolbar">
+          <select id="sc-prod" onchange="fillScenario()"><option value="">– sản phẩm –</option>
+            ${list.map(p => `<option value="${p.id}">#${p.id} ${esc(p.name)}</option>`).join("")}</select>
+          <input id="sc-clicks" type="number" placeholder="Clicks giả định"/>
+          <input id="sc-cvr" type="number" step="0.1" placeholder="CVR %"/>
+          <input id="sc-refund" type="number" placeholder="Hoàn %"/>
+          <input id="sc-fixed" type="number" placeholder="Chi phí cố định"/>
+          <button class="btn" onclick="runScenario()">Tính</button>
+        </div>
+        <div id="sc-out"><p class="muted">Chọn sản phẩm để tính kịch bản.</p></div>
+      </div>
+      <div class="card" style="margin-top:14px">
         <h3>PRODUCT DATABASE (${list.length})</h3>
         <table><thead><tr><th>#</th><th>Tên</th><th>Platform</th><th>Giá</th><th>Hoa hồng</th>
           <th>Điểm</th><th>Phân loại</th><th>Nguồn</th><th>Trạng thái</th><th></th></tr></thead>
@@ -321,18 +334,33 @@ const views = {
   },
 
   operator: async () => {
-    const [daily, weekly] = await Promise.all([
-      api("/api/operator/daily"), api("/api/operator/weekly?period=week")]);
-    const it = (x) => `<tr><td><b>${esc(x.action)}</b></td><td>${esc(x.reason)}</td>
+    const [daily, weekly, decisions, review] = await Promise.all([
+      api("/api/operator/daily"), api("/api/operator/weekly?period=week"),
+      api("/api/operator/decisions"), api("/api/operator/decisions/review")]);
+    const it = (x, idx) => `<tr><td><b>${esc(x.action)}</b></td><td>${esc(x.reason)}</td>
       <td class="muted">${esc(JSON.stringify(x.supporting_data))}</td><td>${esc(String(x.confidence))}</td>
-      <td>${esc(x.expected_impact)}</td><td>${esc(x.estimated_effort)}</td><td>${esc(x.next_step)}</td></tr>`;
+      <td>${esc(x.expected_impact)}</td><td>${esc(x.estimated_effort)}</td><td>${esc(x.next_step)}</td>
+      <td><button class="btn ghost" onclick="logDecision(${idx})">Ghi quyết định</button></td></tr>`;
+    window._opItems = daily.items || [];
     const w = weekly;
+    const statusOpts = (cur) => ["open","in_progress","done","dropped"].map(s =>
+      `<option value="${s}" ${cur === s ? "selected" : ""}>${s}</option>`).join("");
     return `<div class="card"><h3>KẾ HOẠCH HÔM NAY (code-first)</h3>
       <p class="muted">Số liệu do code tính từ dữ liệu thật. AI chỉ giải thích khi bật.</p>
       <button class="btn ghost" onclick="go('operator', true)">Làm mới</button>
-      <table><thead><tr><th>Việc</th><th>Lý do</th><th>Dữ liệu</th><th>Độ tin cậy</th><th>Tác động</th><th>Công sức</th><th>Bước tiếp</th></tr></thead>
-      <tbody>${daily.items.map(it).join("") || `<tr><td colspan="7" class="muted">Không có việc ưu tiên.</td></tr>`}</tbody></table>
+      <table><thead><tr><th>Việc</th><th>Lý do</th><th>Dữ liệu</th><th>Độ tin cậy</th><th>Tác động</th><th>Công sức</th><th>Bước tiếp</th><th></th></tr></thead>
+      <tbody>${(daily.items || []).map(it).join("") || `<tr><td colspan="8" class="muted">Không có việc ưu tiên.</td></tr>`}</tbody></table>
       ${daily.ai ? `<h4>AI giải thích</h4><pre class="out">${esc(JSON.stringify(daily.ai, null, 2))}</pre>` : ""}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>NHẬT KÝ QUYẾT ĐỊNH &amp; KẾT QUẢ ĐO</h3>
+      <p class="muted">Mỗi quyết định phải có kết quả đo được. Quyết định "done" chưa đo sẽ bị đánh dấu.</p>
+      ${review.done_unmeasured.length ? `<p style="color:#c0392b">⚠ ${review.done_unmeasured.length} quyết định đã xong nhưng chưa đo kết quả.</p>` : ""}
+      <table><thead><tr><th>#</th><th>Hành động</th><th>Lý do</th><th>Trạng thái</th><th>Kết quả đo</th><th>Đo lúc</th></tr></thead>
+      <tbody>${decisions.map(d => `<tr><td>${d.id}</td><td>${esc(d.action)}</td><td class="muted">${esc(d.reason || "–")}</td>
+        <td><select onchange="setDecisionStatus(${d.id}, this.value)">${statusOpts(d.status)}</select></td>
+        <td>${d.measured_result ? esc(d.measured_result) : `<input placeholder="Nhập kết quả đo" style="width:160px" onkeydown="if(event.key==='Enter')measureDecision(${d.id}, this.value)"/>`}</td>
+        <td class="muted">${(d.measured_at || "–").slice(0, 16)}</td></tr>`).join("")
+        || `<tr><td colspan="6" class="muted">Chưa có quyết định nào.</td></tr>`}</tbody></table>
     </div>
     <div class="card" style="margin-top:14px"><h3>ĐÁNH GIÁ TUẦN</h3>
       <table>
@@ -944,7 +972,9 @@ async function loadPerformance(){
   $("#pf-out").innerHTML = `
     <p class="muted">Để trống = kế thừa snapshot trước · nhập 0 = giá trị 0 thật · nguồn: ${metrics ? esc(metrics.commission_source || "") : "–"}</p>
     <div class="toolbar">${PERF_FIELDS.map(field).join("")}</div>
-    <button class="btn" onclick="addPerformance(${id})">Lưu snapshot mới</button>
+    <div class="toolbar"><button class="btn" onclick="addPerformance(${id})">Lưu snapshot mới</button>
+      <button class="btn ghost" onclick="loadDiagnosis(${id})">Chẩn đoán phễu</button></div>
+    <div id="pf-diag"></div>
     ${m ? `<h4>Chỉ số từ snapshot mới nhất (Commission tự báo cáo – chưa đối soát)</h4><table>
       ${[["CTR", m.ctr],["CVR", m.cvr],["EPC", m.epc],["RPM", m.rpm],["ROI", m.roi],["Profit", m.profit],
          ["Profit/giờ", m.profit_per_hour],["Chi phí", m.spend]].map(([k, v]) =>
@@ -969,6 +999,33 @@ async function addPerformance(id){
   loadPerformance();
 }
 async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }
+
+// ---- Funnel diagnosis (Phase 7) ----
+async function loadDiagnosis(cid){
+  const box = $("#pf-diag");
+  box.innerHTML = `<p class="muted">Đang chẩn đoán…</p>`;
+  const d = await api(`/api/content-items/${cid}/diagnosis`).catch(() => null);
+  if (!d || d.error){
+    box.innerHTML = `<p class="muted">${esc((d && d.error) || "Chưa có snapshot để chẩn đoán.")}</p>`;
+    return;
+  }
+  const m = d.metrics || {};
+  box.innerHTML = `<div class="card" style="margin:10px 0">
+    <h4>PHỄU: impressions → views → clicks → orders → commission</h4>
+    <table>
+      <tr><th>CTR</th><td>${m.ctr == null ? "– (thiếu impressions)" : m.ctr}</td></tr>
+      <tr><th>CVR</th><td>${m.cvr ?? "–"}</td></tr>
+      <tr><th>EPC</th><td>${vnd(m.epc)}</td></tr>
+      <tr><th>Lợi nhuận</th><td>${vnd(m.profit)}</td></tr>
+    </table>
+    ${(d.findings || []).length
+      ? `<h4>Điểm nghẽn</h4>${d.findings.map(f => `<div style="border-left:3px solid #c0392b;padding-left:8px;margin:8px 0">
+          <b>${esc(f.stage)}</b> — ${esc(f.problem)}<br>
+          <span class="muted">Bằng chứng: ${esc(JSON.stringify(f.evidence))}</span><br>
+          <span>→ ${esc(f.fix)}</span></div>`).join("")}`
+      : `<p class="muted">Chưa phát hiện điểm nghẽn rõ ràng với dữ liệu hiện có.</p>`}
+  </div>`;
+}
 
 // ---- Calendar ----
 function shiftCal(days){
@@ -1109,6 +1166,50 @@ async function revokeExt(){
   const r = await api("/api/extension/revoke", {method:"POST"});
   out.textContent = r.rotated ? "Đã thu hồi token cũ. Extension cần ghép nối lại bằng mã mới." : (r.error || "Thu hồi thất bại.");
   out.classList.remove("hidden");
+}
+
+// ---------- operator decisions ----------
+async function logDecision(idx){
+  const x = (window._opItems || [])[idx];
+  if (!x) return alert("Không tìm thấy mục.");
+  const r = await api("/api/operator/decisions", {method:"POST", body: JSON.stringify({
+    action: x.action, reason: x.reason, confidence: String(x.confidence ?? ""),
+    expected_impact: x.expected_impact, risk: x.risk, next_step: x.next_step,
+    stop_criteria: x.stop_criteria, evidence: x.supporting_data, source: "operator"})});
+  if (r.error) alert(r.error); else go("operator", true);
+}
+async function setDecisionStatus(id, status){
+  const r = await api(`/api/operator/decisions/${id}`, {method:"PATCH", body: JSON.stringify({status})});
+  if (r.error) alert(r.error); else go("operator", true);
+}
+async function measureDecision(id, value){
+  const v = (value || "").trim();
+  if (!v) return alert("Nhập kết quả đo trước.");
+  const r = await api(`/api/operator/decisions/${id}`, {method:"PATCH",
+    body: JSON.stringify({measured_result: v, status: "done"})});
+  if (r.error) alert(r.error); else go("operator", true);
+}
+
+// ---- product profit scenario (Phase 4) ----
+function fillScenario(){
+  $("#sc-clicks").value = ""; $("#sc-cvr").value = ""; $("#sc-refund").value = "";
+  $("#sc-fixed").value = "";
+}
+async function runScenario(){
+  const id = $("#sc-prod").value;
+  if (!id) return alert("Chọn sản phẩm.");
+  const body = {clicks: +$("#sc-clicks").value || 0, cvr_pct: +$("#sc-cvr").value || 0,
+    refund_pct: +$("#sc-refund").value || 0, fixed_cost: +$("#sc-fixed").value || 0};
+  const r = await api(`/api/products/${id}/scenario`, {method:"POST", body: JSON.stringify(body)});
+  if (r.error) return setText("#sc-out", r.error);
+  $("#sc-out").innerHTML = `<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr))">
+    <div><h4>HH / ĐƠN</h4><div class="big">${vnd(r.commission_per_order)}</div></div>
+    <div><h4>ĐƠN DỰ KIẾN</h4><div class="big">${r.expected_orders}</div></div>
+    <div><h4>DOANH THU</h4><div class="big">${vnd(r.expected_revenue)}</div></div>
+    <div><h4>LN TRƯỚC THUẾ</h4><div class="big">${vnd(r.profit_before_tax)}</div></div>
+    <div><h4>EPC</h4><div class="big">${r.epc == null ? "–" : vnd(r.epc)}</div></div>
+    <div><h4>HÒA VỐN (đơn)</h4><div class="big">${r.break_even_orders ?? "–"}</div></div>
+  </div><p class="muted">${esc(r.note)}</p>`;
 }
 
 // ---------- work log ----------

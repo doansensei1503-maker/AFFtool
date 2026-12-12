@@ -244,6 +244,52 @@ def create_app(config: dict | None = None) -> Flask:
         db.execute(conn(), "DELETE FROM products WHERE id=?", (pid,))
         return jsonify(deleted=pid)
 
+    @app.post("/api/products/<int:pid>/scenario")
+    def product_scenario(pid):
+        """Deterministic profit scenario: user supplies assumptions, code does math.
+
+        Every output number is derived from an explicitly labelled assumption;
+        we never present a projection as observed data.
+        """
+        from app.profit import break_even_point, metrics
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        p = rows[0]
+        data = request.get_json(silent=True) or {}
+        from app.validation import InvalidNumber, parse_money
+        try:
+            price = parse_money(data.get("price", p["price"]), "price")
+            rate = parse_money(data.get("commission_rate", p["commission_rate"]),
+                               "commission_rate")
+            clicks = int(data.get("clicks") or 0)
+            cvr_pct = float(data.get("cvr_pct") or 0)
+            refund_pct = float(data.get("refund_pct") or 0)
+            fixed_cost = parse_money(data.get("fixed_cost", 0), "fixed_cost")
+        except (InvalidNumber, TypeError, ValueError) as exc:
+            return jsonify(error=str(exc)), 400
+        if not (0 <= rate <= 100 and 0 <= cvr_pct <= 100 and 0 <= refund_pct <= 100):
+            return jsonify(error="rate/cvr_pct/refund_pct phải trong 0..100"), 400
+        if price is None or rate is None:
+            return jsonify(error="cần price và commission_rate"), 400
+        per_order = price * rate / 100 * (1 - refund_pct / 100)
+        orders = clicks * cvr_pct / 100
+        revenue = orders * per_order
+        net = revenue - (fixed_cost or 0)
+        return jsonify(
+            assumptions={"price": price, "commission_rate": rate, "clicks": max(clicks, 0),
+                         "cvr_pct": cvr_pct, "refund_pct": refund_pct,
+                         "fixed_cost": fixed_cost or 0},
+            commission_per_order=round(per_order, 2),
+            expected_orders=round(orders, 2),
+            expected_revenue=round(revenue, 2),
+            profit_before_tax=round(net, 2),
+            break_even_orders=break_even_point(fixed_cost or 0, per_order),
+            epc=round(revenue / clicks, 2) if clicks > 0 else None,
+            is_projection=True,
+            note="Số dự phóng từ giả định bạn nhập, không phải dữ liệu đã quan sát.",
+        )
+
     @app.post("/api/products/import")
     def import_products():
         text = request.get_data(as_text=True)
@@ -2333,5 +2379,76 @@ def create_app(config: dict | None = None) -> Flask:
              priority if priority is not None else row.get("priority_override"),
              deadline if deadline is not None else row.get("deadline"), _now()))
         return jsonify(ok=True, task_key=task_key)
+
+    # ---------- operator decisions (Phase 8: decision -> measurement loop) ----------
+    DECISION_STATUSES = ("open", "in_progress", "done", "dropped")
+
+    @app.get("/api/operator/decisions")
+    def list_decisions():
+        status = request.args.get("status")
+        q = "SELECT * FROM operator_decisions"
+        params: tuple = ()
+        if status:
+            if status not in DECISION_STATUSES:
+                return jsonify(error=f"status phải là một trong {list(DECISION_STATUSES)}"), 400
+            q += " WHERE status=?"
+            params = (status,)
+        q += " ORDER BY id DESC LIMIT 200"
+        return jsonify(db.query(conn(), q, params))
+
+    @app.post("/api/operator/decisions")
+    def create_decision():
+        data = request.get_json(silent=True) or {}
+        action = str(data.get("action") or "").strip()
+        if not action or len(action) > 500:
+            return jsonify(error="action bắt buộc (tối đa 500 ký tự)"), 400
+        import json as _j
+        source = data.get("source") or "user"
+        if source not in ("operator", "user"):
+            return jsonify(error="source phải là operator|user"), 400
+        status = data.get("status") or "open"
+        if status not in DECISION_STATUSES:
+            return jsonify(error=f"status phải là một trong {list(DECISION_STATUSES)}"), 400
+        evidence = data.get("evidence")
+        ev_json = _j.dumps(evidence, ensure_ascii=False) if evidence is not None else None
+        did = db.execute(conn(), """INSERT INTO operator_decisions (action, reason, evidence_json,
+            confidence, expected_impact, risk, next_step, stop_criteria, source, status, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (action, data.get("reason"), ev_json, data.get("confidence"),
+             data.get("expected_impact"), data.get("risk"), data.get("next_step"),
+             data.get("stop_criteria"), source, status, _now()))
+        return jsonify(id=did), 201
+
+    @app.patch("/api/operator/decisions/<int:did>")
+    def update_decision(did):
+        data = request.get_json(silent=True) or {}
+        rows = db.query(conn(), "SELECT * FROM operator_decisions WHERE id=?", (did,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        sets, params = [], []
+        if "status" in data:
+            if data["status"] not in DECISION_STATUSES:
+                return jsonify(error=f"status phải là một trong {list(DECISION_STATUSES)}"), 400
+            sets.append("status=?")
+            params.append(data["status"])
+        if "measured_result" in data:
+            if not str(data["measured_result"]).strip():
+                return jsonify(error="measured_result không được rỗng"), 400
+            sets.append("measured_result=?, measured_at=?")
+            params += [data["measured_result"], _now()]
+        if not sets:
+            return jsonify(error="không có trường hợp lệ (status|measured_result)"), 400
+        params.append(did)
+        db.execute(conn(), f"UPDATE operator_decisions SET {', '.join(sets)} WHERE id=?", tuple(params))
+        return jsonify(db.query(conn(), "SELECT * FROM operator_decisions WHERE id=?", (did,))[0])
+
+    @app.get("/api/operator/decisions/review")
+    def decision_review():
+        """Closed loop: decisions marked done but never measured are flagged."""
+        rows = db.query(conn(), "SELECT * FROM operator_decisions ORDER BY id DESC LIMIT 200")
+        done_unmeasured = [r for r in rows if r["status"] == "done" and not r["measured_result"]]
+        stale_open = [r for r in rows if r["status"] in ("open", "in_progress") and r["created_at"]]
+        return jsonify(total=len(rows), done_unmeasured=done_unmeasured, open_or_in_progress=stale_open,
+                       measured=sum(1 for r in rows if r["measured_result"]))
 
     return app
