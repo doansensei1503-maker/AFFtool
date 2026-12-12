@@ -887,6 +887,26 @@ def test_content_versioning_keeps_history(client, product_payload):
     assert client.post("/api/content-drafts/99999/versions", json={}).status_code == 404
 
 
+def test_calendar_day_week_month(client, product_payload):
+    pid = client.post("/api/products", json=product_payload).get_json()["id"]
+    c1 = client.post("/api/content-items", json={"product_id": pid, "title": "A",
+                                                 "publish_date": "2026-12-12"}).get_json()["id"]
+    c2 = client.post("/api/content-items", json={"product_id": pid, "title": "B"}).get_json()["id"]
+    week = client.get("/api/calendar?view=week&date=2026-12-12").get_json()
+    assert week["start"] == "2026-12-07" and week["end"] == "2026-12-13"  # Mon-Sun
+    assert any(r["id"] == c1 for r in week["days"]["2026-12-12"])
+    assert c2 in [r["id"] for r in week["unscheduled"]]
+    month = client.get("/api/calendar?view=month&date=2026-12-12").get_json()
+    assert month["start"] == "2026-12-01" and month["end"] == "2026-12-31"
+    day = client.get("/api/calendar?view=day&date=2026-12-13").get_json()
+    assert day["total"] == 0
+    assert client.get("/api/calendar?date=bad").status_code == 400
+    # update / delete are honest about missing rows
+    assert client.patch("/api/content-items/99999", json={"title": "x"}).status_code == 404
+    assert client.delete("/api/content-items/99999").status_code == 404
+    assert client.patch(f"/api/content-items/{c1}", json={"publish_date": "2026-12-20"}).status_code == 200
+
+
 def test_operations_crud(client, product_payload):
     product_payload["permission_status"] = "granted"
     pid = client.post("/api/products", json=product_payload).get_json()["id"]

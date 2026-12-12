@@ -284,6 +284,42 @@ const views = {
     </div>`;
   },
 
+  calendar: async () => {
+    const v = window._calView || "week";
+    const d = window._calDate || new Date().toISOString().slice(0, 10);
+    const data = await api(`/api/calendar?view=${v}&date=${d}`);
+    const btn = (k, l) => `<button class="btn ${v === k ? "" : "ghost"}"
+      onclick="window._calView='${k}'; go('calendar', true)">${l}</button>`;
+    const shift = (days) => {
+      const nd = new Date(d); nd.setDate(nd.getDate() + days);
+      window._calDate = nd.toISOString().slice(0, 10); go("calendar", true);
+    };
+    const statusPill = (s) => `<span class="pill ${s === "published" ? "high" : "monitor"}">${esc(s || "idea")}</span>`;
+    const cell = (day, items) => `<div class="card" style="margin:0;min-height:80px">
+      <div class="muted"><b>${day}</b></div>
+      ${items.map(it => `<div style="border-top:1px solid var(--line);padding:4px 0">
+        ${statusPill(it.status)} <b>${esc(it.title || "video #" + it.id)}</b>
+        <div class="muted">${esc(it.product_name || "")} ${it.campaign_name ? "· " + esc(it.campaign_name) : ""}</div>
+        <button class="btn ghost" onclick="editContentItem(${it.id})">Sửa</button>
+        <button class="btn ghost" onclick="markPublished(${it.id})">Đã đăng</button>
+      </div>`).join("") || `<div class="muted">–</div>`}
+    </div>`;
+    return `<div class="toolbar">
+      ${btn("day", "Ngày")}${btn("week", "Tuần")}${btn("month", "Tháng")}
+      <button class="btn ghost" onclick="shiftCal(-1)">‹ Trước</button>
+      <span class="muted">${data.start} → ${data.end}</span>
+      <button class="btn ghost" onclick="shiftCal(1)">Sau ›</button>
+      <button class="btn ghost" onclick="window._calDate='${new Date().toISOString().slice(0, 10)}'; go('calendar', true)">Hôm nay</button>
+    </div>
+    <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(180px,1fr))">
+      ${Object.entries(data.days).map(([day, items]) => cell(day, items)).join("")}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>CHƯA LÊN LỊCH (${data.unscheduled.length})</h3>
+      ${data.unscheduled.map(it => `<div class="item">${statusPill(it.status)} <b>${esc(it.title || "video #" + it.id)}</b>
+        <button class="btn ghost" onclick="scheduleItem(${it.id})">Đặt lịch</button></div>`).join("") || `<p class="muted">Không có.</p>`}
+    </div>`;
+  },
+
   operator: async () => {
     const [daily, weekly] = await Promise.all([
       api("/api/operator/daily"), api("/api/operator/weekly?period=week")]);
@@ -852,6 +888,38 @@ async function addPerformance(id){
 }
 async function unwatch(id){ await api(`/api/watchlist/${id}`, {method:"DELETE"}); go("watchlist"); }
 
+// ---- Calendar ----
+function shiftCal(days){
+  const base = window._calDate || new Date().toISOString().slice(0, 10);
+  const step = (window._calView === "month") ? 30 : (window._calView === "day" ? 1 : 7);
+  const nd = new Date(base); nd.setDate(nd.getDate() + days * step);
+  window._calDate = nd.toISOString().slice(0, 10); go("calendar", true);
+}
+async function editContentItem(id){
+  const title = prompt("Tiêu đề video:");
+  if (title === null) return;
+  const date = prompt("Ngày đăng (YYYY-MM-DD), để trống = bỏ:", "");
+  const body = { title }; if (date) body.publish_date = date;
+  const r = await api(`/api/content-items/${id}`, {method:"PATCH", body: JSON.stringify(body)});
+  if (!r.id) alert("Lỗi: " + (r.error || ""));
+  go("calendar", true);
+}
+async function markPublished(id){
+  const vid = prompt("Video ID trên nền tảng (để trống nếu chưa có):", "");
+  if (vid === null) return;
+  const body = { status: "published" }; if (vid) body.video_id = vid;
+  const r = await api(`/api/content-items/${id}`, {method:"PATCH", body: JSON.stringify(body)});
+  if (!r.id) alert("Lỗi: " + (r.error || ""));
+  go("calendar", true);
+}
+async function scheduleItem(id){
+  const date = prompt("Ngày đăng (YYYY-MM-DD):", new Date().toISOString().slice(0, 10));
+  if (!date) return;
+  const r = await api(`/api/content-items/${id}`, {method:"PATCH", body: JSON.stringify({publish_date: date})});
+  if (!r.id) alert("Lỗi: " + (r.error || ""));
+  go("calendar", true);
+}
+
 // ---- Viral Intelligence ----
 async function addViral(){
   const body = {source_url: $("#vr-url").value.trim(), product_id: $("#vr-prod").value || null,
@@ -1030,7 +1098,7 @@ window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
   const names = {actions:"Việc hôm nay", operator:"AI Operator", hunter:"Product Hunter",
     dashboard:"Command Center", products:"Sản phẩm", operations:"Vận hành",
-    performance:"Hiệu suất", viral:"Viral", reviews:"Reviews",
+    performance:"Hiệu suất", calendar:"Lịch nội dung", viral:"Viral", reviews:"Reviews",
     compare:"So sánh", watchlist:"Watchlist", profit:"Profit",
     ai:"AI Assistant", settings:"Cài đặt AI"};
   nav.innerHTML = Object.entries(names).map(([k, v]) =>

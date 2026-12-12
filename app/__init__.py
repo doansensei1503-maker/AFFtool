@@ -1127,6 +1127,8 @@ def create_app(config: dict | None = None) -> Flask:
     @app.patch("/api/content-items/<int:cid>")
     def update_content_item(cid):
         data = request.get_json(silent=True) or {}
+        if not db.query(conn(), "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="not found"), 404
         fields = {}
         if data.get("status") is not None:
             if data["status"] not in CONTENT_STATUSES:
@@ -1157,8 +1159,61 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.delete("/api/content-items/<int:cid>")
     def delete_content_item(cid):
+        if not db.query(conn(), "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="not found"), 404
         db.execute(conn(), "DELETE FROM content_items WHERE id=?", (cid,))
         return jsonify(ok=True)
+
+    @app.get("/api/calendar")
+    def calendar():
+        """Content items grouped by publish date for day/week/month views.
+
+        view=day|week|month (or a custom 'YYYY-MM-DD..YYYY-MM-DD' range).
+        Uses Asia/Ho_Chi_Minh boundaries; unscheduled items are returned apart.
+        """
+        from datetime import date, datetime, timedelta, timezone
+        tz = timezone(timedelta(hours=7))
+        view = request.args.get("view", "week")
+        anchor = request.args.get("date") or datetime.now(tz).strftime("%Y-%m-%d")
+        try:
+            d = datetime.strptime(anchor, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify(error="date must be YYYY-MM-DD"), 400
+        if view == "day":
+            start, end = d, d
+        elif view == "month":
+            start = d.replace(day=1)
+            nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+            end = nxt - timedelta(days=1)
+        else:  # week (Mon-Sun)
+            start = d - timedelta(days=d.weekday())
+            end = start + timedelta(days=6)
+        args = request.args
+        sql = """SELECT ci.*, p.name AS product_name, ca.name AS campaign_name
+                 FROM content_items ci LEFT JOIN products p ON p.id=ci.product_id
+                 LEFT JOIN campaigns ca ON ca.id=ci.campaign_id
+                 WHERE ci.publish_date >= ? AND ci.publish_date < ?"""
+        params = [start.isoformat(), (end + timedelta(days=1)).isoformat()]
+        for name, col in (("platform", "ci.platform"), ("product_id", "ci.product_id"),
+                          ("campaign_id", "ci.campaign_id"), ("status", "ci.status")):
+            if args.get(name):
+                sql += f" AND {col}=?"
+                params.append(args[name])
+        rows = db.query(conn(), sql + " ORDER BY ci.publish_date, ci.id", params)
+        days = {}
+        cur = start
+        while cur <= end:
+            days[cur.isoformat()] = []
+            cur += timedelta(days=1)
+        for r in rows:
+            key = str(r["publish_date"] or "")[:10]
+            days.setdefault(key, []).append(r)
+        unscheduled = db.query(conn(), """SELECT ci.*, p.name AS product_name FROM content_items ci
+                                          LEFT JOIN products p ON p.id=ci.product_id
+                                          WHERE ci.publish_date IS NULL OR ci.publish_date=''
+                                          ORDER BY ci.id DESC""")
+        return jsonify(view=view, start=start.isoformat(), end=end.isoformat(), days=days,
+                       total=len(rows), unscheduled=unscheduled)
 
     # ---------- Performance & profit ----------
     @app.post("/api/content-items/<int:cid>/performance")
