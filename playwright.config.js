@@ -25,6 +25,7 @@ module.exports = defineConfig({
     { name: "core", use: { ...devices["Desktop Chrome"] }, testMatch: /core\.spec\.js/ },
     { name: "extension", use: { ...devices["Desktop Chrome"] }, testMatch: /extension\.spec\.js/ },
     { name: "router", use: { ...devices["Desktop Chrome"] }, testMatch: /router\.spec\.js/ },
+    { name: "watchlist", use: { ...devices["Desktop Chrome"] }, testMatch: /watchlist\.spec\.js/ },
   ],
   webServer: {
     command: `${PY} tests/e2e/serve_e2e.py`,

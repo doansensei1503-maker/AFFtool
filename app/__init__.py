@@ -2179,6 +2179,21 @@ def create_app(config: dict | None = None) -> Flask:
              amount, _now(), data.get("note")))
         return jsonify(id=lid), 201
 
+    # ---------- Code-first decision report (no AI required) ----------
+    @app.get("/api/products/<int:pid>/decision-report")
+    def product_decision_report(pid):
+        """Evidence-grounded decision report. Works fully offline.
+
+        Never returns "nên bán"; actions are RESEARCH_MORE/WATCHLIST/TEST/
+        SCALE_WITH_APPROVAL/PAUSE/REJECT with explicit gaps and assumptions.
+        """
+        from app.decision_report import decision_report
+        from app.finance import finance_facts
+        rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (pid,))
+        if not rows:
+            return jsonify(error="not found"), 404
+        return jsonify(decision_report(rows[0], finance_facts(conn(), pid)))
+
     # ---------- AI Decision Engine ----------
     @app.post("/api/products/<int:pid>/decision")
     def decision(pid):
