@@ -73,7 +73,7 @@ No new extension was created. No separate browser was built. Core architecture w
 
 ## 7. Commit and handoff
 
-Working tree contains the modified source and new deliverables on branch `directive-018`. A commit should include:
+Working tree contains the modified source and new deliverables on branch `directive-018`. Release commit `ca34e164329c30ecb1f6aa02e22d38bbb425891f` includes:
 
 ```
 extension/ app/__init__.py tests/extension_*.test.js tests/e2e/extension.spec.js
