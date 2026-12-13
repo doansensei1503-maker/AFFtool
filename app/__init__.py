@@ -1067,6 +1067,31 @@ def create_app(config: dict | None = None) -> Flask:
         life.finish(conn(), task_id, result=payload, gateway_confirmed=True)
         return jsonify(payload)
 
+    def dashboard_read_model(c, since=None, until=None):
+        """Small SQL aggregates for dashboard KPIs.
+
+        Totals are computed in SQL over full tables; previews are separate
+        bounded lists. This never loads whole products/tasks/analyses tables.
+        """
+        def one(sql, args=()):
+            return db.query(c, sql, args)[0]
+        aggregates = one("""
+            SELECT
+              (SELECT COUNT(*) FROM products) AS products_total,
+              (SELECT COUNT(DISTINCT product_id) FROM watchlist) AS watched_total,
+              (SELECT COUNT(*) FROM agent_tasks WHERE COALESCE(LOWER(status),'') NOT IN ('done','completed','cancelled','canceled')) AS open_tasks_total,
+              (SELECT COUNT(*) FROM ai_analyses) AS analyses_total,
+              (SELECT COUNT(*) FROM ai_saved_results) AS saved_results_total
+        """)
+        open_preview = db.query(c, """SELECT id,title,status,created_at FROM agent_tasks
+            WHERE COALESCE(LOWER(status),'') NOT IN ('done','completed','cancelled','canceled')
+            ORDER BY COALESCE(created_at,'') DESC LIMIT 5""")
+        analysis_preview = db.query(c, """SELECT a.id,a.product_id,a.kind,a.data_status,a.created_at,p.name
+            FROM ai_analyses a LEFT JOIN products p ON p.id=a.product_id
+            ORDER BY a.id DESC LIMIT 5""")
+        return {**aggregates, "open_tasks_preview": open_preview,
+                "analyses_preview": analysis_preview, "window": {"since": since, "until": until}}
+
     @app.get("/api/research/summary")
     def research_summary():
         """Read-only research index. NEVER triggers generation on view open."""
@@ -1988,7 +2013,6 @@ def create_app(config: dict | None = None) -> Flask:
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
         c = conn()
-        total = db.query(c, "SELECT COUNT(*) AS n FROM products")[0]["n"]
         by_platform = db.query(c, "SELECT COALESCE(platform,'?') AS platform, COUNT(*) AS n FROM products GROUP BY platform")
         exps = db.query(c, "SELECT COUNT(*) AS n, COALESCE(SUM(clicks),0) AS clicks, COALESCE(SUM(orders),0) AS orders FROM experiments")[0]
         fin = portfolio_finance(c, since, until)
@@ -2004,7 +2028,13 @@ def create_app(config: dict | None = None) -> Flask:
                                        JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
                                              GROUP BY content_item_id) latest ON p.id = latest.mid""")
         good = [r for r in views_by_item if (r["views"] or 0) >= GOOD_VIDEO_MIN_VIEWS]
-        return jsonify(period=period, since=since, until=until, products=total, by_platform=by_platform,
+        read = dashboard_read_model(c, since, until)
+        return jsonify(period=period, since=since, until=until, products=read["products_total"],
+                       watched_products=read["watched_total"],
+                       open_tasks=read["open_tasks_total"],
+                       saved_analyses=read["analyses_total"],
+                       saved_results=read["saved_results_total"],
+                       by_platform=by_platform,
                        data_status={r["s"]: r["n"] for r in st},
                        content_status={r["status"]: r["n"] for r in content_st},
                        experiments=exps,
@@ -2016,15 +2046,23 @@ def create_app(config: dict | None = None) -> Flask:
                                                      "WHERE status='published'")[0]["n"],
                        performance={"tracked_videos": perf["tracked"], "views": perf["views"],
                                     "clicks": perf["clicks"], "good_videos": len(good),
-                                    "good_threshold_views": 1000},
-                       finance={"confirmed_commission": fin["commission"]["net_confirmed"],
+                                    "good_threshold_views": 1000, "window": {"since": since, "until": until}},
+                       kpi_preview={"open_tasks": read["open_tasks_preview"],
+                                    "analyses": read["analyses_preview"]},
+                       finance={"accumulated_commission": fin["commission"]["net_confirmed"],
+                                "confirmed_commission": fin["commission"]["net_confirmed"],
                                 "pending_commission": fin["commission"]["forecast_total"],
                                 "unreconciled_commission": fin["commission"]["unreconciled_amount"],
                                 "unreconciled_rows": fin["commission"]["missing_id_rows"],
+                                "period_costs": fin["costs"]["total"],
                                 "costs_total": fin["costs"]["total"],
+                                "period_accrual_revenue": fin["accrual_revenue"],
                                 "accrual_revenue": fin["accrual_revenue"],
+                                "period_cash_received": fin["cash_received"],
                                 "cash_received": fin["cash_received"],
+                                "period_profit_before_tax": fin["profit_before_tax"],
                                 "profit_before_tax": fin["profit_before_tax"],
+                                "forecast": fin["commission"]["forecast_total"],
                                 "hours_logged": fin["hours_logged"],
                                 "undated_hours": fin["undated_hours"],
                                 "profit_per_hour": fin["profit_per_hour"],

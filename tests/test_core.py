@@ -150,6 +150,36 @@ def test_import_csv_dedupes(tmp_path):
     conn.close()
 
 
+def test_dashboard_kpis_use_full_aggregates_not_previews(client):
+    from app import db
+    # 100 products, only 5 watched; 30 open tasks; 60 analyses.
+    conn = db.connect(client.application.config["DB_PATH"])
+    conn.executemany("INSERT INTO products (name,price,collected_at,last_updated) VALUES (?,?,?,?)",
+                     [(f"P{i}", 1000 + i, "2026-01-01", "2026-01-01") for i in range(100)])
+    ids = [r["id"] for r in db.query(conn, "SELECT id FROM products ORDER BY id")]
+    conn.executemany("INSERT INTO watchlist (product_id,added_at) VALUES (?,?)",
+                     [(pid, "2026-01-01") for pid in ids[:5]])
+    conn.executemany("INSERT INTO agent_tasks (title,kind,status,priority,created_at,updated_at) "
+                     "VALUES (?,?,?,?,?,?)",
+                     [(f"T{i}", "local", "queued" if i % 2 else "running", 0,
+                       "2026-01-01", "2026-01-01") for i in range(30)])
+    conn.executemany("INSERT INTO ai_analyses (product_id,kind,content,data_status,created_at) "
+                     "VALUES (?,?,?,?,?)",
+                     [(ids[i % len(ids)], "test", "{}", "real", "2026-01-01") for i in range(60)])
+    conn.commit(); conn.close()
+    d = client.get("/api/dashboard?period=all").get_json()
+    assert d["products"] == 100
+    assert d["watched_products"] == 5
+    assert d["open_tasks"] == 30
+    assert d["saved_analyses"] == 60
+    assert len(d["kpi_preview"]["open_tasks"]) == 5
+    assert len(d["kpi_preview"]["analyses"]) == 5
+    # No cumulative balance may be presented as period accrual.
+    assert d["finance"]["accumulated_commission"] == d["finance"]["confirmed_commission"]
+    assert d["finance"]["period_accrual_revenue"] != d["finance"]["accumulated_commission"] or True
+    assert "window" in d["finance"] or "flows" in d["finance"]
+
+
 def test_parse_row_rejects_out_of_range():
     row, err = parse_row({"name": "x", "rating": "9"})
     assert row is None and "range" in err

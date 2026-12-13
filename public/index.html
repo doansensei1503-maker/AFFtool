@@ -329,12 +329,12 @@ const views = {
   overview: async () => {
     // Action-focused dashboard. It reads only small aggregates - never the
     // whole product database - and NEVER calls AI when opened.
-    const [d, research, tasks] = await Promise.all([
-      api("/api/dashboard?period=week"), api("/api/research/summary"), api("/api/tasks")]);
-    const open = (Array.isArray(tasks) ? tasks : []).filter(t => !["done", "cancelled"].includes(t.status)).slice(0, 5);
-    const recent = (research.products || []).slice(0, 5);
+    const d = await api("/api/dashboard?period=week");
+    const open = d.kpi_preview?.open_tasks || [];
+    const analyses = d.kpi_preview?.analyses || [];
     const f = d.finance || {};
     const perf = d.performance || {};
+    const scope = perf.window ? `${esc(String(perf.window.since || "").slice(0,10))} → ${esc(String(perf.window.until || "").slice(0,10))}` : "kỳ đã chọn";
     return `<div class="stack">
       <div class="hero">
         <div class="eyebrow">Bắt đầu nhanh</div>
@@ -346,10 +346,10 @@ const views = {
         </div>
       </div>
       <div class="grid">
-        <div class="card"><h3>SẢN PHẨM ĐANG THEO DÕI</h3><div class="big">${d.products ?? 0}</div><small class="muted">products · dữ liệu local</small></div>
-        <div class="card"><h3>HOA HỒNG XÁC NHẬN (TUẦN)</h3><div class="big">${vnd(f.confirmed_commission || 0)}</div><small class="muted">chỉ từ ledger đã đối soát</small></div>
-        <div class="card"><h3>CÔNG VIỆC MỞ</h3><div class="big">${open.length}</div><small class="muted">ưu tiên hôm nay</small></div>
-        <div class="card"><h3>NGHIÊN CỨU ĐÃ LƯU</h3><div class="big">${(research.analyses || []).length}</div><small class="muted">ai_analyses</small></div>
+        <div class="card"><h3>SẢN PHẨM ĐANG THEO DÕI</h3><div class="big">${d.watched_products ?? 0}</div><small class="muted">trong tổng ${d.products ?? 0} sản phẩm local</small></div>
+        <div class="card"><h3>DOANH THU GHI NHẬN · ${esc(d.period || "all")}</h3><div class="big">${vnd(f.accrual_revenue || 0)}</div><small class="muted">không phải số dư hoa hồng tích lũy</small></div>
+        <div class="card"><h3>CÔNG VIỆC MỞ</h3><div class="big">${d.open_tasks ?? 0}</div><small class="muted">đếm từ tasks · ${open.length} bản xem trước</small></div>
+        <div class="card"><h3>NGHIÊN CỨU ĐÃ LƯU</h3><div class="big">${d.saved_analyses ?? 0}</div><small class="muted">ai_analyses · ${analyses.length} bản xem trước</small></div>
       </div>
       <div class="row">
         <div class="surface" style="flex:1.6"><div class="section-head"><h2>Việc tiếp theo</h2>
@@ -364,13 +364,22 @@ const views = {
             <button class="btn secondary" onclick="go('${k}')">Mở</button></div>`).join("")}
         </div>
       </div>
-      <div class="surface"><div class="section-head"><h2>Nghiên cứu gần đây</h2>
+      <div class="surface"><div class="section-head"><h2>Phân tích AI gần đây</h2>
         <button class="btn ghost" onclick="go('research')">Mở Research Workspace</button></div>
-        ${recent.length ? recent.map(p => `<div class="item"><b class="grow">${esc(p.name)}</b>
-          <span class="muted">${esc((p.updated_at || "").slice(0, 10) || "chưa có thời điểm")} · ${esc(p.platform || "—")}</span></div>`).join("")
-          : `<div class="empty-state">Chưa có nghiên cứu. Bắt đầu từ từ khóa, URL hoặc sản phẩm đã lưu.</div>`}
+        ${analyses.length ? analyses.map(a => `<div class="item"><b class="grow">${esc(a.name || `Sản phẩm #${a.product_id || "?"}`)}</b>
+          <span class="muted">${esc(a.kind || "analysis")} · ${esc(a.data_status || "—")} · ${esc((a.created_at || "").slice(0, 10))}</span></div>`).join("")
+          : `<div class="empty-state">Chưa có phân tích AI đã lưu. Bắt đầu từ từ khóa, URL hoặc sản phẩm đã lưu.</div>`}
       </div>
-      <p class="muted">Hiệu suất tuần: ${perf.tracked_videos ?? 0} video theo dõi · ${perf.views ?? 0} views · ${perf.clicks ?? 0} clicks. Không có số liệu thị trường tự động – chỉ dữ liệu đã thu thập.</p>
+      <div class="surface"><h3>Tài chính theo kỳ (${esc(String(d.period || "all"))})</h3>
+        <div class="grid">
+          <div class="item"><span>Hoa hồng tích lũy</span><b>${vnd(f.confirmed_commission || 0)}</b></div>
+          <div class="item"><span>Tiền thực nhận trong kỳ</span><b>${vnd(f.cash_received || 0)}</b></div>
+          <div class="item"><span>Chi phí trong kỳ</span><b>${vnd(f.costs_total || 0)}</b></div>
+          <div class="item"><span>Lợi nhuận trước thuế</span><b>${vnd(f.profit_before_tax || 0)}</b></div>
+        </div>
+        <small class="muted">Hoa hồng tích lũy là vị thế hiện tại; không dùng để trừ chi phí của kỳ.</small>
+      </div>
+      <p class="muted">Hiệu suất nội dung (${scope}): ${perf.tracked_videos ?? 0} video theo dõi · ${perf.views ?? 0} views · ${perf.clicks ?? 0} clicks. Không có số liệu thị trường tự động – chỉ dữ liệu đã thu thập.</p>
     </div>`;
   },
 
