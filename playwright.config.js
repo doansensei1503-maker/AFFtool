@@ -29,6 +29,7 @@ module.exports = defineConfig({
     { name: "aicc", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_connection_center\.spec\.js/ },
     { name: "aiworkspace", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_workspace\.spec\.js/ },
     { name: "refoundation", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /product_refoundation\.spec\.js/ },
+    { name: "navigation", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ui_navigation_hotfix\.spec\.js/ },
     { name: "efficiency", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_efficiency_acceptance\.spec\.js/ },
   ],
   webServer: {

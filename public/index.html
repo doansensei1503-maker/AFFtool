@@ -67,7 +67,7 @@
   .scorebar { height:6px; background:var(--line); border-radius:3px; width:80px; display:inline-block;
               vertical-align:middle; margin-right:6px; overflow:hidden; }
   .scorebar i { display:block; height:100%; background:var(--accent); }
-  .hidden { display:none; }
+  .hidden { display:none !important; }
   .chat-conv { padding:8px 10px; border-radius:6px; cursor:pointer; font-size:13px; }
   .chat-conv:hover { background:var(--line); }
   .chat-msg { padding:10px 12px; border-radius:8px; margin-bottom:10px; background:var(--panel); border:1px solid var(--line); }
@@ -117,6 +117,24 @@
   .ai-workspace.result-hidden .ai-result { display:none; }
   .app-shell.ai-focus { grid-template-columns:1fr; }
   .app-shell.ai-focus .sidebar { display:none; }
+  .app-shell.ai-focus #ai-companion-open { display:none; }
+  .ai-workspace.result-hidden { grid-template-columns:250px minmax(0,1fr); }
+  .ai-workspace.expanded { grid-template-columns:minmax(0,1fr) 300px; }
+  .ai-workspace.expanded.result-hidden { grid-template-columns:minmax(0,1fr); }
+  .ai-workspace.result-only { grid-template-columns:minmax(0,1fr); }
+  .ai-workspace.result-only .ai-main, .ai-workspace.result-only .ai-side { display:none; }
+  .ai-workspace .section-head, .ai-composer-actions { flex-wrap:wrap; }
+  .ai-composer-actions textarea { min-width:0; flex:1 1 240px !important; font-family:inherit; }
+  #comp-input { font-family:inherit; min-height:80px; }
+  #comp-msgs { min-height:0; overflow:auto; padding:12px; }
+  #comp-context { padding:8px 12px; }
+  button.btn:disabled { opacity:.48; cursor:not-allowed; }
+  #chat-stop:disabled, #comp-stop:disabled { display:none; }
+  #mode-chat.active, #mode-deep.active { border-color:var(--accent); background:var(--accent-soft); }
+  #ai-back { white-space:nowrap; }
+  header.topbar .global-search { min-width:0; flex:1 1 200px; }
+  @media (max-width:760px) { header.topbar { flex-wrap:wrap; } }
+
   .ai-workspace .ai-main { min-height:calc(100vh - 140px); }
   .ai-workspace.empty .ai-main { justify-content:center; }
   .ai-empty { max-width:640px; margin:0 auto; text-align:center; }
@@ -156,10 +174,11 @@
 </aside>
 <div class="main-col">
 <header class="topbar">
+  <button type="button" id="ai-back" class="btn ghost hidden" onclick="returnFromAi()" aria-label="Quay lại không gian làm việc">← Quay lại</button>
   <h2 id="crumb">Tổng quan</h2>
   <input id="global-search" class="global-search" placeholder="Tìm sản phẩm, hội thoại, nội dung… (Ctrl+K)" aria-label="Tìm kiếm toàn cục">
-  <button class="btn secondary icon-only" id="ai-companion-open" title="Mở AFFtool AI bên phải" aria-label="Mở AFFtool AI bên phải">✧</button>
-  <button class="btn ghost" id="theme-toggle" title="Đổi giao diện sáng / tối">◐ <span class="label">Theme</span></button>
+  <button class="btn secondary icon-only" id="ai-companion-open" aria-expanded="false" title="Mở AFFtool AI bên phải" aria-label="Mở AFFtool AI bên phải">✧</button>
+  <button class="btn ghost" id="theme-toggle" title="Đổi giao diện sáng / tối">◐ <span class="label">Giao diện</span></button>
   <span id="ai-indicator" class="muted" style="font-size:12px"></span>
 </header>
 <main id="view"></main>
@@ -989,11 +1008,13 @@ const views = {
             <button class="btn subtle active" id="mode-chat" onclick="setAiMode('chat')">Hỏi AI</button>
             <button class="btn subtle" id="mode-deep" onclick="setAiMode('deep_research')">Nghiên cứu sâu</button>
           </div>
-          <span id="chat-status" class="muted" style="font-size:11px"></span>
+           <span id="chat-status" class="muted" style="font-size:11px"></span>
+           <button type="button" id="ai-connect" class="btn ghost hidden" onclick="go('settings')">Cài đặt kết nối</button>
           <button class="btn ghost" id="ai-expand" title="Mở rộng vùng hội thoại" onclick="toggleAiExpand()">⤢</button>
           <button class="btn ghost" id="ai-result-toggle" title="Ẩn/hiện panel kết quả" onclick="toggleResultPanel()">Kết quả</button>
         </div>
-        <p class="muted" id="ai-mode-hint" style="margin:0 0 8px">Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.</p>
+         <p class="muted" id="ai-mode-hint" style="margin:0 0 8px">Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.</p>
+         <button type="button" id="ai-scope-confirm" class="btn secondary hidden" onclick="sendChat('#chat-input', true)">Xác nhận phạm vi và nghiên cứu</button>
         ${empty ? `<div class="ai-empty">
           <h2>Xin chào 👋</h2>
           <p class="muted">Hỏi AFFtool AI về sản phẩm, nội dung hoặc nghiên cứu đang mở. Ngữ cảnh chỉ được đính kèm khi bạn chọn.</p>
@@ -1010,7 +1031,7 @@ const views = {
               ${skills.map(([k,l]) => `<button class="btn subtle" onclick="applySkill('${k}')" title="Kỹ năng tái sử dụng: ${l}">${l}</button>`).join("")}
             </div>
           </div>
-          <div style="display:flex;gap:6px;margin-top:8px"><textarea id="chat-input" placeholder="Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}" oninput="CHAT.pendingScope=false"></textarea>
+          <div class="ai-composer-actions" style="display:flex;gap:6px;margin-top:8px"><textarea id="chat-input" placeholder="Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}" oninput="CHAT.pendingScope=false;document.getElementById('ai-scope-confirm')?.classList.add('hidden')"></textarea>
             <button class="btn" id="chat-send" onclick="sendChat()">Gửi</button>
             <button class="btn ghost" id="chat-stop" onclick="stopChat()" disabled>Dừng</button>
             <button class="btn ghost hidden" id="chat-retry" onclick="retryChat()">Thử lại</button>
@@ -1027,7 +1048,7 @@ const views = {
       </section>
       <aside class="ai-result card" id="ai-result-panel">
         <div class="section-head"><h2>Panel kết quả</h2>
-          <button class="btn ghost icon-only" title="Mở toàn màn hình" onclick="toggleResultFullscreen()">⤢</button></div>
+          <button class="btn ghost" id="result-fullscreen" title="Mở rộng hoặc quay lại hội thoại" onclick="toggleResultFullscreen()">Mở rộng</button></div>
         <div id="ai-result-body" class="muted">Chưa có kết quả. Báo cáo, bảng phân tích và bản nháp sẽ xuất hiện sau khi bạn gửi câu hỏi.</div>
         <div class="nav-utility"><button class="btn ghost skill-btn" onclick="saveResult('report')">Lưu báo cáo</button>
           <button class="btn ghost skill-btn" onclick="saveResult('draft')">Lưu vào nội dung</button></div>
@@ -1166,6 +1187,13 @@ const views = {
 };
 
 let current = "dashboard";
+let lastBusinessRoute = "overview";
+function returnFromAi(){
+  const dest = lastBusinessRoute !== "ai" && Object.prototype.hasOwnProperty.call(views, lastBusinessRoute)
+    ? lastBusinessRoute : "overview";
+  closeCompanion();
+  return go(dest);
+}
 // Phase 00.2: view state machine + generation guard.
 const ROUTE_STATES = { INITIAL:"INITIAL", LOADING:"LOADING", READY:"READY",
                        EMPTY:"EMPTY", ERROR:"ERROR", CANCELLED:"CANCELLED" };
@@ -1186,8 +1214,20 @@ async function go(name, skipHistory){
     return;
   }
   const gen = ++route.gen;
+  const previous = current;
+  if (name === "ai" && previous !== "ai") {
+    lastBusinessRoute = previous !== "dashboard" && Object.prototype.hasOwnProperty.call(views, previous) ? previous : "overview";
+    // A standalone AI chat is free-form by default. Only carry a concrete
+    // product explicitly selected on a relevant product workspace.
+    const productRoute = ["products","catalog","hunter","compare","watchlist"].includes(previous);
+    window._chatContextHints = productRoute && window._chatFocusProductId ? ["product"] : [];
+    window._chatAddedContexts = [];
+    window._chatRemovedContexts = new Set();
+  }
+  if (name === "ai") closeCompanion();
   current = name;
   window.current = name;
+  $("#ai-back")?.classList.toggle("hidden", name !== "ai");
   // AI Workspace is full-screen: the business sidebar is hidden so only the
   // conversation sidebar and the chat remain.
   $("#shell")?.classList.toggle("ai-focus", name === "ai");
@@ -1196,9 +1236,10 @@ async function go(name, skipHistory){
   // Without a handoff, preserve the hints inferred in the previous workspace.
   if (name === "ai" && window._aiResearchHandoff) window._chatContextHints = ["product"];
   else if (name !== "ai") window._chatContextHints = inferContextHints();
-  if (!skipHistory && location.hash.slice(1) !== name) {
-    // Setting the hash fires hashchange, which navigates with skipHistory=true.
-    location.hash = name;
+  if (location.hash.slice(1) !== name) {
+    // Keep route and address in sync; pushState does not start a second go().
+    if (skipHistory) history.replaceState(null, "", "#" + name);
+    else history.pushState(null, "", "#" + name);
   }
   // A route change is a fresh context: never carry a removed chip or a stale
   // focus entity into an unrelated workspace.
@@ -1206,6 +1247,7 @@ async function go(name, skipHistory){
     // Route change resets transient chip state, but an explicit focus entity
     // stays attached so the next workspace keeps the same Product ID.
     window._chatRemovedContexts = new Set();
+    window._chatAddedContexts = [];
     window._lastRoute = name;
   }
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.v === name));
@@ -1710,6 +1752,10 @@ async function doCompare(){
 }
 
 async function newChat(){
+  if (CHAT.inflight || BUSY_STATES.includes(CHAT.state)) return;
+  window._chatContextHints = [];
+  window._chatAddedContexts = [];
+  window._chatRemovedContexts = new Set();
   const c = await api("/api/ai/conversations", {method:"POST", body:JSON.stringify({title:"Cuộc trò chuyện mới"})});
   window._chatConvId = c.id;
   await go("ai");
@@ -1759,6 +1805,7 @@ async function previewChatContext(){
   box.textContent = `Ước tính input tokens: ${r.est_input_tokens} · cắt bớt: ${r.truncated ? "có" : "không"}\n${r.preview}`.slice(0,2000);
 }
 async function openChat(id){
+  if ((CHAT.inflight || BUSY_STATES.includes(CHAT.state)) && id !== window._chatConvId) return;
   window._chatConvId = id;
   const ws = $("#ai-workspace");
   if (ws) { ws.classList.remove("empty"); const emp = $(".ai-empty", ws); if (emp) emp.remove(); }
@@ -1798,6 +1845,7 @@ function setAiMode(mode){
   if (BUSY_STATES.includes(CHAT.state) || CHAT.inflight) return;
   CHAT.mode = window._chatMode = (mode === "deep_research" ? "deep_research" : "chat");
   CHAT.pendingScope = false;
+  $("#ai-scope-confirm")?.classList.add("hidden");
   $("#mode-chat")?.classList.toggle("active", CHAT.mode === "chat");
   $("#mode-deep")?.classList.toggle("active", CHAT.mode === "deep_research");
   const input = $("#chat-input");
@@ -1834,11 +1882,14 @@ function chatState(s, text){
   if (detail && text) detail.textContent = text;
   const send = $("#chat-send"), stop = $("#chat-stop"), retry = $("#chat-retry");
   if (send) send.disabled = busy;
-  if (stop) stop.disabled = !busy;
+  if (stop) stop.disabled = !busy || s === "CANCELLING" || s === "RECONCILING";
+  for (const id of ["#mode-chat", "#mode-deep", "#ai-scope-confirm"]) {
+    const button = $(id); if (button) button.disabled = busy;
+  }
   if (retry) retry.classList.toggle("hidden", s !== "FAILED");
   const cSend = $("#comp-send"), cStop = $("#comp-stop");
   if (cSend) cSend.disabled = busy;
-  if (cStop) cStop.disabled = !busy;
+  if (cStop) cStop.disabled = !busy || s === "CANCELLING" || s === "RECONCILING";
   const cStatus = $("#comp-status");
   if (cStatus) cStatus.textContent = s === "IDLE" ? "Sẵn sàng" : (STATE_TEXT[s] || s);
   const spinner = $("#chat-working");
@@ -1881,32 +1932,33 @@ function clearErrorMessages(){
   const box = $("#chat-msgs"); if (!box) return;
   box.querySelectorAll(".chat-msg.error").forEach(e => e.remove());
 }
-async function sendChat(inputSel = "#chat-input"){
+async function sendChat(inputSel = "#chat-input", scopeConfirmed = false){
   // Lock synchronously BEFORE the first await, Enter and clicks included.
   if (BUSY_STATES.includes(CHAT.state) || CHAT.inflight) return;
   const input = $(inputSel) || $("#chat-input");
   if (!input) return;
   const message = input.value.trim();
   if (!message) return;
-  if (CHAT.mode === "deep_research" && !CHAT.restoring && !CHAT.pendingScope &&
+  if (CHAT.mode === "deep_research" && !CHAT.restoring &&
       inputSel === "#chat-input" && !currentEntityRefs().product_id &&
-      !document.querySelector(".chat-ctx:checked")) {
+      !document.querySelector(".chat-ctx:checked") && !(scopeConfirmed && CHAT.pendingScope)) {
     CHAT.pendingScope = true;
     const hint = $("#ai-mode-hint");
-    if (hint) hint.textContent = "Phạm vi đề xuất: sản phẩm đã lưu, review và lịch sử giá trong AFFtool. Bấm Gửi lần nữa để xác nhận; thị trường bên ngoài sẽ báo thiếu nguồn.";
+    if (hint) hint.textContent = "Phạm vi đề xuất: dữ liệu đã lưu trong AFFtool. Nguồn thị trường bên ngoài có thể thiếu. Hãy xác nhận phạm vi để nghiên cứu.";
+    $("#ai-scope-confirm")?.classList.remove("hidden");
     return;
   }
+  CHAT.pendingScope = false;
+  $("#ai-scope-confirm")?.classList.add("hidden");
   chatState("VALIDATING", "Đang kiểm tra yêu cầu...");
   const refs = currentEntityRefs();
   const fromCompanion = inputSel === "#comp-input";
   const contexts = CHAT.restoring ? (CHAT.lastContexts || []) :
-    [...new Set([
-      ...Array.from(document.querySelectorAll(".chat-ctx:checked"), e => e.value),
-      ...(fromCompanion ? companionContexts() : []),
-    ])];
+    (fromCompanion ? companionContexts() :
+      [...new Set(Array.from(document.querySelectorAll(".chat-ctx:checked"), e => e.value))]);
   const productId = CHAT.restoring ? CHAT.lastProductId :
-    (($("#chat-product") && $("#chat-product").value) ? Number($("#chat-product").value)
-      : (refs.product_id || (contexts.includes("product") ? (window._chatFocusProductId || null) : null)));
+    (contexts.includes("product") ? (fromCompanion ? refs.product_id :
+      (($("#chat-product") && $("#chat-product").value) ? Number($("#chat-product").value) : refs.product_id)) : null);
   let conversationId = CHAT.restoring && CHAT.lastConversationId ? CHAT.lastConversationId :
     (window._chatConvId || null);
   // A valid conversation must exist even if the AI Workspace was never opened.
@@ -2007,10 +2059,20 @@ async function refreshAiStatus(){
     const s = await api("/api/ai/status");
     el.textContent = `· ${s.key_configured ? "Đã lưu cấu hình" : "Chưa cấu hình key"} · ${s.ai_active ? "Đã xác minh kết nối" : "Chưa xác minh"} · ${s.default_provider || "genzshop"}`;
     el.title = s.key_configured ? "API Key đã lưu an toàn. Không cần nhập lại." : "Chưa có API Key đã lưu.";
+    $("#ai-connect")?.classList.toggle("hidden", Boolean(s.key_configured && s.ai_active));
   } catch (_) { el.textContent = "· trạng thái AI không xác định"; }
 }
 async function restoreChatState(){
-  if (CHAT.inflight) return;
+  if (CHAT.inflight) {
+    // A route re-render creates new buttons. Restore the visible lock too.
+    for (const id of ["#chat-send", "#mode-chat", "#mode-deep", "#ai-scope-confirm"]) {
+      const b = $(id); if (b) b.disabled = true;
+    }
+    const stop = $("#chat-stop"); if (stop) stop.disabled = ["CANCELLING","RECONCILING"].includes(CHAT.state);
+    const status = $("#chat-working");
+    if (status) { status.classList.remove("hidden"); status.textContent = STATE_TEXT[CHAT.state] || "Đang xử lý..."; }
+    return;
+  }
   const r = await api("/api/ai/tasks/active").catch(() => ({state:"IDLE"}));
   if (!BUSY_STATES.includes(r.state)) {
     if (r.state === "UNKNOWN") {
@@ -2382,21 +2444,27 @@ async function refreshContextChips(){
   const inferred = (window._chatContextHints || inferContextHints()).filter(k => !removed.has(k));
   const selected = new Set(Array.from(box.querySelectorAll(".chat-ctx:checked"), x => x.value));
   const known = new Set(Object.keys(CONTEXT_LABELS));
-  const values = new Set([...inferred, ...Array.from(selected).filter(x => known.has(x) && !removed.has(x)),
-                           ...(window._chatAddedContexts || [])]);
+  const added = new Set((window._chatAddedContexts || []).filter(k => known.has(k) && !removed.has(k)));
+  const values = new Set([...inferred, ...Array.from(selected).filter(x => known.has(x) && !removed.has(x)), ...added]);
+  const pickerWasOpen = Boolean($("#chat-context-picker") && !$("#chat-context-picker").classList.contains("hidden"));
   if (window._chatFocusProductId && (inferred.includes("product") || selected.has("product"))) values.add("product");
   const productName = (window._products || []).find(p => p.id === window._chatFocusProductId)?.name || "sản phẩm đang mở";
   box.innerHTML = Array.from(values).map(k => `<label class="chip ${inferred.includes(k) ? "active" : ""}">
-    <input type="checkbox" class="chat-ctx" value="${k}" ${selected.has(k) || inferred.includes(k) ? "checked" : ""} onchange="toggleChip(this)">
+    <input type="checkbox" class="chat-ctx" value="${k}" ${selected.has(k) || inferred.includes(k) || added.has(k) ? "checked" : ""} onchange="toggleChip(this)">
     ${CONTEXT_LABELS[k] || esc(k)}${k === "product" && window._chatFocusProductId ? ` · ${esc(productName)}` : ""}</label>`).join("")
     || `<span class="muted">Không có ngữ cảnh tự nhận diện. Bạn vẫn có thể hỏi tự do.</span>`;
   box.insertAdjacentHTML("beforeend", `<button class="btn ghost" style="padding:4px 8px;font-size:11px" onclick="toggleContextPicker()">+ Thêm ngữ cảnh</button>
-    <div id="chat-context-picker" class="hidden" style="width:100%;display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
+    <div id="chat-context-picker" class="${pickerWasOpen ? "" : "hidden"}" style="width:100%;display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
       ${Object.entries(CONTEXT_LABELS).map(([k,l]) => `<label class="chip"><input type="checkbox" class="ctx-pick" value="${k}"
-        ${(window._chatAddedContexts || []).includes(k) ? "checked" : ""} onchange="syncAddedContexts()"> ${l}</label>`).join("")}
+        ${values.has(k) ? "checked" : ""} onchange="syncAddedContexts()"> ${l}</label>`).join("")}
     </div>`);
   const prod = $("#chat-product");
-  if (prod && window._chatFocusProductId && values.has("product")) prod.value = String(window._chatFocusProductId);
+  if (prod) {
+    prod.classList.toggle("hidden", !values.has("product"));
+    if (values.has("product") && !prod.value && window._chatFocusProductId)
+      prod.value = String(window._chatFocusProductId);
+    if (!values.has("product")) prod.value = "";
+  }
 }
 function toggleChip(el){
   const k = el.value;
@@ -2411,7 +2479,9 @@ function toggleChip(el){
 }
 function toggleContextPicker(){ $("#chat-context-picker")?.classList.toggle("hidden"); }
 function syncAddedContexts(){
-  window._chatAddedContexts = Array.from(document.querySelectorAll(".ctx-pick:checked"), x => x.value);
+  const all = Array.from(document.querySelectorAll(".ctx-pick"));
+  window._chatAddedContexts = all.filter(x => x.checked).map(x => x.value);
+  window._chatRemovedContexts = new Set(all.filter(x => !x.checked).map(x => x.value));
   refreshContextChips();
 }
 const SKILL_PROMPTS = {
@@ -2433,14 +2503,19 @@ function toggleResultPanel(){
   const ws = $("#ai-workspace"); if (!ws) return;
   ws.classList.toggle("result-hidden");
 }
-function toggleResultFullscreen(){ $("#ai-workspace")?.classList.toggle("expanded"); }
+function toggleResultFullscreen(){
+  const ws = $("#ai-workspace"); if (!ws) return;
+  const expanded = ws.classList.toggle("result-only");
+  const button = $("#result-fullscreen");
+  if (button) button.textContent = expanded ? "← Quay lại hội thoại" : "Mở rộng";
+}
 function renderResultPanel(r){
   const b = $("#ai-result-body"); if (!b || !r || !r.ok) return;
   const text = String(r.text || r.response || "");
   b.innerHTML = `<h3>Báo cáo / phân tích</h3><div>${mdSafe(text)}</div>
     <p class="muted">model ${esc(r.model || "—")} · ${(r.input_tokens||0)+(r.output_tokens||0)} tokens · ${esc(r.mode || "—")}</p>`;
-  // A report exists → open the panel, but only because there is real content.
-  $("#ai-workspace")?.classList.remove("result-hidden");
+  // Ordinary chat stays in the conversation. Only a research report opens the panel.
+  if (r.request_mode === "deep_research") $("#ai-workspace")?.classList.remove("result-hidden");
 }
 async function loadSavedResults(){
   const box = $("#saved-results"); if (!box) return;
@@ -2518,21 +2593,24 @@ function currentEntityRefs(){
   const focus = window._chatFocusProductId ? Number(window._chatFocusProductId) : null;
   const contentEl = $("#st-item") || $("#pf-item");
   const contentId = contentEl && contentEl.value ? Number(contentEl.value) : (window._activeContentId || null);
-  if (focus) { refs.product_id = focus; refs.contexts.push("product"); }
-  if (v === "research" && focus) refs.research_id = focus;
+  const productScope = ["products","catalog","hunter","compare","watchlist"].includes(v) ||
+    (v === "ai" && ((window._chatContextHints || []).includes("product") || (window._chatAddedContexts || []).includes("product")));
+  if (focus && productScope) { refs.product_id = focus; refs.contexts.push("product"); }
+  // A product ID is not a research ID.
   if (["studio", "content", "calendar", "performance-legacy"].includes(v) && contentId) {
     refs.content_id = contentId; refs.contexts.push("content");
   }
   return refs;
 }
 function openCompanion(){
+  if (current === "ai") { closeCompanion(); $("#chat-input")?.focus(); return; }
   let el = $("#ai-companion");
   if (!el) {
     el = document.createElement("aside");
     el.id = "ai-companion"; el.className = "companion";
     el.setAttribute("aria-label", "AFFtool AI Companion");
     el.innerHTML = `<header><b>AFFtool AI</b><span class="muted" id="comp-status">Sẵn sàng</span>
-      <button class="btn ghost icon-only" title="Đóng" onclick="closeCompanion()">×</button></header>
+      <button type="button" class="btn ghost icon-only" id="comp-close" title="Đóng trợ lý" aria-label="Đóng trợ lý" onclick="closeCompanion()">×</button></header>
       <div class="muted" id="comp-context"></div>
       <div id="comp-msgs" style="flex:1;overflow:auto"></div>
       <div class="comp-footer"><textarea id="comp-input" rows="3" style="width:100%"
@@ -2545,6 +2623,12 @@ function openCompanion(){
     document.body.appendChild(el);
   }
   el.classList.remove("hidden");
+  el.setAttribute("aria-hidden", "false");
+  $("#ai-companion-open")?.setAttribute("aria-expanded", "true");
+  const busy = Boolean(CHAT.inflight || BUSY_STATES.includes(CHAT.state));
+  if ($("#comp-send")) $("#comp-send").disabled = busy;
+  if ($("#comp-stop")) $("#comp-stop").disabled = !busy || ["CANCELLING","RECONCILING"].includes(CHAT.state);
+  if ($("#comp-status")) $("#comp-status").textContent = STATE_TEXT[CHAT.state] || "Sẵn sàng";
   renderCompanionContext();
   syncCompanionMessages();
 }
@@ -2574,7 +2658,12 @@ function removeCompanionContext(k){
   renderCompanionContext();
   refreshContextChips();
 }
-function closeCompanion(){ $("#ai-companion")?.classList.add("hidden"); }
+function closeCompanion(){
+  const el = $("#ai-companion");
+  if (el) { el.classList.add("hidden"); el.setAttribute("aria-hidden", "true"); }
+  $("#ai-companion-open")?.setAttribute("aria-expanded", "false");
+  // Closing the panel does not cancel, retry, or generate an AI request.
+}
 async function elevateCompanion(){
   // Same conversation + messages: reopening the workspace reuses the stored
   // conversation and never resends the last message.
@@ -2772,9 +2861,16 @@ window.addEventListener("DOMContentLoaded", () => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault(); openGlobalSearch();
     }
-    if (e.key === "Escape") closeGlobalSearch();
+    if (e.key === "Escape") {
+      if ($("#global-search-modal")) closeGlobalSearch();
+      else if ($("#ai-companion") && !$("#ai-companion").classList.contains("hidden")) closeCompanion();
+      else if (current === "ai" && $("#ai-workspace")?.classList.contains("result-only")) toggleResultFullscreen();
+    }
   });
-  $("#ai-companion-open")?.addEventListener("click", openCompanion);
+  $("#ai-companion-open")?.addEventListener("click", () => {
+    const el = $("#ai-companion");
+    if (el && !el.classList.contains("hidden")) closeCompanion(); else openCompanion();
+  });
   const shell = $("#shell");
   try {
     if (localStorage.getItem("afftool.collapsed") === "1") shell.classList.add("collapsed");

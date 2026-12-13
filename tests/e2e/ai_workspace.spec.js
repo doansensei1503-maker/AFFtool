@@ -91,9 +91,11 @@ test('Hỏi AI and Nghiên cứu sâu share one chat pipeline with explicit scop
   await expect(page.locator('#ai-mode-hint')).toContainText('dữ liệu AFFtool đã lưu');
   await page.fill('#chat-input', 'Cơ hội ngành hàng?');
   await page.click('#chat-send');
-  await expect(page.locator('#ai-mode-hint')).toContainText('Bấm Gửi lần nữa');
+  await expect(page.locator('#ai-scope-confirm')).toBeVisible();
   expect(chatCalls).toBe(0);
   await page.click('#chat-send');
+  expect(chatCalls).toBe(0);
+  await page.click('#ai-scope-confirm');
   await expect(page.locator('#chat-msgs')).toContainText('Câu trả lời dùng chung pipeline.');
   expect(chatCalls).toBe(1);
 });
