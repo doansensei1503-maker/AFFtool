@@ -1,0 +1,11 @@
+WARNING: This is a development server. Do not use it in a production deployment. Use a production WSGI server instead.
+ * Running on http://127.0.0.1:5183
+Press CTRL+C to quit
+127.0.0.1 - - [13/Dec/2026 18:24:37] "GET /api/health HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:38] "GET /api/health HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:38] "GET / HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:38] "GET /app-shell.css HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:38] "GET /api/ai/status HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:38] "GET /api/dashboard?period=week HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:39] "GET /api/health HTTP/1.1" 200 -
+127.0.0.1 - - [13/Dec/2026 18:24:39] "GET /api/products?limit=5 HTTP/1.1" 200 -
