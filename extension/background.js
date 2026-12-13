@@ -1,4 +1,4 @@
-// Background service worker: side panel + local API proxy.
+﻿// Background service worker: side panel + local API proxy.
 // SECURITY: only loopback AFFtool endpoints are reachable. The extension can
 // never call arbitrary hosts/paths, and writes require the pairing token.
 // No AI provider or API key ever lives here - only the short-lived pairing token.
@@ -208,19 +208,45 @@ async function callApi(path, { method = "GET", body = null, auth, headers: extra
   }
 }
 
+// MV3 restart-safe helpers: workers are ephemeral, so correctness lives in
+// chrome.storage and the Core task ledger. Deduplicate in-flight writes by
+// stable identity (request/task/capture) to prevent duplicate paid requests
+// after a side-panel reopen or worker restart.
+const inflight = new Map();
+function inflightKey(msg) {
+  const opts = msg.opts || {};
+  const headers = opts.headers || {};
+  const rid = String(headers['x-request-id'] || headers['X-Request-Id'] || '');
+  if (rid) return `req:${rid}`;
+  if (msg.type === 'API' && msg.path === '/api/ai/chat' && opts.body && opts.body.task_id) return `task:${opts.body.task_id}`;
+  if (msg.type === 'CAPTURE' && msg.product) return `capture:${msg.product.product_url || msg.product.name}:${msg.product.platform || ''}`;
+  return null;
+}
+function withDedupe(msg, run) {
+  const key = inflightKey(msg);
+  if (!key) return run();
+  if (inflight.has(key)) return inflight.get(key);
+  const p = Promise.resolve().then(run).finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+chrome.runtime.onInstalled?.addListener?.(() => {
+  resolveApiBase(null).then(r => { if (r.state === 'online') chrome.storage.local.set({ apiBase: r.apiBase }); }).catch(() => {});
+});
+chrome.runtime.onStartup?.addListener?.(() => { resolveApiBase(null).catch(() => {}); });
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     switch (msg.type) {
       case "API":
-        sendResponse(await callApi(msg.path, msg.opts || {}));
+        sendResponse(await withDedupe(msg, () => callApi(msg.path, msg.opts || {})));
         break;
       case "STATUS":
         sendResponse(await connectionStatus());
         break;
       case "CAPTURE": {
         const payload = { ...msg.product, source: "extension" };
-        sendResponse(await callApi("/api/extension/capture",
-          { method: "POST", body: payload, auth: true }));
+        sendResponse(await withDedupe(msg, () => callApi("/api/extension/capture",
+          { method: "POST", body: payload, auth: true })));
         break;
       }
       case "PAIR": {
@@ -248,3 +274,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   })();
   return true; // async response
 });
+
+
