@@ -414,7 +414,19 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     payload TEXT,
     error TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- Executor state (separate from the public job status above and from the
+    -- per-step state stored as JSON in step_state).
+    job_state TEXT NOT NULL DEFAULT 'queued',   -- queued / running / paused / queued_resume / queued_retry / cancelled / failed / completed
+    executor TEXT,                             -- local executor that owns this job (local_steps)
+    step_state TEXT,                           -- JSON {"steps": [...], "cursor": n}
+    generation INTEGER NOT NULL DEFAULT 0,      -- bumped on every dispatch/pause/resume/retry/cancel
+    attempt_token TEXT,                        -- token of the current attempt; stale callbacks are rejected
+    checkpoint INTEGER NOT NULL DEFAULT 0,      -- index of the next pending step
+    pause_requested INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    error_class TEXT,
+    heartbeat_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS agent_task_log (
@@ -422,7 +434,11 @@ CREATE TABLE IF NOT EXISTS agent_task_log (
     task_id INTEGER NOT NULL,
     ts TEXT NOT NULL,
     level TEXT NOT NULL,
-    message TEXT NOT NULL
+    message TEXT NOT NULL,
+    -- Step/attempt context for executor logs (nullable for legacy rows).
+    step TEXT,
+    attempt INTEGER,
+    generation INTEGER
 );
 
 -- Daily Action Center task state (stable task_key across restarts)
@@ -485,3 +501,49 @@ CREATE TABLE IF NOT EXISTS extension_pairing_codes (
     used_at TEXT,
     origin TEXT
 );
+
+-- P1 Database Performance: read-path indexes (Directive 018).
+-- Additive and idempotent; existing databases get them on next startup.
+CREATE INDEX IF NOT EXISTS idx_products_platform ON products(platform);
+CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
+CREATE INDEX IF NOT EXISTS idx_products_updated ON products(last_updated);
+CREATE INDEX IF NOT EXISTS idx_product_history_product ON product_history(product_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id, id);
+CREATE INDEX IF NOT EXISTS idx_ai_analyses_product ON ai_analyses(product_id, id);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_conversation ON ai_messages(conversation_id, id);
+CREATE INDEX IF NOT EXISTS idx_content_items_product ON content_items(product_id);
+CREATE INDEX IF NOT EXISTS idx_content_items_status ON content_items(status);
+CREATE INDEX IF NOT EXISTS idx_content_performance_item ON content_performance(content_item_id, id);
+CREATE INDEX IF NOT EXISTS idx_cost_entries_product ON cost_entries(product_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_campaigns_product ON campaigns(product_id);
+CREATE INDEX IF NOT EXISTS idx_experiments_product ON experiments(product_id);
+CREATE INDEX IF NOT EXISTS idx_viral_references_product ON viral_references(product_id, collected_at);
+CREATE INDEX IF NOT EXISTS idx_work_sessions_product ON work_sessions(product_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_affiliate_links_product ON affiliate_links(product_id);
+CREATE INDEX IF NOT EXISTS idx_ai_saved_results_created ON ai_saved_results(created_at);
+
+-- Data-version counters: one row per scope ('products', ...). Triggers bump
+-- them inside the same transaction as the data change, so a scoring cache
+-- keyed by (scope, version) is invalidated exactly when data changes.
+CREATE TABLE IF NOT EXISTS data_versions (
+    scope TEXT PRIMARY KEY,
+    version INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+INSERT OR IGNORE INTO data_versions (scope, version, updated_at)
+    VALUES ('products', 0, strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+CREATE TRIGGER IF NOT EXISTS trg_products_version_ins AFTER INSERT ON products
+BEGIN
+    UPDATE data_versions SET version = version + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE scope = 'products';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_products_version_upd AFTER UPDATE ON products
+BEGIN
+    UPDATE data_versions SET version = version + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE scope = 'products';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_products_version_del AFTER DELETE ON products
+BEGIN
+    UPDATE data_versions SET version = version + 1,
+        updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE scope = 'products';
+END;

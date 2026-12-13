@@ -52,3 +52,67 @@ def test_task_queue_lifecycle(c):
     assert any(x["message"] == "pause" for x in log)
     bad = c.post("/api/tasks", json={"title": "", "kind": "ai"})
     assert bad.status_code == 400
+
+
+def _task_row(c, tid):
+    return next(t for t in c.get("/api/tasks").get_json() if t["id"] == tid)
+
+
+def _wait_task(c, tid, predicate, timeout=5.0):
+    import time
+    end = time.monotonic() + timeout
+    row = _task_row(c, tid)
+    while time.monotonic() < end and not predicate(row):
+        time.sleep(0.02)
+        row = _task_row(c, tid)
+    return row
+
+
+def test_task_dependency_blocks_start(c):
+    a = c.post("/api/tasks", json={"title": "dep target"}).get_json()
+    b = c.post("/api/tasks", json={"title": "dep child", "depends_on": str(a["id"])}).get_json()
+    r = c.post(f"/api/tasks/{b['id']}/status", json={"status": "start"})
+    assert r.status_code == 409
+    assert "dependency" in r.get_json()["error"]
+    c.post(f"/api/tasks/{b['id']}/status", json={"status": "cancel"})
+    c.post(f"/api/tasks/{a['id']}/status", json={"status": "cancel"})
+
+
+def test_task_retry_respects_max_attempts(c):
+    t = c.post("/api/tasks", json={"title": "boom", "max_attempts": 1,
+                                   "payload": {"steps": [{"name": "boom", "action": "fail"}]}}).get_json()
+    assert c.post(f"/api/tasks/{t['id']}/status", json={"status": "start"}).get_json()["status"] == "running"
+    row = _wait_task(c, t["id"], lambda r: r["status"] == "failed")
+    assert row["status"] == "failed"
+    assert row["attempts"] == 1
+    assert row["error"]
+    r = c.post(f"/api/tasks/{t['id']}/status", json={"status": "retry"})
+    assert r.status_code == 409
+    assert "max attempts" in r.get_json()["error"]
+
+
+def test_task_stale_callback_cannot_overwrite_cancel(c):
+    t = c.post("/api/tasks", json={"title": "stale"}).get_json()
+    c.post(f"/api/tasks/{t['id']}/status", json={"status": "start"})
+    row = _task_row(c, t["id"])
+    gen, token = row["generation"], row["attempt_token"]
+    assert gen and token
+    assert c.post(f"/api/tasks/{t['id']}/status", json={"status": "cancel"}).get_json()["status"] == "cancelled"
+    r = c.post(f"/api/tasks/{t['id']}/callback",
+               json={"generation": gen, "attempt_token": token, "progress": 90})
+    assert r.status_code == 409
+    assert r.get_json()["accepted"] is False
+    assert _task_row(c, t["id"])["status"] == "cancelled"
+    assert _task_row(c, t["id"])["progress"] != 90
+
+
+def test_task_partial_step_progress(c):
+    steps = [{"name": f"s{i}", "action": "sleep", "seconds": 0.3} for i in range(4)]
+    t = c.post("/api/tasks", json={"title": "steps", "payload": {"steps": steps}}).get_json()
+    c.post(f"/api/tasks/{t['id']}/status", json={"status": "start"})
+    row = _wait_task(c, t["id"], lambda r: r["progress"] >= 25)
+    assert 25 <= row["progress"] < 100
+    row = _wait_task(c, t["id"], lambda r: r["status"] == "done", timeout=8.0)
+    assert row["status"] == "done"
+    assert row["progress"] == 100
+    assert row["checkpoint"] == len(steps)

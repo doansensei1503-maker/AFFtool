@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -246,6 +247,47 @@ def test_import_does_not_merge_two_sellers_with_same_name(tmp_path):
             "Nồi chiên điện,shopee,SKU-1,SHOP-B,1100000\n")
     result = import_csv(text, conn)
     assert result["imported"] == 2 and result["skipped_duplicates"] == 0
+
+
+# --- P0 research finance: scope propagation + Finance Engine data contract ---
+def _seed_commissions(conn, product_id):
+    conn.execute("INSERT INTO experiments (id,product_id,name,started_at) VALUES (1,?,?,?)",
+                 (product_id, "audit-exp", "2026-12-01T00:00:00+00:00"))
+    conn.execute("INSERT INTO commission_ledger (experiment_id,commission_id,state,amount,recorded_at) "
+                 "VALUES (1,'C-IN','paid',300000,?)",
+                 (datetime.now(timezone.utc).isoformat(timespec="seconds"),))
+    conn.execute("INSERT INTO commission_ledger (experiment_id,commission_id,state,amount,recorded_at) "
+                 "VALUES (1,'C-OUT','paid',900000,'2020-01-01T00:00:00+00:00')")
+    conn.commit()
+
+
+def test_workflow_finance_uses_research_window_and_engine_keys(app, c):
+    conn = seed_mixed(app)
+    _seed_commissions(conn, 1)
+    out = c.post("/api/research/workflow", json={
+        "goal": "Đánh giá hiệu suất 7 ngày", "scope_confirmed": True}).get_json()
+    assert out["ok"]
+    body = out["content"]
+    # Finance Engine contract, not the legacy keys.
+    for legacy in ('"verified_revenue"', '"roi"', '"spend"', '"orders"'):
+        assert legacy not in body
+    line = next(l for l in body.splitlines() if l.startswith('- {"accrual_revenue"'))
+    keep = json.loads(line[2:])
+    assert "profit_before_tax" in keep and "costs_total" in keep
+    # The 2020 commission is outside the 7-day research scope window.
+    assert keep["accrual_revenue"] == 300000.0
+    assert keep["cash_received"] == 300000.0
+    assert keep["window"]["since"] is not None
+
+
+def test_workflow_finance_narrow_scope_blocks_instead_of_portfolio(app, c):
+    seed_mixed(app)
+    out = c.post("/api/research/workflow", json={
+        "goal": "Đánh giá hiệu suất cho Serum vitamin C", "scope_confirmed": True}).get_json()
+    assert out["ok"] and out["scope"]["category"] == "serum"
+    assert "BLOCKED: finance theo scope" in out["content"]
+    assert '"accrual_revenue"' not in out["content"]
+    assert any("phân bổ" in m for m in out["missing"])
 
 
 # --- P0 desktop reliability (source-level, no GUI launch) ---

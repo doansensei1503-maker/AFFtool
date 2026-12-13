@@ -77,10 +77,29 @@ DATA_MIGRATIONS = (
 
 def connect(path: str) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    conn = sqlite3.connect(path)
+    # P1 Database Performance: wait for a writer instead of failing instantly,
+    # and keep the WAL-style journal in memory (never fsync-heavy rollback).
+    conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
+
+
+def data_version(conn: sqlite3.Connection, scope: str = "products") -> int:
+    """Current data version for a scope (bumped by triggers on write).
+
+    Cache keys use this value: any product INSERT/UPDATE/DELETE invalidates
+    every cached score for that scope in the same transaction.
+    """
+    try:
+        row = conn.execute("SELECT version FROM data_versions WHERE scope=?",
+                           (scope,)).fetchone()
+        return int(row["version"]) if row else 0
+    except sqlite3.OperationalError:
+        return 0
 
 
 # Columns compared against period windows. Directive 017: one timestamp format

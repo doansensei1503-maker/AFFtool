@@ -315,6 +315,39 @@ def create_app(config: dict | None = None) -> Flask:
                        runtime={"platform": os.name, "pid": os.getpid()})
 
     # ---------- products ----------
+    # P1 Database Performance: scoring cache keyed by (data version, formula
+    # version, product id). A product write bumps the data version through a
+    # SQLite trigger, so stale scores can never be served.
+    SCORE_FORMULA_VERSION = "score-v1"
+    _score_cache: dict = {}
+    _score_cache_max = 20000
+
+    def _scored(p: dict) -> dict:
+        key = (db.data_version(conn(), "products"), SCORE_FORMULA_VERSION, p.get("id"))
+        hit = _score_cache.get(key)
+        if hit is not None:
+            return hit
+        s = score_product(p)
+        gate = compliance_gate(p)
+        result = {
+            "opportunity_score": s["score"],
+            "confidence": s["confidence"],
+            "completeness": s.get("completeness"),
+            "reliability": s.get("reliability"),
+            "components": s["components"],
+            "score_assumptions": s.get("assumptions", []),
+            "classification": classify(s["score"], s["confidence"], s["components"]),
+            "compliance": gate,
+        }
+        if len(_score_cache) >= _score_cache_max:
+            _score_cache.clear()  # bounded memory: a full miss is never wrong
+        _score_cache[key] = result
+        return result
+
+    def _scored_one(row: dict) -> dict:
+        row.update(_scored(row))
+        return row
+
     def _enrich(p: dict) -> dict:
         scored = score_product(p)
         p["opportunity_score"] = scored["score"]
@@ -327,10 +360,120 @@ def create_app(config: dict | None = None) -> Flask:
         p["compliance"] = compliance_gate(p)
         return p
 
+    # Fields the list rows actually render (light projection: no notes, no
+    # raw review text, no full profile). Detail loads on demand via
+    # GET /api/products/<id>.
+    LIST_COLUMNS = (
+        "id", "product_id", "name", "category", "platform", "price",
+        "commission_rate", "commission_amount", "sales_volume", "rating",
+        "review_count", "return_risk", "competition_level", "purchase_intent",
+        "content_opportunity", "seller_trust", "commission_stability", "source",
+        "collected_at", "data_status", "confidence", "permission_status",
+        "last_updated",
+    )
+
+    def _int_arg(name: str, default=None, lo: int | None = 0, hi: int | None = None):
+        raw = request.args.get(name)
+        if raw in (None, ""):
+            return default
+        try:
+            v = int(raw)
+        except ValueError:
+            return default
+        if lo is not None:
+            v = max(lo, v)
+        if hi is not None:
+            v = min(hi, v)
+        return v
+
+    def _like(q: str) -> str:
+        """Escape LIKE wildcards so a user query is matched literally."""
+        return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+    def _product_list_query(args):
+        """Server-side filter + optional page for /api/products.
+
+        Opt-in params only: q, platform, category, data_status,
+        sort=id|name|price|score, min_score, page, limit. Without `limit` the
+        full list is returned exactly as before, so existing callers keep
+        working unchanged.
+        """
+        where, params = ["1=1"], []
+        q = str(args.get("q") or "").strip()[:120]
+        if q:
+            where.append("lower(name) LIKE ? ESCAPE '\\'")
+            params.append(_like(q.lower()))
+        for name, col in (("platform", "platform"), ("category", "category"),
+                          ("data_status", "data_status")):
+            v = str(args.get(name) or "").strip()
+            if v:
+                where.append(f"{col} = ?")
+                params.append(v)
+        sort = str(args.get("sort") or "id")
+        order = {"id": "id DESC", "name": "name COLLATE NOCASE ASC",
+                 "price": "price IS NULL, price ASC"}.get(sort, "id DESC")
+        cols = ", ".join(LIST_COLUMNS)
+        clause = " AND ".join(where)
+        total = db.query(conn(), f"SELECT COUNT(*) AS n FROM products WHERE {clause}",
+                         params)[0]["n"]
+        sql = f"SELECT {cols} FROM products WHERE {clause} ORDER BY {order}"
+        page_size = _int_arg("limit", None, 1, 500)
+        page = _int_arg("page", 1, 1) or 1
+        paginated = page_size is not None
+        if paginated:
+            sql += " LIMIT ? OFFSET ?"
+            params = params + [page_size, (page - 1) * page_size]
+        rows = [_scored_one(r) for r in db.query(conn(), sql, params)]
+        min_score = args.get("min_score")
+        if min_score not in (None, ""):
+            try:
+                floor = float(min_score)
+                rows = [r for r in rows if (r["opportunity_score"] or -1) >= floor]
+            except ValueError:
+                pass
+        if sort == "score":
+            rows.sort(key=lambda r: (r["opportunity_score"] is None, -(r["opportunity_score"] or 0)))
+        if paginated:
+            return {"items": rows, "total": total, "page": page, "limit": page_size,
+                    "has_more": page * page_size < total}
+        return rows
+
     @app.get("/api/products")
     def list_products():
-        rows = db.query(conn(), "SELECT * FROM products ORDER BY id DESC")
-        return jsonify([_enrich(r) for r in rows])
+        return jsonify(_product_list_query(request.args))
+
+    @app.get("/api/search")
+    def global_search():
+        """Server-side global search across local products, conversations and
+        content items. Replaces the client-side JSON.stringify filter that
+        loaded three full lists. Opt-in scope/limit params with safe defaults."""
+        q = str(request.args.get("q") or "").strip()[:120]
+        scope = str(request.args.get("scope") or "all")
+        limit = _int_arg("limit", 10, 1, 50) or 10
+        like = _like(q.lower())
+        c = conn()
+        products, convs, items = [], [], []
+        if q and scope in ("all", "products"):
+            rows = db.query(c, f"""SELECT {', '.join(LIST_COLUMNS)} FROM products
+                WHERE lower(name) LIKE ? ESCAPE '\\'
+                   OR lower(COALESCE(platform,'')) LIKE ? ESCAPE '\\'
+                   OR lower(COALESCE(category,'')) LIKE ? ESCAPE '\\'
+                   OR lower(COALESCE(shop_name,'')) LIKE ? ESCAPE '\\'
+                   OR lower(COALESCE(product_id,'')) LIKE ? ESCAPE '\\'
+                ORDER BY id DESC LIMIT ?""", (like, like, like, like, like, limit))
+            products = [_scored_one(r) for r in rows]
+        if q and scope in ("all", "conversations"):
+            convs = db.query(c, """SELECT id, title, updated_at, pinned FROM ai_conversations
+                WHERE archived=0 AND lower(title) LIKE ? ESCAPE '\\'
+                ORDER BY pinned DESC, updated_at DESC LIMIT ?""", (like, limit))
+        if q and scope in ("all", "content"):
+            items = db.query(c, """SELECT id, title, product_id, platform, status, publish_date
+                FROM content_items WHERE lower(COALESCE(title,'')) LIKE ? ESCAPE '\\'
+                ORDER BY id DESC LIMIT ?""", (like, limit))
+        return jsonify(query=q, scope=scope,
+                       products=products, conversations=convs, content=items,
+                       counts={"products": len(products), "conversations": len(convs),
+                               "content": len(items)})
 
     @app.post("/api/products")
     def create_product():
@@ -592,7 +735,222 @@ def create_app(config: dict | None = None) -> Flask:
             life.finish(conn(), tid, result=payload, gateway_confirmed=True)
         return jsonify(payload)
 
-    # ---------- Milestone 5 — local task queue ----------
+    # ---------- Milestone 5 — local task queue with a real local executor ----------
+    import threading as _threading
+    import uuid as _uuid
+
+    _TASK_EXEC_LOCK = _threading.Lock()   # one local step executes at a time
+    _TASK_WORKERS = {}
+    _TASK_WORKERS_GUARD = _threading.Lock()
+
+    # Additive columns kept in sync with app/schema.sql. Applied here (not in
+    # app/db.py) so an existing database upgrades in place without data loss.
+    _TASK_COLUMNS = (
+        ("job_state", "TEXT NOT NULL DEFAULT 'queued'"),
+        ("executor", "TEXT"),
+        ("step_state", "TEXT"),
+        ("generation", "INTEGER NOT NULL DEFAULT 0"),
+        ("attempt_token", "TEXT"),
+        ("checkpoint", "INTEGER NOT NULL DEFAULT 0"),
+        ("pause_requested", "INTEGER NOT NULL DEFAULT 0"),
+        ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+        ("error_class", "TEXT"),
+        ("heartbeat_at", "TEXT"),
+    )
+    _TASK_LOG_COLUMNS = (("step", "TEXT"), ("attempt", "INTEGER"), ("generation", "INTEGER"))
+
+    def _task_migrate(c):
+        for table, columns in (("agent_tasks", _TASK_COLUMNS), ("agent_task_log", _TASK_LOG_COLUMNS)):
+            cols = {r["name"] for r in db.query(c, f"PRAGMA table_info({table})")}
+            for name, decl in columns:
+                if name not in cols:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        c.commit()
+
+    def _task_row(c, tid):
+        rows = db.query(c, "SELECT * FROM agent_tasks WHERE id=?", (tid,))
+        return rows[0] if rows else None
+
+    def _task_log(c, tid, level, message, step=None, attempt=None, generation=None):
+        db.execute(c, "INSERT INTO agent_task_log (task_id,ts,level,message,step,attempt,generation) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                   (tid, _now(), level, message, step, attempt, generation))
+
+    def _task_steps(row):
+        """Return (steps, cursor) from the persisted step_state or the payload."""
+        try:
+            state = json.loads(row.get("step_state") or "{}")
+        except (TypeError, ValueError):
+            state = {}
+        steps = state.get("steps") if isinstance(state, dict) else None
+        if not isinstance(steps, list) or not steps:
+            try:
+                payload = json.loads(row.get("payload") or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            raw = payload.get("steps") if isinstance(payload, dict) else None
+            steps = raw if isinstance(raw, list) else []
+        norm = []
+        for i, item in enumerate(steps):
+            item = item if isinstance(item, dict) else {"name": str(item)}
+            norm.append({"name": str(item.get("name") or f"step-{i+1}"),
+                         "action": str(item.get("action") or "noop"),
+                         "seconds": item.get("seconds"),
+                         "detail": item.get("detail"),
+                         "state": str(item.get("state") or "pending")})
+        try:
+            cursor = int((state or {}).get("cursor") or 0)
+        except (TypeError, ValueError):
+            cursor = 0
+        return {"steps": norm, "cursor": max(0, min(cursor, len(norm)))}
+
+    def _task_progress(state):
+        total = len(state["steps"])
+        return 0 if not total else int(round(100 * state["cursor"] / total))
+
+    def _task_dependency_error(c, row):
+        raw = str(row.get("depends_on") or "").strip()
+        if not raw:
+            return None
+        ids = []
+        for part in raw.replace(";", ",").replace(" ", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                ids.append(int(part))
+            except ValueError:
+                return f"invalid dependency: {part}"
+        for dep in ids:
+            drow = _task_row(c, dep)
+            if not drow:
+                return f"dependency {dep} not found"
+            if str(drow.get("status") or "") not in ("done", "completed"):
+                return f"dependency {dep} is {drow.get('status')}"
+        return None
+
+    def _task_spawn(tid, generation, token):
+        t = _threading.Thread(target=_task_worker, args=(tid, generation, token),
+                              daemon=True, name=f"afftool-task-{tid}")
+        with _TASK_WORKERS_GUARD:
+            _TASK_WORKERS[tid] = t
+        t.start()
+
+    def _task_sleep(c, tid, generation, token, seconds):
+        """Cooperative sleep: returns True when pause/cancel/stale interrupted it."""
+        try:
+            remaining = max(0.0, min(float(seconds or 0), 5.0))
+        except (TypeError, ValueError):
+            remaining = 0.0
+        end = time.monotonic() + remaining
+        while time.monotonic() < end:
+            row = _task_row(c, tid)
+            if (not row or int(row["generation"] or 0) != generation
+                    or (row["attempt_token"] or "") != token
+                    or row["cancel_requested"] or row["pause_requested"]):
+                return True
+            time.sleep(min(0.02, max(0.0, end - time.monotonic())))
+        return False
+
+    def _task_worker(tid, generation, token):
+        """Local executor: runs offline steps one at a time, persisting each step."""
+        c = db.connect(app.config["DB_PATH"])
+        try:
+            while True:
+                row = _task_row(c, tid)
+                if (not row or int(row["generation"] or 0) != generation
+                        or (row["attempt_token"] or "") != token):
+                    return  # stale worker: a newer generation owns the task
+                if row["cancel_requested"] or row["job_state"] == "cancelled":
+                    return
+                if row["job_state"] in ("queued_resume", "queued_retry"):
+                    db.execute(c, "UPDATE agent_tasks SET status='running', job_state='running', updated_at=? "
+                                  "WHERE id=? AND generation=? AND attempt_token=?",
+                               (_now(), tid, generation, token))
+                    continue
+                if row["pause_requested"] and row["job_state"] != "paused":
+                    db.execute(c, "UPDATE agent_tasks SET status='paused', job_state='paused', "
+                                  "heartbeat_at=?, updated_at=? WHERE id=? AND generation=? AND attempt_token=?",
+                               (_now(), _now(), tid, generation, token))
+                    _task_log(c, tid, "info", "pause", generation=generation)
+                    continue
+                if row["job_state"] == "paused":
+                    time.sleep(0.05)
+                    continue
+                state = _task_steps(row)
+                steps, cursor = state["steps"], state["cursor"]
+                if cursor >= len(steps):
+                    if steps:
+                        db.execute(c, "UPDATE agent_tasks SET status='done', job_state='completed', progress=100, "
+                                      "checkpoint=?, heartbeat_at=?, updated_at=? "
+                                      "WHERE id=? AND generation=? AND attempt_token=?",
+                                   (cursor, _now(), _now(), tid, generation, token))
+                        _task_log(c, tid, "info", "completed", generation=generation)
+                        return
+                    time.sleep(0.1)  # no steps yet: keep the executor alive for pause/cancel
+                    continue
+                step = steps[cursor]
+                with _TASK_EXEC_LOCK:
+                    row = _task_row(c, tid)
+                    if (not row or int(row["generation"] or 0) != generation
+                            or (row["attempt_token"] or "") != token
+                            or row["cancel_requested"] or row["pause_requested"]):
+                        continue
+                    try:
+                        action = step["action"]
+                        if action == "noop":
+                            pass
+                        elif action == "sleep":
+                            if _task_sleep(c, tid, generation, token, step.get("seconds") or 0.5):
+                                continue  # pause/cancel: step stays pending, checkpoint unchanged
+                        elif action == "fail":
+                            raise RuntimeError(step.get("detail") or "step failed")
+                        else:
+                            raise ValueError(f"unsupported step action: {action}")
+                        step["state"] = "done"
+                    except Exception as exc:  # noqa: BLE001 - a step failure fails the task
+                        step["state"] = "failed"
+                        step["detail"] = str(exc)[:200]
+                        state["steps"] = steps
+                        db.execute(c, "UPDATE agent_tasks SET step_state=?, status='failed', job_state='failed', "
+                                      "error=?, error_class='STEP_ERROR', progress=?, heartbeat_at=?, updated_at=? "
+                                      "WHERE id=? AND generation=? AND attempt_token=?",
+                                   (json.dumps(state, ensure_ascii=False), str(exc)[:300], _task_progress(state),
+                                    _now(), _now(), tid, generation, token))
+                        _task_log(c, tid, "error", f"step failed: {step['name']}: {exc}",
+                                  step=step["name"], generation=generation)
+                        return
+                    state["steps"] = steps
+                    state["cursor"] = cursor + 1
+                    db.execute(c, "UPDATE agent_tasks SET step_state=?, checkpoint=?, progress=?, heartbeat_at=?, updated_at=? "
+                                  "WHERE id=? AND generation=? AND attempt_token=?",
+                               (json.dumps(state, ensure_ascii=False), state["cursor"], _task_progress(state),
+                                _now(), _now(), tid, generation, token))
+                    _task_log(c, tid, "info", f"step done: {step['name']}",
+                              step=step["name"], generation=generation)
+                time.sleep(0.01)
+        finally:
+            c.close()
+            with _TASK_WORKERS_GUARD:
+                if _TASK_WORKERS.get(tid) is _threading.current_thread():
+                    _TASK_WORKERS.pop(tid, None)
+
+    # Startup crash recovery: a task left "running" has no live worker in this
+    # process. Requeue it from its persisted checkpoint instead of duplicating
+    # finished steps; generation+1 invalidates any stale executor callback.
+    _task_boot = db.connect(app.config["DB_PATH"])
+    try:
+        _task_migrate(_task_boot)
+        for _r in db.query(_task_boot, "SELECT * FROM agent_tasks WHERE job_state='running'"):
+            _gen = int(_r["generation"] or 0) + 1
+            db.execute(_task_boot, "UPDATE agent_tasks SET status='queued', job_state='queued_resume', "
+                                  "generation=?, attempt_token=NULL, pause_requested=0, updated_at=? WHERE id=?",
+                       (_gen, _now(), _r["id"]))
+            _task_log(_task_boot, _r["id"], "warn",
+                      f"recovered after crash; resume from checkpoint {_r['checkpoint']}", generation=_gen)
+    finally:
+        _task_boot.close()
+
     @app.get("/api/tasks")
     def tasks_list():
         return jsonify(db.query(conn(), "SELECT * FROM agent_tasks ORDER BY priority DESC,id"))
@@ -621,25 +979,151 @@ def create_app(config: dict | None = None) -> Flask:
     @app.post("/api/tasks/<int:tid>/status")
     def tasks_status(tid):
         d = request.get_json(silent=True) or {}
-        status = str(d.get("status") or "")
-        allowed = {"start": ("running", "queued"), "pause": ("paused", "running"), "resume": ("queued", "paused"),
-                   "cancel": ("cancelled", None), "retry": ("queued", "failed"),
-                   "done": ("done", "running")}
-        if status not in allowed:
+        action = str(d.get("status") or "")
+        if action not in ("start", "pause", "resume", "cancel", "retry", "done"):
             return jsonify(error="invalid status action"), 400
-        target, required = allowed[status]
         c = conn()
-        row = db.query(c, "SELECT * FROM agent_tasks WHERE id=?", (tid,))
+        row = _task_row(c, tid)
         if not row:
             return jsonify(error="not found"), 404
-        if required and row[0]["status"] != required:
-            return jsonify(error=f"cannot {status} from {row[0]['status']}"), 409
-        extra = ""
-        if status == "retry":
-            extra = ", attempts=attempts+1"
-        db.execute(c, f"UPDATE agent_tasks SET status=?,updated_at=?{extra} WHERE id=?", (target, _now(), tid))
-        db.execute(c, "INSERT INTO agent_task_log (task_id,ts,level,message) VALUES (?,?,'info',?)", (tid, _now(), status))
-        return jsonify(ok=True, status=target)
+
+        if action == "start":
+            if row["status"] == "running" and row["job_state"] == "running":
+                return jsonify(ok=True, status="running")
+            if row["status"] not in ("queued", "running"):
+                return jsonify(error=f"cannot start from {row['status']}"), 409
+            if row["kind"] != "local":
+                return jsonify(error=f"unsupported task kind for local executor: {row['kind']}"), 409
+            dep = _task_dependency_error(c, row)
+            if dep:
+                return jsonify(error=dep), 409
+            if int(row["attempts"] or 0) >= int(row["max_attempts"] or 1):
+                return jsonify(error="max attempts reached"), 409
+            state = _task_steps(row)
+            for s in state["steps"]:
+                if s["state"] == "failed":
+                    s["state"] = "pending"
+            generation = int(row["generation"] or 0) + 1
+            token = _uuid.uuid4().hex
+            attempts = int(row["attempts"] or 0) + 1
+            db.execute(c, "UPDATE agent_tasks SET status='running', job_state='running', executor='local_steps', "
+                          "step_state=?, generation=?, attempt_token=?, attempts=?, checkpoint=?, progress=?, "
+                          "pause_requested=0, cancel_requested=0, error=NULL, error_class=NULL, heartbeat_at=?, updated_at=? "
+                          "WHERE id=?",
+                       (json.dumps(state, ensure_ascii=False), generation, token, attempts, state["cursor"],
+                        _task_progress(state), _now(), _now(), tid))
+            _task_log(c, tid, "info", f"started attempt {attempts}", generation=generation)
+            _task_spawn(tid, generation, token)
+            return jsonify(ok=True, status="running")
+
+        if action == "pause":
+            if row["status"] != "running" or row["job_state"] != "running" or not row["executor"]:
+                return jsonify(error=f"cannot pause from {row['status']}"), 409
+            db.execute(c, "UPDATE agent_tasks SET pause_requested=1, updated_at=? WHERE id=?", (_now(), tid))
+            confirmed = False
+            deadline = time.monotonic() + 2.0
+            pc = db.connect(app.config["DB_PATH"])
+            try:
+                while time.monotonic() < deadline:
+                    cur = _task_row(pc, tid)
+                    if cur and cur["job_state"] == "paused":
+                        confirmed = True
+                        break
+                    time.sleep(0.02)
+            finally:
+                pc.close()
+            if not confirmed:
+                return jsonify(error="executor did not confirm pause"), 409
+            return jsonify(ok=True, status="paused")
+
+        if action == "resume":
+            if row["status"] != "paused":
+                return jsonify(error=f"cannot resume from {row['status']}"), 409
+            state = _task_steps(row)
+            if any(s["state"] != "done" for s in state["steps"][:state["cursor"]]):
+                return jsonify(error="invalid checkpoint"), 409
+            dep = _task_dependency_error(c, row)
+            if dep:
+                return jsonify(error=dep), 409
+            generation = int(row["generation"] or 0) + 1
+            token = _uuid.uuid4().hex
+            db.execute(c, "UPDATE agent_tasks SET status='queued', job_state='queued_resume', generation=?, "
+                          "attempt_token=?, pause_requested=0, checkpoint=?, updated_at=? WHERE id=?",
+                       (generation, token, state["cursor"], _now(), tid))
+            _task_log(c, tid, "info", f"resume from checkpoint {state['cursor']}", generation=generation)
+            _task_spawn(tid, generation, token)
+            return jsonify(ok=True, status="queued")
+
+        if action == "retry":
+            if row["status"] != "failed":
+                return jsonify(error=f"cannot retry from {row['status']}"), 409
+            if int(row["attempts"] or 0) >= int(row["max_attempts"] or 1):
+                return jsonify(error="max attempts reached"), 409
+            generation = int(row["generation"] or 0) + 1
+            db.execute(c, "UPDATE agent_tasks SET status='queued', job_state='queued_retry', generation=?, "
+                          "attempt_token=NULL, pause_requested=0, cancel_requested=0, error=NULL, error_class=NULL, "
+                          "updated_at=? WHERE id=?", (generation, _now(), tid))
+            _task_log(c, tid, "info", "retry queued", generation=generation)
+            return jsonify(ok=True, status="queued")
+
+        if action == "cancel":
+            generation = int(row["generation"] or 0) + 1
+            db.execute(c, "UPDATE agent_tasks SET status='cancelled', job_state='cancelled', cancel_requested=1, "
+                          "pause_requested=0, generation=?, updated_at=? WHERE id=?",
+                       (generation, _now(), tid))
+            _task_log(c, tid, "info", "cancel", generation=generation)
+            return jsonify(ok=True, status="cancelled")
+
+        # done: only a genuinely completed executor may be marked done.
+        if row["status"] != "running" or row["job_state"] != "completed":
+            return jsonify(error="executor has not completed"), 409
+        db.execute(c, "UPDATE agent_tasks SET status='done', job_state='completed', progress=100, updated_at=? WHERE id=?",
+                   (_now(), tid))
+        _task_log(c, tid, "info", "done")
+        return jsonify(ok=True, status="done")
+
+    @app.post("/api/tasks/<int:tid>/callback")
+    def tasks_callback(tid):
+        """Executor callback. Rejected once the generation/attempt token is stale."""
+        d = request.get_json(silent=True) or {}
+        try:
+            generation = int(d.get("generation"))
+        except (TypeError, ValueError):
+            return jsonify(error="generation required"), 400
+        token = str(d.get("attempt_token") or "")
+        if not token:
+            return jsonify(error="attempt_token required"), 400
+        c = conn()
+        row = _task_row(c, tid)
+        if not row:
+            return jsonify(error="not found"), 404
+        if row["status"] == "cancelled" or row["cancel_requested"] or row["job_state"] == "cancelled":
+            return jsonify(error="stale callback: task cancelled", accepted=False), 409
+        if int(row["generation"] or 0) != generation or (row["attempt_token"] or "") != token:
+            return jsonify(error="stale callback: generation/attempt mismatch", accepted=False), 409
+        event = str(d.get("event") or "progress")
+        if event == "failed":
+            cur = c.execute("UPDATE agent_tasks SET status='failed', job_state='failed', error=?, "
+                            "error_class='CALLBACK_ERROR', updated_at=? WHERE id=? AND generation=? "
+                            "AND attempt_token=? AND status!='cancelled'",
+                            (str(d.get("error") or "callback failure")[:300], _now(), tid, generation, token))
+            c.commit()
+            if cur.rowcount == 0:
+                return jsonify(error="stale callback", accepted=False), 409
+            _task_log(c, tid, "error", "callback failed", generation=generation)
+            return jsonify(ok=True, accepted=True, status="failed")
+        try:
+            progress = max(0, min(100, int(d.get("progress"))))
+        except (TypeError, ValueError):
+            return jsonify(error="progress required"), 400
+        cur = c.execute("UPDATE agent_tasks SET progress=?, heartbeat_at=?, updated_at=? WHERE id=? AND generation=? "
+                        "AND attempt_token=? AND status!='cancelled' AND cancel_requested=0",
+                        (progress, _now(), _now(), tid, generation, token))
+        c.commit()
+        if cur.rowcount == 0:
+            return jsonify(error="stale callback", accepted=False), 409
+        _task_log(c, tid, "info", f"callback progress {progress}", generation=generation)
+        return jsonify(ok=True, accepted=True, progress=progress)
 
     @app.get("/api/tasks/<int:tid>/log")
     def tasks_log(tid):
@@ -1315,6 +1799,36 @@ def create_app(config: dict | None = None) -> Flask:
                            research_id=research_id, result_id=research_id, task_id=task_row_id,
                            scope=scope, missing=missing, data_version=data_version,
                            content=report, generated_at=now)
+        finance_result = None
+
+        def scoped_portfolio_finance():
+            """Finance for the SAME research scope, or explicit missing data.
+
+            Finance Engine exposes portfolio flows in a window but has no
+            per-product allocation. When the scope narrows the product set we
+            must NOT show portfolio-wide numbers as if they were scoped.
+            """
+            nonlocal finance_result
+            if finance_result is not None:
+                return finance_result
+            all_ids = sorted({r["id"] for r in read("SELECT id FROM products")})
+            if sorted(set(scoped_ids)) != all_ids:
+                finance_result = (None, "finance theo scope: chưa hỗ trợ phân bổ doanh thu/chi phí "
+                                        "theo từng sản phẩm (không thay bằng số liệu toàn portfolio)")
+                return finance_result
+            days = scope.get("days")
+            if days:
+                from datetime import timedelta
+                end = datetime.now(timezone.utc)
+                start = end - timedelta(days=int(days))
+                # Open-ended upper bound: a row recorded in the same second as
+                # "now" must not fall outside the half-open window.
+                since, until = start.isoformat(timespec="seconds"), None
+            else:
+                since, until = None, None
+            finance_result = (portfolio_finance(conn(), since, until), "")
+            return finance_result
+
         placeholders = ",".join("?" for _ in scoped_ids)
         queries = {
             "reviews": ("SELECT id,product_id,rating,review_text,source_url,collected_at FROM reviews "
@@ -1365,9 +1879,11 @@ def create_app(config: dict | None = None) -> Flask:
         if "customer" in tpl["steps"] and not reviews:
             missing.append("review có rating/xác thực để phân loại cảm xúc")
         if "performance" in tpl["steps"]:
-            f = portfolio_finance(conn())
-            if f.get("verified_revenue") in (None, 0):
-                missing.append("doanh thu verified theo scope")
+            f, fin_missing = scoped_portfolio_finance()
+            if fin_missing:
+                missing.append(fin_missing)
+            elif not f.get("accrual_revenue"):
+                missing.append("doanh thu accrual trong scope")
         partial = "; ".join(missing) if missing else "không có phát hiện thiếu dữ liệu trong scope"
 
         lines = [f"# {tpl['name']}", "", f"- Mục tiêu: {goal}",
@@ -1442,10 +1958,20 @@ def create_app(config: dict | None = None) -> Flask:
                       f"- Chủ đề khách hàng: {pain_topics}.",
                       "- Chưa tự đăng; tạo bản nháp và lịch sau khi người dùng xác nhận.", ""]
         if "performance" in tpl["steps"]:
-            f = portfolio_finance(conn())
-            keep = {k: f.get(k) for k in ("revenue", "verified_revenue", "profit", "orders", "spend", "roi") if f.get(k) is not None}
-            lines += ["## Hiệu suất verified", "- " + json.dumps(keep, ensure_ascii=False),
-                      "- Pending/forecast/adjusted chưa xác minh không tính vào verified revenue.", ""]
+            f, fin_missing = scoped_portfolio_finance()
+            if fin_missing:
+                lines += ["## Hiệu suất verified", f"- BLOCKED: {fin_missing}",
+                          "- Không hiển thị số liệu toàn portfolio thay cho phạm vi nghiên cứu.", ""]
+            else:
+                keep = {"accrual_revenue": f.get("accrual_revenue"),
+                        "cash_received": f.get("cash_received"),
+                        "costs_total": (f.get("costs") or {}).get("total"),
+                        "profit_before_tax": f.get("profit_before_tax"),
+                        "verified_position": (f.get("position") or {}).get("verified"),
+                        "pending_position": (f.get("position") or {}).get("pending"),
+                        "window": f.get("window")}
+                lines += ["## Hiệu suất verified", "- " + json.dumps(keep, ensure_ascii=False),
+                          "- Pending/forecast/adjusted chưa xác minh không tính vào verified revenue.", ""]
 
         lines += ["## AI analysis", "- KHÔNG gọi AI trong workflow local. Mở AFFtool AI → Nghiên cứu sâu để tổng hợp có ngữ cảnh (tối đa 1 generation).", ""]
         report = "\n".join(lines)
@@ -2225,12 +2751,14 @@ def create_app(config: dict | None = None) -> Flask:
         rows = db.query(c, sql, params)
         out = []
         for p in rows:
-            s = score_product(p)
-            gate = compliance_gate(p)
+            sc = _scored(p)  # cached by data version + formula version
+            s = {"score": sc["opportunity_score"], "confidence": sc["confidence"],
+                 "completeness": sc["completeness"], "reliability": sc["reliability"],
+                 "components": sc["components"], "assumptions": sc["score_assumptions"]}
             out.append({**p, "opportunity_score": s["score"], "confidence": s["confidence"],
                         "completeness": s["completeness"], "reliability": s["reliability"],
-                        "class": classify(s["score"], s["confidence"], s["components"]),
-                        "compliance": gate, "promotable": promotable(p, s),
+                        "class": sc["classification"],
+                        "compliance": sc["compliance"], "promotable": promotable(p, s),
                         "missing_data": [k for k, v in s["components"].items() if v is None],
                         "score_components": s["components"], "score_assumptions": s["assumptions"]})
         def _num_arg(name):
@@ -2653,15 +3181,31 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/content-items")
     def list_content_items():
+        """Light list projection (no script/hook bodies); opt-in page params.
+
+        Detail stays available via GET /api/content-items/<id> and the
+        calendar/performance routes. Existing callers get the same full list.
+        """
         args = request.args
-        sql, params = "SELECT * FROM content_items WHERE 1=1", []
+        sql, params = """SELECT id, campaign_id, product_id, draft_id, platform, title,
+                                status, publish_date, created_at, updated_at
+                         FROM content_items WHERE 1=1""", []
         if args.get("status"):
             sql += " AND status=?"
             params.append(args["status"])
         if args.get("platform"):
             sql += " AND platform=?"
             params.append(args["platform"])
-        return jsonify(db.query(conn(), sql + " ORDER BY id DESC", params))
+        if args.get("product_id"):
+            sql += " AND product_id=?"
+            params.append(args["product_id"])
+        sql += " ORDER BY id DESC"
+        limit = _int_arg("limit", None, 1, 500)
+        if limit is not None:
+            page = _int_arg("page", 1, 1) or 1
+            sql += " LIMIT ? OFFSET ?"
+            params += [limit, (page - 1) * limit]
+        return jsonify(db.query(conn(), sql, params))
 
     @app.delete("/api/content-items/<int:cid>")
     def delete_content_item(cid):

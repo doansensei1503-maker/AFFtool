@@ -1451,7 +1451,9 @@ function hunterApply(){
   go("hunter", true);
 }
 async function editProduct(id){
-  const p = (window._products || []).find(x => x.id === id) || (await api(`/api/products/${id}`));
+  // On-demand detail: list rows are light projections and may omit fields.
+  const p = await api(`/api/products/${id}`).catch(() =>
+    (window._products || []).find(x => x.id === id));
   const fields = [["name","Tên"],["price","Giá"],["commission_rate","Hoa hồng %"],["sales_volume","Doanh số"],
     ["rating","Rating"],["review_count","Số review"],["permission_status","Quyền (granted/denied/unknown)"],
     ["category","Ngành hàng"],["platform","Nền tảng"],["notes","Ghi chú"]];
@@ -1480,6 +1482,7 @@ async function openIntel(id){
   const out = $("#intel-out");
   if (!out) return;
   out.innerHTML = `<p class="muted">Đang tải…</p>`;
+  await api(`/api/products/${id}`).catch(() => null);  // exact entity ready before rendering
   const past = await api(`/api/products/${id}/analyses`);
   out.innerHTML = `<div class="card" style="margin-top:14px">
     <h3>AI INTELLIGENCE · sản phẩm #${id}</h3>
@@ -2932,25 +2935,34 @@ async function openGlobalSearch(prefill = "") {
 }
 function closeGlobalSearch(){ $("#global-search-modal")?.remove(); }
 let gsTimer = null;
+let gsSeq = 0;  // stale-response protection: only the newest query may paint
 function debounceGlobalSearch(){ clearTimeout(gsTimer); gsTimer = setTimeout(runGlobalSearch, 180); }
 async function runGlobalSearch(){
-  const q = ($("#gs-input")?.value || "").trim().toLowerCase();
+  const q = ($("#gs-input")?.value || "").trim();
   const box = $("#gs-results");
   if (!box) return;
+  const seq = ++gsSeq;
   if (q.length < 2) { box.innerHTML = `<p class="muted">Nhập ít nhất 2 ký tự.</p>`; return; }
   box.innerHTML = `<p class="muted">Đang tìm…</p>`;
-  const [products, convs, items] = await Promise.all([
-    api("/api/products").catch(() => []), api("/api/ai/conversations").catch(() => []),
-    api("/api/content-items").catch(() => [])]);
-  const hit = (x) => JSON.stringify(x).toLowerCase().includes(q);
-  const ps = (Array.isArray(products) ? products : []).filter(hit).slice(0, 8);
-  const cs = (Array.isArray(convs) ? convs : []).filter(hit).slice(0, 6);
-  const is = (Array.isArray(items) ? items : []).filter(hit).slice(0, 6);
+  // Server-side search: no full product/conversation/content lists in memory.
+  const r = await api(`/api/search?q=${encodeURIComponent(q)}&limit=8`).catch(() => null);
+  if (seq !== gsSeq) return;  // a newer keystroke already started: drop this one
+  if (!r) { box.innerHTML = `<div class="empty-state">Không tìm được (lỗi kết nối).</div>`; return; }
+  const ps = Array.isArray(r.products) ? r.products : [];
+  const cs = Array.isArray(r.conversations) ? r.conversations : [];
+  const is = Array.isArray(r.content) ? r.content : [];
   if (!ps.length && !cs.length && !is.length) { box.innerHTML = `<div class="empty-state">Không tìm thấy trong dữ liệu local.</div>`; return; }
-  box.innerHTML = `<div><h3>Sản phẩm</h3>${ps.map(p => `<div class="item"><b>${esc(p.name)}</b><button class="btn ghost" onclick="closeGlobalSearch();window.focusProduct(${p.id})">Mở</button></div>`).join("") || `<p class="muted">—</p>`}</div>
-    <div><h3>Hội thoại</h3>${cs.map(c => `<div class="item"><b>${esc(c.title)}</b><button class="btn ghost" onclick="closeGlobalSearch();go('ai',true);setTimeout(()=>openChat(${c.id}),350)">Mở</button></div>`).join("") || `<p class="muted">—</p>`}</div>
-    <div><h3>Nội dung</h3>${is.map(i => `<div class="item"><b>${esc(i.title || i.name || "Nội dung")}</b><button class="btn ghost" onclick="closeGlobalSearch();go('content',true)">Mở</button></div>`).join("") || `<p class="muted">—</p>`}</div>`;
+  box.innerHTML = `<div><h3>Sản phẩm</h3>${ps.slice(0, 8).map(p => `<div class="item"><b>${esc(p.name)}</b><button class="btn ghost" onclick="closeGlobalSearch();window.focusProduct(${p.id})">Mở</button></div>`).join("") || `<p class="muted">—</p>`}</div>
+    <div><h3>Hội thoại</h3>${cs.slice(0, 6).map(c => `<div class="item"><b>${esc(c.title)}</b><button class="btn ghost" onclick="closeGlobalSearch();openChatWhenReady(${c.id})">Mở</button></div>`).join("") || `<p class="muted">—</p>`}</div>
+    <div><h3>Nội dung</h3>${is.slice(0, 6).map(i => `<div class="item"><b>${esc(i.title || "Nội dung")}</b><button class="btn ghost" onclick="closeGlobalSearch();go('content',true)">Mở</button></div>`).join("") || `<p class="muted">—</p>`}</div>`;
 }
+async function openChatWhenReady(id){
+  // Await route readiness before opening the exact entity (no fixed setTimeout).
+  await go("ai", true);
+  if (window.current !== "ai") return;
+  await openChat(id);
+}
+window.openChatWhenReady = openChatWhenReady;
 
 async function runLocalResearch(){
   const q = ($("#research-input")?.value || "").trim();
@@ -2961,9 +2973,8 @@ async function runLocalResearch(){
     box.textContent = "URL phát hiện. Dùng capture từ AFFtool Companion để lưu nguồn, thời điểm và dữ liệu được phép.";
     return;
   }
-  const list = await api("/api/products").catch(() => []);
-  const hits = (Array.isArray(list) ? list : []).filter(p =>
-    JSON.stringify(p).toLowerCase().includes(q.toLowerCase())).slice(0, 10);
+  const list = await api(`/api/products?q=${encodeURIComponent(q)}&limit=10`).catch(() => []);
+  const hits = Array.isArray(list) ? list : (Array.isArray(list.items) ? list.items : []);
   box.innerHTML = hits.length ? hits.map(p => `<div class="item"><b>${esc(p.name)}</b>
     <span class="muted">Nguồn ${esc(p.source || "local")} · ${esc((p.collected_at || "").slice(0,16))}</span>
     <button class="btn ghost" onclick="window.focusProduct(${p.id})">Mở</button></div>`).join("")
@@ -3091,7 +3102,10 @@ window.bulkWatch = bulkWatch;
 let _detailTab = "sources";
 async function openProductDetail(id){
   const box = $("#product-detail"); if (!box) return;
-  const p = (window._catalogList || []).find(x => x.id === id) || await api(`/api/products/${id}`);
+  // Detail is loaded on demand (full profile), never from the list projection.
+  const cached = (window._catalogList || []).find(x => x.id === id);
+  const p = await api(`/api/products/${id}`).catch(() => cached);
+  if (!p) { box.innerHTML = `<div class="empty-state">Không tải được sản phẩm #${id}.</div>`; return; }
   window._detailProduct = p;
   const tabs = [["sources","Nguồn"],["customers","Khách hàng"],["reviews","Review"],["competition","Cạnh tranh"],
                 ["finance","Tài chính"],["content","Nội dung"],["performance","Hiệu suất"]];
