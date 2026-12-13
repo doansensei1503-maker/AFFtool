@@ -29,9 +29,9 @@ AI_SETTING_DEFAULTS = {
     "protocol": "anthropic",
     "max_tokens": "1200",
     "daily_cost_budget": "1.0",
-    "daily_request_limit": "50",
-    "daily_input_tokens": "200000",
-    "daily_output_tokens": "40000",
+    "daily_request_limit": "30",
+    "daily_input_tokens": "60000",
+    "daily_output_tokens": "24000",
     "strict_usd_budget": "0",
     "ai_mode": "ECO",
     "timeout": "90",
@@ -492,33 +492,64 @@ def create_app(config: dict | None = None) -> Flask:
         question = data.get("question") or "Phân tích cơ hội của sản phẩm này."
         rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (product_id,)) if product_id else []
         product = rows[0] if rows else {}
+        from app.ai import manager as m
         from app.ai.task_router import compact_product
-        slim = compact_product(product, question)
         from app.ai.manager import ai_task_key
-        idem = ai_task_key(f"analyze|{product_id}|{question}")
+        from app.ai import task_lifecycle as life
+        slim = compact_product(product, question)
+        # Cache key includes data version, model, prompt version and scope —
+        # never dedupe forever by product ID + question alone.
+        data_version = str(product.get("last_updated") or product.get("collected_at") or "none")
+        model = str(ai_settings().get("model") or "gemini-4-carbon")
+        fp = life.fingerprint_payload(scope="ai_analyze", product=str(product_id), data_version=data_version,
+                                      question=question, model=model, prompt_version=m.PROMPT_VERSION)
+        idem = ai_task_key("analyze|" + fp)
         prior = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?", (idem,))
         if prior:
             out = json.loads(prior[0]["response"]); out["cached"] = False
             out["duplicate_suppressed"] = True
             return jsonify(out)
+        req_id = str(data.get("request_id") or request.headers.get("X-Request-ID") or ai_task_key(fp))
+        tid = "analyze-" + ai_task_key(req_id + fp)[:20]
+        run, err = life.begin(conn(), task_id=tid, request_id=req_id,
+                              payload={"scope": "ai_analyze", "product_id": product_id}, fingerprint=fp)
+        if err == "busy":
+            out = run.public(); out.update(ok=False, error="Một tác vụ AI đang xử lý.",
+                                           error_class="BUSY")
+            return jsonify(out), 409
+        if err == "request_id_conflict":
+            return jsonify(ok=False, error=life.request_id_mismatch_message(),
+                           error_class="INVALID_REQUEST"), 400
+        if err == "duplicate" and run.result:
+            out = dict(run.result); out.update(duplicate_suppressed=True, cached=True)
+            return jsonify(out)
+        life.transition(conn(), tid, "PREPARING")
         s = ai_settings()
         prompt = (
             "Bạn là chuyên gia nghiên cứu affiliate Món Đáng Mua. "
             f"Câu hỏi: {question}\nDữ liệu: {json.dumps(slim, ensure_ascii=False, default=str)}\n"
             "Chỉ kết luận từ dữ liệu này. Tiếng Việt, ngắn gọn.")
         manager = app.config["AI_MANAGER"]
-        prefer = data.get("provider") or None
         max_tokens = min(int(data.get("max_tokens") or s["max_tokens"]), 800)
-        result = manager.complete(prompt, prefer=prefer, max_tokens=max_tokens,
-                                  meta=dict(module="ai_analyze", task_id=idem))
+        life.transition(conn(), tid, "QUEUED")
+        life.transition(conn(), tid, "CONNECTING")
+        # Only mark generation once we are about to call the single gateway.
+        if manager.will_generate(prompt, max_tokens, "genzshop"):
+            life.mark_generation(conn(), tid)
+        life.transition(conn(), tid, "GENERATING")
+        result = manager.complete(prompt, prefer="genzshop", max_tokens=max_tokens,
+                                  allow_fallback=False,
+                                  meta=dict(module="ai_analyze", task_id=tid, request_id=req_id))
         payload = {"ok": result.ok, "text": result.text, "provider": result.provider,
                    "model": result.model, "cached": result.cached, "mock": result.mock,
                    "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                    "cost": result.cost, "cost_known": result.cost is not None,
-                   "latency_ms": result.latency_ms}
+                   "latency_ms": result.latency_ms, "task_id": tid, "request_id": req_id}
         if not result.ok:
             payload["error"] = result.error
-            payload["error_class"] = result.error_class
+            payload["error_class"] = life.ERROR_MAP.get(result.error_class, "PROVIDER_ERROR")
+            life.finish(conn(), tid, result=payload, error_class=payload["error_class"],
+                        error=result.error, state="FAILED")
         else:
             try:
                 conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
@@ -526,6 +557,7 @@ def create_app(config: dict | None = None) -> Flask:
                 conn().commit()
             except Exception:  # noqa: BLE001
                 pass
+            life.finish(conn(), tid, result=payload, gateway_confirmed=True)
         return jsonify(payload)
 
     # ---------- Milestone 5 — local task queue ----------
@@ -817,17 +849,37 @@ def create_app(config: dict | None = None) -> Flask:
         user_text = message
         if ctx_text:
             user_text = "Dữ liệu được người dùng cho phép:\n" + ctx_text + "\n\nCâu hỏi: " + message
+        # Enforce the cap on the FULL outbound payload (system + question + context).
+        # estimate_tokens is conservative; this is an estimate, not an exact tokenizer.
         prompt = system + "\n\n" + user_text
+        est_total = estimate_tokens(prompt)
+        if est_total > min(mode["input"], cap_in):
+            out = {"ok": False, "error": f"Tổng payload ước tính {est_total} tokens vượt hạn mức tác vụ "
+                   f"{min(mode['input'], cap_in)}. Hãy ngắn gọn hơn hoặc chọn ít dữ liệu hơn.",
+                   "error_class": "TOKEN_LIMIT", "state": "FAILED", "task_id": task_id,
+                   "request_id": req_id, "estimated_input_tokens": est_total}
+            life.finish(conn(), task_id, result=out, error_class="TOKEN_LIMIT",
+                        error=out["error"], state="FAILED")
+            return jsonify(out), 400
         manager = app.config["AI_MANAGER"]
         life.transition(conn(), task_id, "QUEUED")
         life.transition(conn(), task_id, "CONNECTING")
-        life.mark_generation(conn(), task_id)
-        # Single gateway, no silent fallback, no extra agent/formatting calls.
-        result = manager.complete(prompt, prefer="genzshop", max_tokens=max_out,
-                                  allow_fallback=False,
-                                  meta=dict(task_id=task_id, request_id=req_id,
-                                            conversation_id=str(cid or ""), module="ai_chat"))
+        # Mark the single generation ONLY when the real outbound call is about to start.
+        should_call = manager.will_generate(prompt, max_out, "genzshop")
+        if should_call:
+            life.mark_generation(conn(), task_id)
         life.transition(conn(), task_id, "GENERATING")
+        try:
+            result = manager.complete(prompt, prefer="genzshop", max_tokens=max_out,
+                                      allow_fallback=False, use_cache=True,
+                                      meta=dict(task_id=task_id, request_id=req_id,
+                                                conversation_id=str(cid or ""), module="ai_chat"))
+        except Exception as exc:  # noqa: BLE001 - never leave the task stuck
+            out = {"ok": False, "error": str(exc)[:200], "error_class": "NETWORK_ERROR",
+                   "state": "UNKNOWN", "task_id": task_id, "request_id": req_id,
+                   "risk_note": "Gateway outcome unknown; token có thể đã phát sinh."}
+            life.reconcile_unknown(conn(), task_id, error_class="NETWORK_ERROR", error=out["error"])
+            return jsonify(out), 400
         payload = {"ok": result.ok and not result.mock, "text": result.text,
                    "model": result.model, "provider": result.provider,
                    "cached": result.cached, "mock": result.mock,
@@ -842,12 +894,18 @@ def create_app(config: dict | None = None) -> Flask:
                 eclass = "USAGE_MISMATCH"
             if result.error_class == "budget" and "input" in result.error:
                 eclass = "TOKEN_LIMIT"
-            state = "TIMED_OUT" if eclass == "TIMEOUT" else \
-                    "UNKNOWN" if "unknown" in (result.error or "").lower() else "FAILED"
+            uncertain = eclass in ("TIMEOUT", "NETWORK_ERROR")
+            state = "UNKNOWN" if uncertain else "FAILED"
+            risk = ("Không thể xác định gateway đã xử lý hay chưa; token có thể đã phát sinh. "
+                    "Không tự retry.") if uncertain else ""
             payload.update(error=result.error, error_class=eclass, status=result.status,
-                           state=state)
-            life.finish(conn(), task_id, result=payload, error_class=eclass,
-                        error=result.error or eclass, state=state)
+                           state=state, risk_note=risk)
+            if uncertain:
+                life.reconcile_unknown(conn(), task_id, error_class=eclass, error=result.error)
+            else:
+                life.finish(conn(), task_id, result=payload, error_class=eclass,
+                            error=result.error or eclass, state=state,
+                            gateway_confirmed=(result.status or 0) >= 400)
             return jsonify(payload), 400
         # Validate response: empty or mock output is not a valid final answer.
         if not result.text.strip() or result.mock:
@@ -856,6 +914,16 @@ def create_app(config: dict | None = None) -> Flask:
             life.finish(conn(), task_id, result=payload, error_class="INVALID_RESPONSE",
                         error=payload["error"], state="FAILED")
             return jsonify(payload), 400
+        # Late provider response after cancellation must not create a final message.
+        current = life.get_run(conn(), task_id)
+        if current and current.cancellation_requested:
+            life.mark_transport_cancelled(conn(), task_id)
+            out = {"ok": False, "error": "Đã hủy trước khi phản hồi đến; gateway có thể đã hoàn tất.",
+                   "error_class": "CANCELLED", "state": "UNKNOWN", "task_id": task_id,
+                   "request_id": req_id, "risk_note": "Phản hồi đến muộn sau cancel; không lưu final message."}
+            life.finish(conn(), task_id, result=out, error_class="CANCELLED",
+                        error=out["error"], state="UNKNOWN")
+            return jsonify(out), 409
         if cid:
             try:
                 c = conn()
@@ -872,7 +940,7 @@ def create_app(config: dict | None = None) -> Flask:
             conn().commit()
         except Exception:  # noqa: BLE001
             pass
-        life.finish(conn(), task_id, result=payload)
+        life.finish(conn(), task_id, result=payload, gateway_confirmed=True)
         return jsonify(payload)
 
     @app.get("/api/ai/tasks/active")
@@ -894,38 +962,67 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.post("/api/ai/tasks/<task_id>/cancel")
     def ai_task_cancel(task_id):
+        """User asks to cancel. Backend owns state; slot stays held until transport ends."""
         from app.ai import task_lifecycle as life
         run = life.get_run(conn(), task_id)
         if not run:
             return jsonify(error="not found"), 404
         if run.state in life.TERMINAL:
-            return jsonify(**run.public(), ok=False)
-        # Direct transition (may skip intermediate states for responsive cancel).
-        try:
-            c = conn()
-            c.execute("UPDATE ai_task_runs SET state='CANCELLED',finished_at=?,updated_at=? WHERE task_id=?",
-                      (time.time(), time.time(), task_id))
-            c.commit()
-        except Exception as exc:  # noqa: BLE001
-            return jsonify(ok=False, error=str(exc)), 500
-        out = life.get_run(conn(), task_id).public()
-        out.update(ok=True, error="Đã hủy phía AFFtool; gateway có thể vẫn sinh token.")
+            out = run.public(); out.update(ok=False, error="Tác vụ đã kết thúc.")
+            return jsonify(out)
+        run = life.request_cancel(conn(), task_id, user=True)
+        out = run.public()
+        out.update(ok=True, error="Đã yêu cầu hủy. Chưa xác nhận gateway đã dừng; "
+                                  "không tự gửi lại.")
+        return jsonify(out)
+
+    @app.post("/api/ai/tasks/<task_id>/transport-cancelled")
+    def ai_task_transport_cancelled(task_id):
+        """Called only after AFFtool actually aborts the transport."""
+        from app.ai import task_lifecycle as life
+        run = life.get_run(conn(), task_id)
+        if not run:
+            return jsonify(error="not found"), 404
+        if run.state in life.TERMINAL:
+            out = run.public(); out.update(ok=False)
+            return jsonify(out)
+        run = life.mark_transport_cancelled(conn(), task_id)
+        out = run.public(); out.update(ok=True)
+        return jsonify(out)
+
+    @app.post("/api/ai/tasks/<task_id>/reconcile")
+    def ai_task_reconcile(task_id):
+        """User-reviewed uncertain outcome: release slot, mark UNKNOWN, no retry."""
+        from app.ai import task_lifecycle as life
+        d = request.get_json(silent=True) or {}
+        if d.get("confirm") is not True:
+            return jsonify(error="confirmation required"), 400
+        run = life.get_run(conn(), task_id)
+        if not run:
+            return jsonify(error="not found"), 404
+        run = life.finish(conn(), task_id, state="UNKNOWN",
+                          error_class=d.get("error_class") or "UNKNOWN",
+                          error="Người dùng đã đối soát; kết quả gateway không xác minh được.",
+                          risk_note="Token có thể đã phát sinh. Không tự retry.")
+        out = run.public(); out.update(ok=False)
         return jsonify(out)
 
     @app.post("/api/ai/anomaly/acknowledge")
     def ai_anomaly_acknowledge():
-        """User reviewed flagged usage anomalies — allow generation to resume."""
+        """Only the exact anomaly IDs the user reviewed are acknowledged."""
         d = request.get_json(silent=True) or {}
-        if d.get("confirm") is not True:
-            return jsonify(error="confirmation required"), 400
+        ids = d.get("ids")
+        if d.get("confirm") is not True or not isinstance(ids, list):
+            return jsonify(error="confirmation and reviewed anomaly ids required"), 400
         from app.ai import manager as m
-        n = app.config["AI_MANAGER"].usage_store.recent_mismatch()
-        db.execute(conn(), "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('ai_anomaly_ack_count',?,?)",
-                   (str(n), _now()))
+        store = app.config["AI_MANAGER"].usage_store
+        known = set(store.unacknowledged_mismatch_ids())
+        reviewed = [int(i) for i in ids if int(i) in known]
+        store.acknowledge_mismatch_ids(reviewed)
         app.config["AI_MANAGER"] = m.build_manager_from_env(
             api_key=ai_secrets.load_api_key(secret_path()),
             usage_store=m.UsageStore(conn()), settings=ai_settings())
-        return jsonify(ok=True, acknowledged=n)
+        return jsonify(ok=True, acknowledged=reviewed)
 
     @app.get("/api/ai/usage")
     def ai_usage():

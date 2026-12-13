@@ -159,3 +159,49 @@ Commit P0: xem git log trên `directive-018`.
 `py scripts/build_desktop.py` chạy lại thành công (146 files, unsigned). EXE chạy đơn lẻ,
 chiếm cổng 5010, `/api/health`=200, `/api/ai/tasks/active`=`IDLE`, `/api/ai/actions`=200,
 `/api/ai/status`=200; shutdown sạch (port free). Không có paid call. Chưa ký code signing.
+
+## P0 Independent Audit Correction (sau 2f7ce4e)
+
+### Root cause đã sửa
+- Cancel lifecycle: Task ID/Request ID sinh sau một số thao tác UI; `stopChat()` chỉ abort fetch,
+  không gửi cancel backend; callback muộn vẫn có thể render final message. Nay sinh ID trước
+  outbound, lưu ngay, cancel qua backend + xác nhận transport, callback cũ bị vô hiệu bằng
+  `CHAT.requestId`.
+- Backend: `finish()` lưu state/result/error riêng lẻ; terminal bị callback muộn ghi `FAILED`;
+  stale 15 phút bị coi là gateway đã dừng; slot release quá sớm. Nay `finish()` atomic,
+  terminal immutable, thêm `CANCELLING`/`RECONCILING`, cancel giữ slot đến reconcile,
+  timeout/network → `UNKNOWN` kèm risk note, không tự retry.
+- Generation timing: `GENERATING` từng được gọi sau `complete()`. Nay chuyển trạng thái ngay
+  trước outbound; `generation_calls` chỉ tăng khi `will_generate()` xác nhận cache miss +
+  provider sẵn sàng + budget/breaker cho phép. Cache hit/budget block/local task → 0.
+- Single pipeline: `complete()` mặc định `allow_fallback=False`; `ai_analyze()` đi chung
+  lifecycle, prefer `genzshop`, cache key gồm data version/model/prompt version/scope.
+- Payload budget: trước đây chỉ trim context rồi nối system + question. Nay đo toàn bộ prompt
+  cuối bằng conservative estimate; vượt cap → `TOKEN_LIMIT` trước outbound. Đây là ước tính,
+  không phải hard cap tokenizer tuyệt đối.
+- Budget admission: `_budget_blocked()` + `_reserve()` tách rời. Nay `admit()` check+reserve
+  trong một critical section; `settle()` persist usage rồi release; timeout giữ reservation;
+  thiếu một trong hai bảng giá → cost UNKNOWN, không phải 0; lỗi đọc usage DB → fail-closed.
+- Anomaly circuit: đếm theo ngày/count dễ reset qua midnight/restart. Nay lưu anomaly ID đã
+  xem xét trong settings; mọi bản ghi chưa ack chặn generation, ack đúng ID mới mở.
+- Idempotency: `begin()` ưu tiên Request ID/fingerprint trước global busy; cùng ID/payload khác
+  → `INVALID_REQUEST`; cùng ID/completed → replay. `ai_analyze()` không dedupe chỉ theo
+  product ID + question.
+
+### State transition mới
+`IDLE → VALIDATING → PREPARING → {COMPLETED(local) | QUEUED → CONNECTING → GENERATING →
+COMPLETED | FAILED | CANCELLING → CANCELLED | RECONCILING → UNKNOWN}`;
+uncertain timeout/network → `UNKNOWN` (giữ reservation, không retry). Terminal không ghi đè.
+
+### Bằng chứng offline
+- Targeted: `py -m pytest tests/test_p0_audit_correction.py tests/test_ai_request_lifecycle.py -q`
+  (fixture stub, 0 paid call).
+- Full regression cuối: `py -m pytest -q` → **236 passed** (sau khi frozen code).
+- EXE rebuild: `py scripts/build_desktop.py` → 146 files hashed; smoke test 4 endpoint
+  `/api/health`, `/api/ai/tasks/active`, `/api/ai/status`, `/api/ai/actions` → 200 hết;
+  shutdown sạch. (Checkpoint cũ ghi `/api/actions` là nhầm tên endpoint.)
+- E2E: `npx playwright test --workers=1 --reporter=line` → **22 passed** (serial, DB fixture dùng chung).
+  Parallel run có thể lệch do chia sẻ DB; isolated rerun (`router` 4 passed; `extension`+`aicc` 6 passed)
+  xác nhận không có lỗi ứng dụng. GitHub ghi 21 passed là full-suite cũ; bản này có 22 spec.
+- Không LIVE VERIFIED. Không paid generation. Key đã lưu được giữ qua migration/build; key cũ
+  lộ vẫn cần người dùng thay trước live acceptance.

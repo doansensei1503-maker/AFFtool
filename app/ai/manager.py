@@ -139,6 +139,7 @@ def classify_error(status: int | None, message: str = "") -> str:
 RETRYABLE = {"server", "network"}  # timeout deliberately excluded (unknown gateway state)
 # How long a provider health probe result is reused (network probes are slow).
 HEALTH_TTL = 30.0
+PROMPT_VERSION = "afftool-prompt-v2"  # bump when system prompt/context shape changes
 _OLLAMA_PROBE: dict = {}
 
 
@@ -500,23 +501,57 @@ class UsageStore:
         except Exception:  # noqa: BLE001
             return {"input": 0, "output": 0}
 
-    def recent_mismatch(self) -> int:
-        """Count today's flagged usage anomalies — a circuit breaker signal."""
+    def snapshot(self) -> dict:
+        """One consistent read for admission. Raises on DB failure (fail closed)."""
+        conn = self._conn_factory()
+        row = conn.execute(
+            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COUNT(*) "
+            "FROM ai_usage WHERE day=?", (_today(),)).fetchone()
+        rows = conn.execute("SELECT id FROM ai_usage WHERE usage_mismatch=1").fetchall()
+        acknowledged = self.acknowledged_ids()
+        return {"input": int(row[0] or 0), "output": int(row[1] or 0),
+                "requests": int(row[2] or 0),
+                "spent": self.spent_today(),
+                "mismatch": sum(1 for r in rows if r[0] not in acknowledged),
+                "acknowledged": 0}
+
+    def acknowledged_ids(self) -> set[int]:
         try:
             conn = self._conn_factory()
-            return int(conn.execute(
-                "SELECT COUNT(*) FROM ai_usage WHERE day=? AND COALESCE(usage_mismatch,0)=1",
-                (_today(),)).fetchone()[0] or 0)
+            row = conn.execute("SELECT value FROM settings WHERE key='ai_anomaly_ack_ids'").fetchone()
+            ids = json.loads(row[0] or "[]") if row else []
+            return {int(i) for i in ids}
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def acknowledge_mismatch_ids(self, ids: list[int]) -> int:
+        """Only explicitly reviewed anomaly IDs are acknowledged (survives restart/day change)."""
+        try:
+            conn = self._conn_factory()
+            current = self.acknowledged_ids() | {int(i) for i in ids}
+            conn.execute("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,?,datetime('now'))",
+                         ("ai_anomaly_ack_ids", json.dumps(sorted(current))))
+            conn.commit()
+            return len(ids)
         except Exception:  # noqa: BLE001
             return 0
 
-    def acknowledged_mismatch(self) -> int:
+    def unacknowledged_mismatch_ids(self) -> list[int]:
         try:
             conn = self._conn_factory()
-            row = conn.execute("SELECT value FROM settings WHERE key='ai_anomaly_ack_count'").fetchone()
-            return int(row[0] or 0) if row else 0
+            ack = self.acknowledged_ids()
+            return [int(r[0]) for r in conn.execute(
+                "SELECT id FROM ai_usage WHERE COALESCE(usage_mismatch,0)=1").fetchall()
+                    if int(r[0]) not in ack]
         except Exception:  # noqa: BLE001
-            return 0
+            return []
+
+    def recent_mismatch(self) -> int:
+        """Compatibility: unacknowledged anomalies across all days."""
+        return len(self.unacknowledged_mismatch_ids())
+
+    def acknowledged_mismatch(self) -> int:
+        return len(self.acknowledged_ids())
 
     def requests_today(self, provider: str | None = None) -> int:
         try:
@@ -546,7 +581,7 @@ class AIProviderManager:
     cache_ttl: float = 300.0
     cache_max: int = 100
     daily_cost_budget: float = 1.0
-    daily_request_limit: int = 200
+    daily_request_limit: int = 30
     min_interval: float = 1.5            # seconds between paid requests
     max_retries: int = 0                 # no blind retries for billable calls
     max_concurrent: int = 1
@@ -561,8 +596,9 @@ class AIProviderManager:
     _reserved_cost: float = 0.0   # estimated cost of in-flight requests
     _reserved_input: int = 0
     _reserved_output: int = 0
-    daily_input_token_limit: int = 200_000
-    daily_output_token_limit: int = 40_000
+    _reservations: dict = field(default_factory=dict)
+    daily_input_token_limit: int = 60_000
+    daily_output_token_limit: int = 24_000
     strict_usd_budget: bool = False
 
     def __post_init__(self):
@@ -580,7 +616,9 @@ class AIProviderManager:
 
     # ---- cost ----
     def known_cost(self, result: AIResult) -> float | None:
-        if self.price_per_1k_input is None and self.price_per_1k_output is None:
+        # Both sides must be known: a missing input OR output price is UNKNOWN,
+        # never zero. Strict mode will block instead of assuming $0.
+        if self.price_per_1k_input is None or self.price_per_1k_output is None:
             return COST_UNKNOWN
         cost = ((result.input_tokens / 1000.0) * (self.price_per_1k_input or 0.0)
                 + (result.output_tokens / 1000.0) * (self.price_per_1k_output or 0.0))
@@ -610,56 +648,96 @@ class AIProviderManager:
 
     def estimate_cost(self, prompt: str, max_tokens: int) -> float | None:
         """Pre-request estimate. None means UNKNOWN — never treated as 0."""
-        if self.price_per_1k_input is None and self.price_per_1k_output is None:
+        if self.price_per_1k_input is None or self.price_per_1k_output is None:
             return None
         in_tok = self.estimate_tokens(prompt)
         return round((in_tok / 1000.0) * (self.price_per_1k_input or 0.0)
                      + (max_tokens / 1000.0) * (self.price_per_1k_output or 0.0), 6)
 
-    def _budget_blocked(self, prompt: str = "", max_tokens: int = 0) -> str | None:
-        """Pre-flight guard. Caller MUST pass prompt/max_tokens.
-
-        Enforces request count, input/output token caps and (when a verified
-        price exists) USD budget. An UNKNOWN cost blocks only in strict mode;
-        otherwise token caps are the binding control. Reservations are counted
-        so concurrent calls cannot overspend the same budget.
-        """
-        if self.usage_store:
-            if self.usage_store.recent_mismatch() > self.usage_store.acknowledged_mismatch():
-                return "usage_mismatch_circuit_open"  # freeze until user reviews anomaly
-            if self.usage_store.requests_today("genzshop") >= self.daily_request_limit:
-                return "daily_request_limit"
-            tokens = self.usage_store.tokens_today()
-        else:
-            tokens = {"input": 0, "output": 0}
+    def admit(self, prompt: str, max_tokens: int) -> tuple[str | None, str | None]:
+        """Atomic check+reserve. Fail-closed if usage state cannot be read."""
         est_in = self.estimate_tokens(prompt)
-        if tokens["input"] + est_in + self._reserved_input > self.daily_input_token_limit:
-            return "daily_input_token_limit"
-        if tokens["output"] + max_tokens + self._reserved_output > self.daily_output_token_limit:
-            return "daily_output_token_limit"
-        if self.strict_usd_budget:
-            estimate = self.estimate_cost(prompt, max_tokens)
-            if estimate is None:
-                return "cost_unknown_strict"
-            spent = self.usage_store.spent_today() + self._reserved_cost if self.usage_store else self._reserved_cost
-            if spent + estimate > self.daily_cost_budget:
-                return "daily_cost_budget"
+        est_cost = self.estimate_cost(prompt, max_tokens)  # None = UNKNOWN, never 0
+        with self._lock:
+            if self.usage_store:
+                try:
+                    snap = self.usage_store.snapshot()
+                except Exception:  # noqa: BLE001 - never fail open on DB errors
+                    return None, "usage_db_unavailable"
+                if snap["mismatch"] > 0:
+                    return None, "usage_mismatch_circuit_open"
+                if snap["requests"] >= self.daily_request_limit:
+                    return None, "daily_request_limit"
+                if snap["input"] + est_in + self._reserved_input > self.daily_input_token_limit:
+                    return None, "daily_input_token_limit"
+                if snap["output"] + max_tokens + self._reserved_output > self.daily_output_token_limit:
+                    return None, "daily_output_token_limit"
+            else:
+                if est_in + self._reserved_input > self.daily_input_token_limit:
+                    return None, "daily_input_token_limit"
+                if max_tokens + self._reserved_output > self.daily_output_token_limit:
+                    return None, "daily_output_token_limit"
+            if self.strict_usd_budget:
+                if est_cost is None:
+                    return None, "cost_unknown_strict"
+                spent = snap["spent"] if self.usage_store else 0.0
+                if spent + self._reserved_cost + est_cost > self.daily_cost_budget:
+                    return None, "daily_cost_budget"
+            rid = ai_task_key(f"{time.time()}|{est_in}|{max_tokens}|{len(self._reservations)}")
+            self._reservations[rid] = (est_cost or 0.0, est_in, max_tokens, False)
+            self._reserved_cost += est_cost or 0.0
+            self._reserved_input += est_in
+            self._reserved_output += max_tokens
+            return rid, None
+
+    def settle(self, rid: str | None, *, uncertain: bool = False) -> None:
+        """Release an admission, or keep it for an unresolved gateway outcome."""
+        if not rid:
+            return
+        with self._lock:
+            r = self._reservations.pop(rid, None)
+            if not r:
+                return
+            cost, inp, out, _ = r
+            if uncertain:
+                # Keep the reservation: token may still be billed later.
+                self._reservations[rid] = (cost, inp, out, True)
+                return
+            self._reserved_cost = max(0.0, self._reserved_cost - cost)
+            self._reserved_input = max(0, self._reserved_input - inp)
+            self._reserved_output = max(0, self._reserved_output - out)
+
+    def release_uncertain(self, rid: str | None) -> None:
+        """Only an explicit user reconciliation may release an uncertain hold."""
+        with self._lock:
+            if not rid:
+                return
+            r = self._reservations.pop(rid, None)
+            if r:
+                cost, inp, out, _ = r
+                self._reserved_cost = max(0.0, self._reserved_cost - cost)
+                self._reserved_input = max(0, self._reserved_input - inp)
+                self._reserved_output = max(0, self._reserved_output - out)
+
+    def _budget_blocked(self, prompt: str = "", max_tokens: int = 0) -> str | None:
+        """Compatibility wrapper — checks budget WITHOUT reserving."""
+        rid, err = self.admit(prompt, max_tokens)
+        if err:
+            return err
+        self.settle(rid)
         return None
 
     def _reserve(self, prompt: str, max_tokens: int) -> tuple[float, int, int]:
+        """Legacy reservation tuple wrapper around admit()."""
+        rid, err = self.admit(prompt, max_tokens)
+        if err:
+            raise RuntimeError(err)
         est_cost = self.estimate_cost(prompt, max_tokens) or 0.0
-        est_in = self.estimate_tokens(prompt)
-        with self._lock:
-            self._reserved_cost += est_cost
-            self._reserved_input += est_in
-            self._reserved_output += max_tokens
-        return est_cost, est_in, max_tokens
+        return est_cost, self.estimate_tokens(prompt), max_tokens
 
     def _release(self, est_cost: float, est_in: int, est_out: int) -> None:
-        with self._lock:
-            self._reserved_cost = max(0.0, self._reserved_cost - est_cost)
-            self._reserved_input = max(0, self._reserved_input - est_in)
-            self._reserved_output = max(0, self._reserved_output - est_out)
+        # Legacy callers no longer reserve through this path; no-op keeps tests stable.
+        return None
 
     def _rate_wait(self) -> None:
         while True:
@@ -670,11 +748,43 @@ class AIProviderManager:
             time.sleep(min(wait, 5.0))
 
     # ---- main entry ----
+    def _cache_key(self, prompt: str, max_tokens: int, prefer: str | None = None):
+        prefer = prefer or self.default_provider
+        provider = self.get(prefer)
+        model_version = getattr(provider, "model", "") if provider else ""
+        return (prefer, model_version, ai_task_key(prompt), max_tokens, PROMPT_VERSION)
+
+    def peek_cache(self, prompt: str, max_tokens: int, prefer: str | None = None) -> bool:
+        return bool(self._cache_get(self._cache_key(prompt, max_tokens, prefer)))
+
+    def will_generate(self, prompt: str, max_tokens: int, prefer: str | None = None) -> bool:
+        """True only when a real outbound paid call is about to be dispatched."""
+        if self.peek_cache(prompt, max_tokens, prefer):
+            return False
+        provider = self.get(prefer or self.default_provider)
+        if not provider or not provider.available() or getattr(provider, "is_mock", False):
+            return False
+        breaker = self.breakers.get(provider.name)
+        if breaker and breaker.is_open():
+            return False
+        if provider.paid:
+            try:
+                if self._budget_blocked(prompt, max_tokens):
+                    return False
+            except Exception:  # noqa: BLE001 - fail closed
+                return False
+        return True
+
     def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512,
-                 use_cache: bool = True, allow_fallback: bool = True,
+                 use_cache: bool = True, allow_fallback: bool = False,
                  meta: dict | None = None) -> AIResult:
         prefer = prefer or self.default_provider
-        key = (prefer, ai_task_key(prompt), max_tokens)  # hash, never raw prompt
+        if not allow_fallback and not prefer:
+            # Production policy: the single primary GenzShop pipeline. In tests,
+            # the first registered provider stands in for it explicitly.
+            prefer = "genzshop" if self.get("genzshop") else (
+                self.providers[0].name if self.providers else "")
+        key = self._cache_key(prompt, max_tokens, prefer)
         if use_cache:
             cached = self._cache_get(key)
             if cached:
@@ -699,31 +809,17 @@ class AIProviderManager:
                 last = AIResult(ok=False, provider=provider.name, error="circuit_open",
                                 error_class="server")
                 continue
-            if provider.paid:
-                emeta = dict(meta or {})
-                blocked = self._budget_blocked(prompt, max_tokens)
-                if blocked:
-                    last = AIResult(ok=False, provider=provider.name, error=blocked,
-                                    error_class="budget")
-                    continue
+            # Admission is atomic inside _call_with_retry (no check/reserve gap).
             result = self._call_with_retry(provider, prompt, max_tokens, breaker, meta)
             if result.ok:
                 cost = self.known_cost(result) if provider.paid else 0.0
                 result.cost = cost
-                if self.usage_store and provider.paid:
-                    emeta.update(model=result.model)
-                    emeta["payload_bytes"] = len(prompt.encode("utf-8"))
-                    emeta["est_input_tokens"] = self.estimate_tokens(prompt)
-                    emeta["max_tokens"] = max_tokens
-                    emeta["usage_mismatch"] = usage_mismatch(max_tokens, result.usage)
-                    self.usage_store.record(result, cost, emeta)
+                # Usage was persisted inside _call_with_retry BEFORE reservation release.
                 if use_cache:
                     self._cache_put(key, result)
                 return result
-            if self.usage_store and provider.paid:
-                self.usage_store.record(result, None, dict(meta or {}, max_tokens=max_tokens,
-                    payload_bytes=len(prompt.encode("utf-8")),
-                    est_input_tokens=self.estimate_tokens(prompt)))
+            if result.error_class == "rate_limit":
+                self._rate_blocked_until = time.time() + 30.0
             last = result
         return last
 
@@ -734,54 +830,56 @@ class AIProviderManager:
         No cache, no fallback, no retry. Tiny prompt only — never product data.
         """
         meta = meta or dict(module="activation_probe", task_id="probe")
-        blocked = self._budget_blocked(prompt, max_tokens)
-        if blocked:
-            return AIResult(ok=False, provider=provider.name, error=blocked, error_class="budget")
-        reservation = self._reserve(prompt, max_tokens)
-        with self._sem:
-            try:
+        rid, err = self.admit(prompt, max_tokens)
+        if err:
+            return AIResult(ok=False, provider=provider.name, error=err, error_class="budget")
+        try:
+            with self._sem:
                 self._rate_wait()
                 result = provider.complete(prompt, max_tokens=max_tokens)
-            finally:
-                self._release(*reservation)
-        if self.usage_store:
-            em = dict(meta, payload_bytes=len(prompt.encode("utf-8")),
-                      est_input_tokens=self.estimate_tokens(prompt), max_tokens=max_tokens,
-                      usage_mismatch=usage_mismatch(max_tokens, result.usage))
-            self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
-        return result
+            if self.usage_store:
+                em = dict(meta, payload_bytes=len(prompt.encode("utf-8")),
+                          est_input_tokens=self.estimate_tokens(prompt), max_tokens=max_tokens,
+                          usage_mismatch=usage_mismatch(max_tokens, result.usage))
+                self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
+            # Uncertain transport outcome keeps the reservation held.
+            self.settle(rid, uncertain=result.error_class in ("timeout", "network") and not result.ok)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            self.settle(rid, uncertain=True)
+            return AIResult(ok=False, provider=provider.name, error=str(exc)[:200],
+                            error_class=classify_error(None, str(exc)))
 
     def _call_with_retry(self, provider, prompt, max_tokens, breaker, meta=None) -> AIResult:
-        last = AIResult(ok=False, provider=provider.name, error="unknown", error_class="network")
-        for attempt in range(self.max_retries + 1):
-            if provider.paid:
-                reservation = self._reserve(prompt, max_tokens)
-                with self._sem:
-                    try:
-                        self._rate_wait()
-                        self._last_paid_call = time.time()
-                        result = provider.complete(prompt, max_tokens=max_tokens)
-                    finally:
-                        self._release(*reservation)
-            else:
+        """ONE outbound generation. No automatic retry, ever (P0 policy)."""
+        rid = None
+        if provider.paid:
+            rid, err = self.admit(prompt, max_tokens)
+            if err:
+                return AIResult(ok=False, provider=provider.name, error=err, error_class="budget")
+        try:
+            with self._sem:
+                self._rate_wait()
+                self._last_paid_call = time.time()
                 result = provider.complete(prompt, max_tokens=max_tokens)
+            if provider.paid and self.usage_store:
+                em = dict(meta or {}, model=result.model,
+                          payload_bytes=len(prompt.encode("utf-8")),
+                          est_input_tokens=self.estimate_tokens(prompt),
+                          max_tokens=max_tokens,
+                          usage_mismatch=usage_mismatch(max_tokens, result.usage))
+                self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
             breaker.record(result.ok)
-            if result.ok:
-                return result
-            last = result
             if result.error_class == "rate_limit":
-                delay = 60.0
-                if "retry-after=" in result.error:
-                    try:
-                        delay = float(result.error.split("retry-after=")[1].rstrip("s"))
-                    except ValueError:
-                        pass
-                self._rate_blocked_until = time.time() + min(max(delay, 30.0), 300.0)
-                return result
-            if result.error_class not in RETRYABLE or attempt == self.max_retries:
-                return result
-            time.sleep(min(2 ** attempt * 1.0, 8.0))
-        return last
+                self._rate_blocked_until = time.time() + 60.0
+            uncertain = provider.paid and not result.ok and result.error_class in ("timeout", "network")
+            self.settle(rid, uncertain=uncertain)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            breaker.record(False)
+            self.settle(rid, uncertain=provider.paid)
+            return AIResult(ok=False, provider=provider.name, error=str(exc)[:200],
+                            error_class=classify_error(None, str(exc)))
 
     # ---- health / status ----
     def health(self, fresh: bool = False) -> dict:

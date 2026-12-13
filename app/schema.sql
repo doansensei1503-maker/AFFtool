@@ -101,6 +101,11 @@ CREATE TABLE IF NOT EXISTS ai_task_runs (
     error_class TEXT,
     error TEXT,
     generation_calls INTEGER DEFAULT 0,
+    cancellation_requested INTEGER DEFAULT 0,
+    transport_cancelled INTEGER DEFAULT 0,
+    gateway_confirmed INTEGER DEFAULT 0,
+    risk_note TEXT,
+    reservation_id TEXT,
     started_at REAL,
     finished_at REAL,
     updated_at REAL

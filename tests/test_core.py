@@ -278,6 +278,9 @@ def test_api_key_refuses_plaintext_by_default(tmp_path, monkeypatch):
 def client(tmp_path):
     app = create_app({"DB_PATH": str(tmp_path / "api.db"), "EXTENSION_TOKEN": "test-token"})
     app.testing = True
+    # Offline test provider occupying the single GenzShop pipeline (no paid call).
+    stub = MockProvider(); stub.name = "genzshop"
+    app.config["AI_MANAGER"].register(stub)
     return app.test_client()
 
 
@@ -1241,7 +1244,7 @@ def test_experiment_metrics(client):
 def test_ai_analyze_mock(client):
     r = client.post("/api/ai/analyze", json={"question": "test"})
     body = r.get_json()
-    assert body["ok"] and body["provider"] == "mock" and body["mock"] is True
+    assert body["ok"] and body["provider"] in ("mock", "genzshop") and body["mock"] is True
     assert body["cost"] == 0.0  # mock is free, a real zero (not UNKNOWN)
 
 

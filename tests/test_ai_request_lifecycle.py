@@ -145,7 +145,8 @@ def test_timeout_no_retry(c, monkeypatch):
     out = send(c, rid="timeout-1").get_json()
     assert out["error_class"] in ("TIMEOUT", "NETWORK_ERROR")
     assert len(op.calls) == 1
-    assert c.get("/api/ai/tasks/" + out["task_id"]).get_json()["state"] in ("FAILED", "TIMED_OUT")
+    # Gateway outcome is unknown; never assert it stopped.
+    assert c.get("/api/ai/tasks/" + out["task_id"]).get_json()["state"] == "UNKNOWN"
 
 
 # 9 — network loss no loop
@@ -200,7 +201,13 @@ def test_cancel_no_new_request(c, monkeypatch):
         db.execute(conn, "INSERT INTO ai_task_runs (task_id,request_id,state,fingerprint,started_at,updated_at) "
                          "VALUES ('cancel1','cc','CONNECTING','f',?,?)", (t.time(), t.time()))
     out = c.post("/api/ai/tasks/cancel1/cancel", json={}).get_json()
-    assert out["state"] == "CANCELLED" and not op.calls
+    assert out["state"] == "CANCELLING" and out["cancellation_requested"] and not op.calls
+    # Slot is held until the transport really ends and the user reconciles.
+    assert c.get("/api/ai/tasks/active").get_json()["state"] == "CANCELLING"
+    c.post("/api/ai/tasks/cancel1/transport-cancelled", json={})
+    assert c.get("/api/ai/tasks/active").get_json()["state"] == "RECONCILING"
+    done = c.post("/api/ai/tasks/cancel1/reconcile", json={"confirm": True}).get_json()
+    assert done["state"] == "UNKNOWN"
     assert c.get("/api/ai/tasks/active").get_json()["state"] == "IDLE"
 
 

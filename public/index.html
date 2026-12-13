@@ -108,9 +108,11 @@
 // Every view uses this client. Errors are VALUE objects, never thrown as data,
 // and responses with a wrong shape are classified instead of being rendered.
 class ApiError extends Error {
-  constructor(kind, status, message, path, requestId) {
+  constructor(kind, status, message, path, requestId, body = null, retryEligible = false) {
     super(message); this.name = "ApiError";
     this.kind = kind; this.status = status; this.path = path; this.requestId = requestId;
+    this.body = body;
+    this.retryEligible = retryEligible;
   }
 }
 const apiState = {
@@ -171,7 +173,8 @@ const api = async (path, opts = {}) => {
         await new Promise((r) => setTimeout(r, 250 * (n + 1)));
         return attempt(n + 1);
       }
-      throw new ApiError((body && body.error_class) || classifyHttp(res.status), res.status, msg, path, requestId);
+      throw new ApiError((body && body.error_class) || classifyHttp(res.status), res.status, msg, path, requestId,
+        body, Boolean(body && body.retry_eligible));
     }
     return body;
   };
@@ -1463,12 +1466,12 @@ function mdSafe(s){
   t = t.split(/\n{2,}/).map(p => /^<(?:pre|table|h[34])/.test(p) ? p : `<p>${p.replace(/\n/g,"<br>")}</p>`).join("");
   return t;
 }
-const CHAT = { state: "IDLE", inflight: null, requestId: null, taskId: null,
-               lastMessage: "", lastContexts: [], lastProductId: null, elapsedTimer: null,
-               startedAt: 0, recovering: false };
+const CHAT = { state: "IDLE", inflight: null, requestId: null, taskId: null, lastError: null,
+               lastMessage: "", lastContexts: [], lastProductId: null, lastConversationId: null,
+               elapsedTimer: null, startedAt: 0, recovering: false, restoring: false };
 const CHAT_STATES = ["IDLE","VALIDATING","PREPARING","QUEUED","CONNECTING","GENERATING",
-  "COMPLETED","FAILED","TIMED_OUT","CANCELLED","UNKNOWN"];
-const BUSY_STATES = ["VALIDATING","PREPARING","QUEUED","CONNECTING","GENERATING","UNKNOWN"];
+  "CANCELLING","RECONCILING","COMPLETED","FAILED","TIMED_OUT","CANCELLED","UNKNOWN"];
+const BUSY_STATES = ["VALIDATING","PREPARING","QUEUED","CONNECTING","GENERATING","CANCELLING","RECONCILING"];
 const STATE_TEXT = {VALIDATING:"Đang kiểm tra yêu cầu...", PREPARING:"Đang chuẩn bị dữ liệu...",
   QUEUED:"Đang chờ xử lý...", CONNECTING:"Đang kết nối AI...", GENERATING:"Đang nhận phản hồi...",
   COMPLETED:"Hoàn tất", FAILED:"Thất bại", TIMED_OUT:"Hết thời gian chờ",
@@ -1521,51 +1524,67 @@ async function sendChat(){
   const message = input.value.trim();
   if (!message) return;
   chatState("VALIDATING", "Đang kiểm tra yêu cầu...");
-  const contexts = Array.from(document.querySelectorAll(".chat-ctx:checked")).map(e => e.value);
-  const productId = $("#chat-product") && $("#chat-product").value ? Number($("#chat-product").value) : null;
+  const contexts = CHAT.restoring ? (CHAT.lastContexts || []) :
+    Array.from(document.querySelectorAll(".chat-ctx:checked")).map(e => e.value);
+  const productId = CHAT.restoring ? CHAT.lastProductId :
+    ($("#chat-product") && $("#chat-product").value ? Number($("#chat-product").value) : null);
+  const conversationId = CHAT.restoring && CHAT.lastConversationId ? CHAT.lastConversationId :
+    (window._chatConvId || null);
   CHAT.lastMessage = message; CHAT.lastContexts = contexts; CHAT.lastProductId = productId;
+  CHAT.lastConversationId = conversationId;
+  CHAT.restoring = false;
   clearErrorMessages();
   const box = $("#chat-msgs");
   if (box && box.querySelector(".muted")) box.innerHTML = "";
+  // Create Task ID + Request ID BEFORE the outbound request; save it immediately.
+  const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2,6)}`;
+  CHAT.requestId = requestId; CHAT.taskId = taskId;
   if (box) box.insertAdjacentHTML("beforeend",
-    `<div class="chat-msg user"><b>Bạn</b><div>${mdSafe(message)}</div></div>`);
+    `<div class="chat-msg user" data-task="${esc(taskId)}"><b>Bạn</b><div>${mdSafe(message)}</div></div>`);
   input.value = "";
   if (contexts.includes("product") && $("#chat-product")) $("#chat-product").classList.remove("hidden");
-  const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
-  CHAT.requestId = requestId;
   const ctrl = new AbortController();
   CHAT.inflight = ctrl;
   chatState("PREPARING", "Đang chuẩn bị dữ liệu...");
   const r = await api("/api/ai/chat", {method:"POST", signal: ctrl.signal, timeoutMs: 180000,
     headers: {"X-Request-ID": requestId},
-    body:JSON.stringify({message, conversation_id: window._chatConvId || null, contexts,
-      product_id: productId, request_id: requestId, task_id: CHAT.taskId || undefined})}).catch(e => ({
-        ok:false, error: e.message || String(e), error_class: e.kind ||
-          (e.name === "AbortError" ? "cancelled" : "network_error"),
-        state: e.name === "AbortError" ? "CANCELLED" : "UNKNOWN"}));
-  if (CHAT.requestId !== requestId) return; // superseded
+    body:JSON.stringify({message, conversation_id: conversationId, contexts,
+      product_id: productId, request_id: requestId, task_id: taskId})}).catch(e => ({
+        ok:false, error: e.message || String(e), error_class: (e.kind || "NETWORK_ERROR").toUpperCase(),
+        state: e.body?.state || (e.kind === "CANCELLED" ? "CANCELLED" : "UNKNOWN"),
+        task_id: e.body?.task_id || taskId, request_id: e.body?.request_id || requestId,
+        retry_eligible: Boolean(e.retryEligible || e.body?.retry_eligible), details: e.body || null}));
+  // A cancel/retry/new action supersedes this callback; never overwrite newer state.
+  if (CHAT.requestId !== requestId) return;
   CHAT.inflight = null; CHAT.requestId = null; CHAT.taskId = null;
+  const eclass = String(r.error_class || "PROVIDER_ERROR").toUpperCase();
   if (!r.ok){
-    const eclass = (r.error_class || "PROVIDER_ERROR").toUpperCase();
-    if (eclass === "CANCELLED") chatState("CANCELLED", ERROR_TEXT.CANCELLED);
-    else if (eclass === "TIMEOUT" || eclass === "TIMEOUT_OR_NETWORK") chatState("TIMED_OUT", ERROR_TEXT.TIMEOUT);
-    else if (eclass === "BUSY") chatState("IDLE", ERROR_TEXT.BUSY);
+    if (eclass === "BUSY") chatState("IDLE", ERROR_TEXT.BUSY);
+    else if (eclass === "CANCELLED") chatState("CANCELLED", ERROR_TEXT.CANCELLED);
+    else if (["TIMEOUT", "UNKNOWN", "NETWORK_ERROR"].includes(eclass)) chatState("UNKNOWN",
+      r.risk_note || ERROR_TEXT[eclass] || ERROR_TEXT.TIMEOUT);
     else chatState("FAILED", `${eclass}: ${r.error || ""}`);
     showChatError(eclass, r.error);
+    CHAT.lastError = {eclass, error: r.error, state: r.state, taskId: r.task_id,
+                      requestId: r.request_id, retryEligible: r.retry_eligible};
     return;
   }
+  // Backend returned a saved final result — render once from the authoritative DB.
   chatState("COMPLETED", `${r.model || "AI"} · ${(r.input_tokens||0)+(r.output_tokens||0)} tokens · ${r.latency_ms||0}ms`);
   const det = $("#chat-detail");
-  if (det) det.textContent = `task ${r.task_id || "—"} · in ${r.input_tokens} / out ${r.output_tokens} · max_tokens ${r.max_tokens || "—"} · ${r.mode || "—"}${r.context_truncated ? " · ngữ cảnh đã cắt gọn" : ""}`;
-  await renderChat(); // backend is authoritative: exactly one final assistant message
+  if (det) det.textContent = `task ${r.task_id || taskId} · in ${r.input_tokens} / out ${r.output_tokens} · max_tokens ${r.max_tokens || "—"} · ${r.mode || "—"}${r.context_truncated ? " · ngữ cảnh đã cắt gọn" : ""}`;
+  await renderChat();
 }
 async function retryChat(){
   if (BUSY_STATES.includes(CHAT.state)) return;
-  const message = CHAT.lastMessage;
-  if (!message) return;
-  // Explicit user action: new Task ID + linked previous failed state.
-  CHAT.taskId = null;
-  const input = $("#chat-input"); if (input) input.value = message;
+  const err = CHAT.lastError || {};
+  // Only user-initiated retry with an explicit safe condition.
+  if (err.eclass === "BUSY" || err.eclass === "UNKNOWN") return;
+  const active = await api("/api/ai/tasks/active").catch(() => ({state:"IDLE"}));
+  if (BUSY_STATES.includes(active.state)) { chatState("IDLE", ERROR_TEXT.BUSY); return; }
+  CHAT.taskId = null; CHAT.requestId = null; CHAT.inflight = null; CHAT.restoring = true;
+  const input = $("#chat-input"); if (input) input.value = CHAT.lastMessage || "";
   await sendChat();
 }
 async function refreshAiStatus(){
@@ -1579,26 +1598,62 @@ async function refreshAiStatus(){
 async function restoreChatState(){
   if (CHAT.inflight) return;
   const r = await api("/api/ai/tasks/active").catch(() => ({state:"IDLE"}));
-  if (!BUSY_STATES.includes(r.state)) { chatState(r.state === "UNKNOWN" ? "UNKNOWN" : "IDLE", r.error || ""); return; }
+  if (!BUSY_STATES.includes(r.state)) {
+    if (r.state === "UNKNOWN") {
+      chatState("UNKNOWN", r.risk_note || "Tác vụ trước chưa đối soát được; không tự gửi lại.");
+      CHAT.lastError = {eclass:"UNKNOWN", taskId:r.task_id, retryEligible:false};
+    } else chatState("IDLE", r.error || "");
+    return;
+  }
   CHAT.taskId = r.task_id; CHAT.requestId = r.request_id;
+  CHAT.lastMessage = r.payload?.message || CHAT.lastMessage;
   chatState(r.state, `Đang khôi phục tác vụ ${r.task_id}...`);
-  // Poll status ONLY — no generation request.
+  const deadline = Date.now() + 90000;   // bounded polling — no infinite loading
+  const seenId = CHAT.taskId;
   const timer = setInterval(async () => {
+    if (Date.now() > deadline || CHAT.taskId !== seenId) {
+      clearInterval(timer);
+      if (CHAT.taskId === seenId) {
+        chatState("UNKNOWN", "Không đối soát được trạng thái tác vụ cũ. Không tự gửi lại.");
+        CHAT.lastError = {eclass:"UNKNOWN", taskId:seenId, retryEligible:false};
+      }
+      return;
+    }
     const s = await api(`/api/ai/tasks/${r.task_id}`).catch(() => null);
     if (!s || !BUSY_STATES.includes(s.state)) {
       clearInterval(timer);
-      chatState(s?.state || "UNKNOWN", s?.error || "");
+      chatState(s?.state || "UNKNOWN", s?.risk_note || s?.error || "");
       if (s?.state === "COMPLETED") await renderChat();
-      else if (s?.error_class) showChatError(s.error_class, s.error);
+      else if (s?.error_class) {
+        showChatError(s.error_class, s.error);
+        CHAT.lastError = {eclass:s.error_class, error:s.error, state:s.state,
+                          taskId:s.task_id, retryEligible:s.state === "FAILED"};
+      }
     }
   }, 1500);
 }
-function stopChat(){
-  if (!CHAT.inflight) return;
+async function stopChat(){
+  // Works even when CHAT.inflight is gone (after refresh/reconnect) if we have a Task ID.
   const task = CHAT.taskId;
-  CHAT.inflight.abort(); CHAT.inflight = null;
-  if (task) api(`/api/ai/tasks/${task}/cancel`, {method:"POST", body:"{}"}).catch(() => {});
-  chatState("CANCELLED", ERROR_TEXT.CANCELLED);
+  const ctrl = CHAT.inflight;
+  CHAT.requestId = null; // invalidate a late callback immediately
+  if (ctrl) ctrl.abort();
+  CHAT.inflight = null;
+  chatState("CANCELLING", "Đang yêu cầu hủy tác vụ...");
+  if (!task) { chatState("CANCELLED", ERROR_TEXT.CANCELLED); return; }
+  try {
+    const out = await api(`/api/ai/tasks/${task}/cancel`, {method:"POST", body:"{}"});
+    CHAT.taskId = task;
+    chatState("CANCELLING", out.error || "Đã yêu cầu hủy; chờ backend xác nhận.");
+    // Only after the transport is genuinely aborted do we tell the backend.
+    const done = await api(`/api/ai/tasks/${task}/transport-cancelled`, {method:"POST", body:"{}"});
+    chatState("UNKNOWN", done.risk_note || "Transport đã hủy; gateway có thể vẫn sinh token. Không tự gửi lại.");
+    CHAT.lastError = {eclass:"UNKNOWN", taskId:task, retryEligible:false};
+  } catch (e) {
+    // Never swallow a cancel failure.
+    chatState("CANCELLING", `Hủy chưa được xác nhận: ${e.message || e}`);
+    showChatError("CANCEL_FAILED", e.message || e);
+  }
 }
 
 async function pairExt(){

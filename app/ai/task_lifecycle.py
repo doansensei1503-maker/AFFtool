@@ -1,9 +1,9 @@
-"""Authoritative AI request lifecycle (P0 single pipeline).
+"""Authoritative AI task lifecycle (P0-2 corrections).
 
-One task = one persistent Task ID + one Request ID + at most one generation
-call. State transitions are atomic and validated in SQLite; a process-wide
-lock enforces global AI concurrency = 1. Frontend mirrors these states but
-the backend is the source of truth for the running task.
+One task = one persistent Task ID + Request ID + at most one outbound
+generation. The backend owns the state. Cancellation is explicit and never
+claims the gateway stopped; uncertain outcomes stay in RECONCILING/UNKNOWN
+and keep their budget reservation until a user reviews the evidence.
 """
 from __future__ import annotations
 
@@ -15,20 +15,31 @@ from dataclasses import dataclass, field
 
 from app.ai.manager import ai_task_key
 
-STATES = ("IDLE", "VALIDATING", "PREPARING", "QUEUED", "CONNECTING", "GENERATING",
-          "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "UNKNOWN")
+STATES = (
+    "IDLE", "VALIDATING", "PREPARING", "QUEUED", "CONNECTING", "GENERATING",
+    "CANCELLING", "RECONCILING", "COMPLETED", "FAILED", "TIMED_OUT",
+    "CANCELLED", "UNKNOWN",
+)
 TERMINAL = frozenset({"COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "UNKNOWN"})
+# States that still hold the single global generation slot. CANCELLING keeps
+# the slot until the transport is actually cancelled; RECONCILING keeps it
+# until the user reviews an uncertain gateway outcome.
+HELD = frozenset({"VALIDATING", "PREPARING", "QUEUED", "CONNECTING", "GENERATING",
+                  "CANCELLING", "RECONCILING"})
 ALLOWED: dict[str, frozenset[str]] = {
     "IDLE": frozenset({"VALIDATING"}),
     "VALIDATING": frozenset({"PREPARING", "FAILED"}),
-    "PREPARING": frozenset({"QUEUED", "COMPLETED", "FAILED", "CANCELLED"}),
-    "QUEUED": frozenset({"CONNECTING", "COMPLETED", "CANCELLED", "FAILED"}),
-    "CONNECTING": frozenset({"GENERATING", "FAILED", "TIMED_OUT", "CANCELLED", "UNKNOWN"}),
-    "GENERATING": frozenset({"COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED", "UNKNOWN"}),
-    **{s: frozenset({"IDLE", "FAILED"}) for s in TERMINAL},
+    "PREPARING": frozenset({"QUEUED", "COMPLETED", "FAILED", "CANCELLING"}),
+    "QUEUED": frozenset({"CONNECTING", "COMPLETED", "FAILED", "CANCELLING"}),
+    "CONNECTING": frozenset({"GENERATING", "FAILED", "TIMED_OUT", "CANCELLING", "RECONCILING", "UNKNOWN"}),
+    "GENERATING": frozenset({"COMPLETED", "FAILED", "TIMED_OUT", "CANCELLING", "RECONCILING", "UNKNOWN"}),
+    "CANCELLING": frozenset({"CANCELLED", "RECONCILING", "FAILED", "UNKNOWN"}),
+    "RECONCILING": frozenset({"UNKNOWN", "COMPLETED", "FAILED"}),
+    # A normal terminal result can NEVER be overwritten by a late callback.
+    "COMPLETED": frozenset(), "FAILED": frozenset(), "TIMED_OUT": frozenset(),
+    "CANCELLED": frozenset(), "UNKNOWN": frozenset(),
 }
 
-# Classifier → user-facing error class required by the directive.
 ERROR_MAP = {
     "config": "INVALID_REQUEST", "auth": "INVALID_API_KEY", "not_found": "PERMISSION_DENIED",
     "rate_limit": "RATE_LIMIT", "budget": "BUDGET_EXCEEDED", "server": "PROVIDER_ERROR",
@@ -36,7 +47,7 @@ ERROR_MAP = {
     "invalid_response": "INVALID_RESPONSE", "usage_mismatch": "USAGE_MISMATCH",
 }
 
-_lock = threading.Lock()   # process-wide single-flight; SQLite enforces persistence
+_lock = threading.RLock()  # process-wide single-flight; SQLite enforces persistence
 
 
 @dataclass
@@ -52,6 +63,11 @@ class TaskRun:
     started_at: float = 0.0
     finished_at: float = 0.0
     generation_calls: int = 0
+    cancellation_requested: int = 0
+    transport_cancelled: int = 0
+    gateway_confirmed: int = 0
+    risk_note: str = ""
+    reservation_id: str = ""
 
     @property
     def elapsed_ms(self) -> int:
@@ -59,22 +75,36 @@ class TaskRun:
         return int((end - self.started_at) * 1000) if self.started_at else 0
 
     def public(self) -> dict:
-        return {"task_id": self.task_id, "request_id": self.request_id, "state": self.state,
-                "error_class": self.error_class, "error": self.error,
-                "elapsed_ms": self.elapsed_ms, "finished_at": self.finished_at,
-                "generation_calls": self.generation_calls,
-                **({"result": self.result} if self.result else {})}
+        out = {"task_id": self.task_id, "request_id": self.request_id, "state": self.state,
+               "error_class": self.error_class, "error": self.error,
+               "elapsed_ms": self.elapsed_ms, "finished_at": self.finished_at,
+               "generation_calls": self.generation_calls,
+               "cancellation_requested": bool(self.cancellation_requested),
+               "transport_cancelled": bool(self.transport_cancelled),
+               "gateway_confirmed": bool(self.gateway_confirmed),
+               "risk_note": self.risk_note}
+        if self.result:
+            out["result"] = self.result
+        return out
 
 
 def _row_to_run(row: sqlite3.Row | None) -> TaskRun | None:
     if not row:
         return None
-    return TaskRun(task_id=row["task_id"], request_id=row["request_id"], state=row["state"],
-                   fingerprint=row["fingerprint"], payload=json.loads(row["payload"] or "{}"),
-                   result=json.loads(row["result"]) if row["result"] else None,
-                   error_class=row["error_class"] or "", error=row["error"] or "",
-                   started_at=row["started_at"] or 0.0, finished_at=row["finished_at"] or 0.0,
-                   generation_calls=row["generation_calls"] or 0)
+    keys = set(row.keys())
+    return TaskRun(
+        task_id=row["task_id"], request_id=row["request_id"], state=row["state"],
+        fingerprint=row["fingerprint"], payload=json.loads(row["payload"] or "{}"),
+        result=json.loads(row["result"]) if row["result"] else None,
+        error_class=row["error_class"] or "", error=row["error"] or "",
+        started_at=row["started_at"] or 0.0, finished_at=row["finished_at"] or 0.0,
+        generation_calls=row["generation_calls"] or 0,
+        cancellation_requested=int(row["cancellation_requested"] or 0) if "cancellation_requested" in keys else 0,
+        transport_cancelled=int(row["transport_cancelled"] or 0) if "transport_cancelled" in keys else 0,
+        gateway_confirmed=int(row["gateway_confirmed"] or 0) if "gateway_confirmed" in keys else 0,
+        risk_note=row["risk_note"] or "" if "risk_note" in keys else "",
+        reservation_id=row["reservation_id"] or "" if "reservation_id" in keys else "",
+    )
 
 
 def get_run(conn: sqlite3.Connection, task_id: str) -> TaskRun | None:
@@ -82,34 +112,30 @@ def get_run(conn: sqlite3.Connection, task_id: str) -> TaskRun | None:
 
 
 def active_run(conn: sqlite3.Connection) -> TaskRun | None:
+    """Return the slot holder. Stale tasks are NOT proof of gateway stop."""
+    placeholders = ",".join("?" * len(HELD))
     row = conn.execute(
-        "SELECT * FROM ai_task_runs WHERE state NOT IN "
-        "('COMPLETED','FAILED','TIMED_OUT','CANCELLED','UNKNOWN') "
-        "ORDER BY started_at DESC LIMIT 1").fetchone()
-    if row and row["started_at"] and time.time() - row["started_at"] > 900:
-        # No backend task can legitimately run >15 min: mark UNKNOWN, release lock.
-        conn.execute("UPDATE ai_task_runs SET state='UNKNOWN',finished_at=?,updated_at=? WHERE task_id=?",
-                     (time.time(), time.time(), row["task_id"]))
-        conn.commit()
-        row = conn.execute("SELECT * FROM ai_task_runs WHERE task_id=?", (row["task_id"],)).fetchone()
+        f"SELECT * FROM ai_task_runs WHERE state IN ({placeholders}) "
+        "ORDER BY started_at DESC LIMIT 1", tuple(HELD)).fetchone()
     return _row_to_run(row)
 
 
-def transition(conn: sqlite3.Connection, task_id: str, target: str) -> TaskRun:
-    """Atomic validated transition. Raises ValueError on an illegal transition."""
+def transition(conn: sqlite3.Connection, task_id: str, target: str,
+               *, allow_terminal_overwrite: bool = False) -> TaskRun:
+    """Atomic validated transition. Late callbacks cannot overwrite terminal state."""
     with _lock:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute("SELECT * FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
+            row = conn.execute("SELECT state FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
             if not row:
                 raise ValueError("unknown task")
             current = row["state"]
-            if target not in ALLOWED.get(current, frozenset()):
+            if target not in ALLOWED.get(current, frozenset()) and not (
+                    allow_terminal_overwrite and current in TERMINAL):
                 raise ValueError(f"illegal transition {current} -> {target}")
             now = time.time()
-            finished = now if target in TERMINAL else 0.0
             conn.execute("UPDATE ai_task_runs SET state=?,finished_at=?,updated_at=? WHERE task_id=?",
-                         (target, finished, now, task_id))
+                         (target, now if target in TERMINAL else 0.0, now, task_id))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -121,28 +147,29 @@ def transition(conn: sqlite3.Connection, task_id: str, target: str) -> TaskRun:
 
 def begin(conn: sqlite3.Connection, *, task_id: str, request_id: str,
           payload: dict, fingerprint: str) -> tuple[TaskRun | None, str | None]:
-    """Claim the single AI slot. Returns (run, None) or (existing_run, conflict)."""
+    """Idempotency FIRST, then the global slot.
+
+    (same Request ID, same fingerprint) -> replay current/terminal state
+    (same Request ID, different fingerprint) -> request_id_conflict
+    otherwise, claim the one generation slot.
+    """
     with _lock:
         conn.execute("BEGIN IMMEDIATE")
         now = time.time()
         try:
-            conn.execute(
-                "UPDATE ai_task_runs SET state='UNKNOWN',finished_at=?,updated_at=? "
-                "WHERE state NOT IN ('COMPLETED','FAILED','TIMED_OUT','CANCELLED','UNKNOWN') AND started_at < ?",
-                (now, now, now - 900))
+            prior = conn.execute("SELECT * FROM ai_task_runs WHERE request_id=?", (request_id,)).fetchone()
+            if prior:
+                conn.commit()
+                if prior["fingerprint"] != fingerprint:
+                    return _row_to_run(prior), "request_id_conflict"
+                return _row_to_run(prior), "duplicate"
+            placeholders = ",".join("?" * len(HELD))
             busy = conn.execute(
-                "SELECT * FROM ai_task_runs WHERE state NOT IN "
-                "('COMPLETED','FAILED','TIMED_OUT','CANCELLED','UNKNOWN') LIMIT 1").fetchone()
+                f"SELECT * FROM ai_task_runs WHERE state IN ({placeholders}) LIMIT 1",
+                tuple(HELD)).fetchone()
             if busy:
                 conn.commit()
                 return _row_to_run(busy), "busy"
-            prior = conn.execute("SELECT * FROM ai_task_runs WHERE request_id=?", (request_id,)).fetchone()
-            if prior:
-                if prior["fingerprint"] != fingerprint:
-                    conn.commit()
-                    return _row_to_run(prior), "request_id_conflict"
-                conn.commit()
-                return _row_to_run(prior), "duplicate"
             conn.execute(
                 "INSERT INTO ai_task_runs (task_id,request_id,state,fingerprint,payload,started_at,updated_at) "
                 "VALUES (?,?,?,?,?,?,?)",
@@ -158,22 +185,105 @@ def begin(conn: sqlite3.Connection, *, task_id: str, request_id: str,
 
 
 def mark_generation(conn: sqlite3.Connection, task_id: str) -> None:
-    """Record the single billable generation call. Never call twice per task."""
+    """Only called immediately before the real outbound generation begins."""
     with _lock:
-        row = conn.execute("SELECT generation_calls FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
+        row = conn.execute("SELECT generation_calls,state FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
         if not row or row["generation_calls"] >= 1:
             raise ValueError("generation call already made for this task")
+        if row["state"] != "CONNECTING":
+            raise ValueError("generation must start from CONNECTING")
         conn.execute("UPDATE ai_task_runs SET generation_calls=1 WHERE task_id=?", (task_id,))
         conn.commit()
 
 
+def request_cancel(conn: sqlite3.Connection, task_id: str, *, user: bool = True) -> TaskRun | None:
+    """User requested cancellation. Slot stays held until transport is cancelled."""
+    with _lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["state"] in TERMINAL:
+                conn.commit()
+                return _row_to_run(row)
+            current = row["state"]
+            target = "CANCELLING" if current in ("PREPARING", "QUEUED", "CONNECTING", "GENERATING") else current
+            note = "Người dùng yêu cầu hủy; chưa xác nhận gateway đã dừng." if user else "Hủy transport local."
+            conn.execute(
+                "UPDATE ai_task_runs SET state=?,cancellation_requested=1,risk_note=?,updated_at=? WHERE task_id=?",
+                (target, note, time.time(), task_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return get_run(conn, task_id)
+
+
+def mark_transport_cancelled(conn: sqlite3.Connection, task_id: str) -> TaskRun | None:
+    """AFFtool transport cancelled; gateway outcome still unconfirmed."""
+    with _lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["state"] in TERMINAL:
+                conn.commit()
+                return _row_to_run(row)
+            conn.execute("UPDATE ai_task_runs SET transport_cancelled=1,state='RECONCILING',"
+                         "risk_note='Transport local đã hủy; gateway có thể đã tiêu thụ token.',updated_at=? "
+                         "WHERE task_id=?", (time.time(), task_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return get_run(conn, task_id)
+
+
 def finish(conn: sqlite3.Connection, task_id: str, *, result: dict | None = None,
-           error_class: str = "", error: str = "", state: str = "COMPLETED") -> TaskRun:
-    run = transition(conn, task_id, state)
-    conn.execute("UPDATE ai_task_runs SET result=?,error_class=?,error=? WHERE task_id=?",
-                 (json.dumps(result or {}, ensure_ascii=False), error_class, error[:500], task_id))
-    conn.commit()
-    return get_run(conn, task_id) or run
+           error_class: str = "", error: str = "", state: str = "COMPLETED",
+           gateway_confirmed: bool = False, risk_note: str = "") -> TaskRun:
+    """Persist state + result + error + finished_at in ONE transaction.
+
+    A late provider callback cannot overwrite an already terminal result.
+    """
+    with _lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT state FROM ai_task_runs WHERE task_id=?", (task_id,)).fetchone()
+            if not row:
+                raise ValueError("unknown task")
+            current = row["state"]
+            if current in TERMINAL:
+                conn.commit()
+                return get_run(conn, task_id)  # immutable terminal state
+            if target_allowed(current, state):
+                target = state
+            elif state == "CANCELLED" and current in HELD:
+                target = "CANCELLED"
+            else:
+                raise ValueError(f"illegal transition {current} -> {state}")
+            now = time.time()
+            confirmed = 1 if gateway_confirmed else 0
+            conn.execute(
+                "UPDATE ai_task_runs SET state=?,result=?,error_class=?,error=?,finished_at=?,"
+                "updated_at=?,gateway_confirmed=?,risk_note=? WHERE task_id=?",
+                (target, json.dumps(result or {}, ensure_ascii=False), error_class,
+                 error[:500], now, now, confirmed, risk_note[:500], task_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return get_run(conn, task_id)
+
+
+def target_allowed(current: str, target: str) -> bool:
+    return target in ALLOWED.get(current, frozenset())
+
+
+def reconcile_unknown(conn: sqlite3.Connection, task_id: str, *, error_class: str = "TIMEOUT",
+                      error: str = "Không thể xác định kết quả gateway.") -> TaskRun:
+    """Uncertain outcome: keep risk state, release slot, NEVER auto retry."""
+    return finish(conn, task_id, state="UNKNOWN", error_class=error_class,
+                  error=error, gateway_confirmed=False,
+                  risk_note="Gateway outcome unknown; token có thể đã phát sinh. Không tự retry.")
 
 
 def fingerprint_payload(**parts) -> str:

@@ -51,7 +51,7 @@ test("ten rapid clicks create a single outbound chat request", async ({ page }) 
   expect(calls).toBe(1);
 });
 
-test("send button locks immediately and failed task offers controlled retry", async ({ page }) => {
+test("send button locks immediately and uncertain task blocks auto retry", async ({ page }) => {
   let calls = 0;
   await page.route("**/api/ai/chat", async route => {
     calls++;
@@ -66,8 +66,8 @@ test("send button locks immediately and failed task offers controlled retry", as
   await page.click("#chat-send");
   await expect(page.locator("#chat-send")).toBeDisabled();
   await expect(page.locator("#chat-working")).not.toHaveClass(/hidden/);
-  await expect(page.locator("#chat-meta")).toContainText("FAILED", { timeout: 10000 });
-  await expect(page.locator("#chat-retry")).toBeVisible();
+  await expect(page.locator("#chat-meta")).toContainText("UNKNOWN", { timeout: 10000 });
+  await expect(page.locator("#chat-retry")).toBeHidden();
   await expect(page.locator("#chat-msgs .error")).toHaveCount(1);
   expect(calls).toBe(1);
 });
