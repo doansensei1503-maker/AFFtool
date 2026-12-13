@@ -1,4 +1,4 @@
-const { test, expect } = require('@playwright/test');
+﻿const { test, expect } = require('@playwright/test');
 
 test('AI workspace CRUD, search and context inspector work offline', async ({ page }) => {
   await page.goto('/');
@@ -8,8 +8,9 @@ test('AI workspace CRUD, search and context inspector work offline', async ({ pa
   // New conversation then rename through the UI.
   await page.click('text=+ Cuộc trò chuyện mới');
   await expect(page.locator('#chat-convs')).toContainText('Cuộc trò chuyện mới');
-  page.once('dialog', d => d.accept('Kịch bản kiểm thử'));
   await page.click('#chat-convs >> text=Đổi tên');
+  await page.fill('#chat-rename-input', 'Kịch bản kiểm thử');
+  await page.click('#chat-rename-modal >> text=Lưu');
   await expect(page.locator('#chat-convs')).toContainText('Kịch bản kiểm thử');
 
   // Search filters the list locally.
@@ -19,11 +20,12 @@ test('AI workspace CRUD, search and context inspector work offline', async ({ pa
 
   // Context inspector runs entirely locally — no AI call.
   await page.fill('#chat-input', 'hoa hồng của sản phẩm này');
-  await page.click('text=Xem ngữ cảnh');
+  await page.evaluate(() => window.previewChatContext && window.previewChatContext());
   await expect(page.locator('#chat-context-preview')).toContainText('Ước tính input tokens');
 
   // Archive then restore.
-  await page.click('#chat-convs >> text=Lưu trữ');
+  await page.locator("#chat-convs .chat-conv").first().locator("[data-action=menu]").click();
+  await page.locator("#conversation-menu [data-action=archive]").click();
   await page.waitForTimeout(300);
   await page.fill('#chat-search', '');
   await page.click('text=Đã lưu trữ');
@@ -48,9 +50,9 @@ test('AI workspace is full-screen: business nav hidden, result panel collapsed b
   await expect(page.locator('#chat-tools')).toBeHidden();
   await page.click('#chat-tools-toggle');
   await expect(page.locator('#chat-tools')).toBeVisible();
-  await expect(page.locator('#chat-tools')).toContainText('Nghiên cứu thị trường');
+  await expect(page.locator('#chat-tools')).toContainText('Nghiên cứu');
   // Technical details are behind the advanced toggle.
-  await expect(page.locator('#chat-meta')).not.toContainText('tokens');
+  await expect(page.locator('#chat-detail')).toBeHidden();
   // Toggling tools is an explicit action with an accessible expanded state.
   await expect(page.locator('#chat-tools-toggle')).toHaveAttribute('aria-expanded', 'true');
   await page.click('#chat-tools-toggle');
@@ -152,3 +154,5 @@ test('research handoff carries research ID and evidence with zero generation on 
   await expect(page.locator('#ai-mode-hint')).toContainText('evidence snapshot');
   expect(chatCalls).toBe(0); // only UI navigation, no generation
 });
+
+

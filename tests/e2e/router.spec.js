@@ -78,12 +78,13 @@ test.describe("Gate A — router recovery", () => {
         .map(k => s.getPropertyValue(k).trim());
     });
     const light = await read();
-    expect(light).toEqual(["#f7f8fa", "#ffffff", "#18232c", "#65717e", "#e4e8ec", "#086d63", "#e8f5f1"]);
+    expect(light).toEqual(["#f8fafc", "#ffffff", "#0f172a", "#64748b", "#e2e8f0", "#2563eb", "#dbeafe"]);
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     const dark = await read();
-    expect(dark[0]).toBe("#121719");
-    expect(dark[5]).toBe("#65d4bd");
+    expect(dark[0]).toBe("#0b1120");
+    expect(dark[5]).toBe("#60a5fa");
     await page.close();
   });
 });
+
 

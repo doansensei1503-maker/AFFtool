@@ -6,7 +6,9 @@ import secrets
 import json
 import sys
 import time
+import copy
 from datetime import datetime, timezone
+from dataclasses import replace
 
 from flask import Flask, g, has_app_context, jsonify, request, send_from_directory
 
@@ -22,7 +24,8 @@ PUBLIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 AI_SETTING_KEYS = ("base_url", "model", "protocol", "max_tokens", "daily_cost_budget",
                    "daily_request_limit", "daily_input_tokens", "daily_output_tokens",
                    "strict_usd_budget", "ai_mode",
-                   "timeout", "default_provider", "auth_mode")
+                   "timeout", "default_provider", "auth_mode",
+                   "fast_model", "research_model")
 AI_SETTING_DEFAULTS = {
     "base_url": "https://1gw.gwai.cloud",
     "model": "gemini-4-carbon",
@@ -37,6 +40,8 @@ AI_SETTING_DEFAULTS = {
     "timeout": "90",
     "default_provider": "",
     "auth_mode": "auth_token",
+    "fast_model": "gemini-3.8-flash",
+    "research_model": "gemini-4-carbon",
 }
 AI_MODES = {
     "ECO": {"input": 4000, "output": 800},
@@ -174,11 +179,27 @@ def create_app(config: dict | None = None) -> Flask:
             usage_store=UsageStore(conn),
             settings=s,
         )
+        from app.ai import dual_agent as _dual
+        app.config["AI_AGENTS"] = {aid: _dual.resolve(aid, s) for aid in _dual.AGENT_IDS}
 
     if "AI_MANAGER" not in config:
         rebuild_ai()
     else:
         app.config["AI_MANAGER"] = config["AI_MANAGER"]
+    from app.ai import dual_agent as _dual
+    if "AI_AGENTS" not in app.config:
+        app.config["AI_AGENTS"] = {aid: _dual.resolve(aid, ai_settings()) for aid in _dual.AGENT_IDS}
+
+    def agent_settings() -> dict:
+        return {aid: app.config["AI_AGENTS"][aid].public(ai_settings())
+                for aid in _dual.AGENT_IDS}
+
+    def invalidate_agent_verification() -> None:
+        # Any connection/model change voids prior live proof for both agents.
+        for aid in _dual.AGENT_IDS:
+            a = app.config["AI_AGENTS"][aid]
+            app.config["AI_AGENTS"][aid] = replace(a, verification="NOT_VERIFIED")
+
     if _recovered_tasks:
         try:
             app.config["AI_MANAGER"].mark_task_reservations_uncertain(_recovered_tasks)
@@ -657,6 +678,14 @@ def create_app(config: dict | None = None) -> Flask:
         data = request.get_json(silent=True) or {}
         product_id = data.get("product_id")
         question = data.get("question") or "Phân tích cơ hội của sản phẩm này."
+        try:
+            requested_out = int(data.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="max_tokens không hợp lệ",
+                           error_class="INVALID_REQUEST"), 400
+        if requested_out < 0:
+            return jsonify(ok=False, error="max_tokens không hợp lệ",
+                           error_class="INVALID_REQUEST"), 400
         rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (product_id,)) if product_id else []
         product = rows[0] if rows else {}
         from app.ai import manager as m
@@ -697,7 +726,7 @@ def create_app(config: dict | None = None) -> Flask:
             f"Câu hỏi: {question}\nDữ liệu: {json.dumps(slim, ensure_ascii=False, default=str)}\n"
             "Chỉ kết luận từ dữ liệu này. Tiếng Việt, ngắn gọn.")
         manager = app.config["AI_MANAGER"]
-        max_tokens = min(int(data.get("max_tokens") or s["max_tokens"]), 800)
+        max_tokens = min(requested_out or int(s["max_tokens"]), 800)
         life.transition(conn(), tid, "QUEUED")
         life.transition(conn(), tid, "CONNECTING")
         reservation_id = "res-" + ai_task_key(f"{tid}|{req_id}")
@@ -1218,7 +1247,11 @@ def create_app(config: dict | None = None) -> Flask:
         d = request.get_json(silent=True) or {}
         from app.ai.task_router import compact_product, recent_history, trim_context, estimate_tokens
         message = str(d.get("message") or "")[:2000]
-        cid = int(d.get("conversation_id") or 0)
+        try:
+            cid = int(d.get("conversation_id") or 0)
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="conversation_id không hợp lệ",
+                           error_class="INVALID_REQUEST"), 400
         contexts = [str(x) for x in (d.get("contexts") or []) if str(x) in ("product", "document")]
         parts = []
         product = None
@@ -1246,6 +1279,7 @@ def create_app(config: dict | None = None) -> Flask:
     def research_intent_preview():
         """Zero-AI scope preview for editable chips."""
         message = str(request.args.get("q") or request.args.get("goal") or "").strip()[:2000]
+        from app import research_scope as rs
         scope = rs.parse_research_scope({"goal": message})
         return jsonify(ok=True, scope=scope, chips=rs.scope_chips(scope),
                        ai_calls=0, generated_at=_now())
@@ -1257,7 +1291,21 @@ def create_app(config: dict | None = None) -> Flask:
         message = str(data.get("message") or "").strip()
         if not message or len(message) > 4000:
             return jsonify(ok=False, error="Tin nhắn không hợp lệ"), 400
-        cid = data.get("conversation_id")
+        # Validate EVERY request field BEFORE claiming the single AI slot; a
+        # malformed value must never wedge the lifecycle in PREPARING (D2).
+        try:
+            requested_out = int(data.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="max_tokens không hợp lệ",
+                           error_class="INVALID_REQUEST"), 400
+        if requested_out < 0:
+            return jsonify(ok=False, error="max_tokens không hợp lệ",
+                           error_class="INVALID_REQUEST"), 400
+        try:
+            cid = int(data["conversation_id"]) if data.get("conversation_id") not in (None, "") else None
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="conversation_id không hợp lệ",
+                           error_class="INVALID_REQUEST"), 400
         request_mode = str(data.get("mode") or "chat")
         if request_mode not in ("chat", "deep_research"):
             request_mode = "chat"
@@ -1296,7 +1344,13 @@ def create_app(config: dict | None = None) -> Flask:
         if claim_error == "duplicate":
             prior_ledger = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?",
                                     (ai_task_key("task|" + req_id),))
-            out = json.loads(prior_ledger[0]["response"]) if prior_ledger else (run.result or {"ok": True})
+            out = json.loads(prior_ledger[0]["response"]) if prior_ledger else dict(run.result or {})
+            # A replay must reproduce the prior outcome. Never invent success
+            # when no completed result exists (audit: fake ok:true without text).
+            if not out or (out.get("ok") and not str(out.get("text") or "").strip()):
+                out = {"ok": False, "error": "Yêu cầu trước đó chưa có kết quả hợp lệ.",
+                       "error_class": out.get("error_class") or "INVALID_REQUEST",
+                       "state": run.state or "FAILED"}
             out.update(cached=True, duplicate_suppressed=True, task_id=task_id,
                        state=run.state, request_id=req_id)
             return jsonify(out)
@@ -1411,6 +1465,21 @@ def create_app(config: dict | None = None) -> Flask:
         if hist:
             parts.append("Hội thoại gần đây:\n" + hist)
         s = ai_settings()
+        # Deterministic local pre-router: arithmetic and internal lookups
+        # never need a generation call, so never escalate them to an agent.
+        import re
+        from app.ai.task_router import task_kind
+        local_hint = bool(re.search(
+            r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d|roi|hoàn vốn|"
+            r"tìm sản phẩm|tra cứu sản phẩm|sắp xếp sản phẩm|lọc sản phẩm|thống kê sản phẩm|"
+            r"trùng sản phẩm|đếm sản phẩm", message.lower()))
+        from app.ai import dual_agent as dual
+        route_decision = dual.route(message, request_mode,
+                                    local_hint=bool(local_hint))
+        agent_id = route_decision.agent_id or dual.AGENT_FAST
+        agent = app.config["AI_AGENTS"][agent_id]
+        # The route is local/deterministic (zero LLM calls); the selected policy
+        # must shape both the context budget and the outbound model binding.
         mode = AI_MODES.get(s.get("ai_mode", "ECO"), AI_MODES["ECO"])
         # Task-specific ceilings: never spend the full mode budget by default.
         low = message.lower()
@@ -1424,18 +1493,14 @@ def create_app(config: dict | None = None) -> Flask:
         ctx_text, truncated = trim_context(parts, min(mode["input"], cap_in))
         if truncated:
             ctx_text += "\n[CẢNH BÁO: ngữ cảnh đã được cắt gọn để giữ ngân sách. Không kết luận chắc chắn khi thiếu dữ liệu.]"
-        max_out = min(int(data.get("max_tokens") or s["max_tokens"]), mode["output"], cap_out)
+        max_out = min(requested_out or int(s["max_tokens"]), mode["output"],
+                      cap_out, agent.max_output_tokens)
+        cap_in = min(cap_in, agent.max_input_tokens)
+        system = agent.instructions
         if data.get("confirm_deep") is not True and s.get("ai_mode") == "DEEP" and mode["output"] > 1500:
             max_out = min(max_out, 1500)  # DEEP needs explicit confirmation for larger output
 
         idem_key = ai_task_key("task|" + req_id)
-        # Task router: local arithmetic never needs a paid generation call.
-        import re
-        from app.ai.task_router import task_kind
-        local_hint = bool(re.search(
-            r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d|roi|hoàn vốn|"
-            r"tìm sản phẩm|tra cứu sản phẩm|sắp xếp sản phẩm|lọc sản phẩm|thống kê sản phẩm|"
-            r"trùng sản phẩm|đếm sản phẩm", message.lower()))
         if message.startswith("/calc ") or task_kind(message) == "LOCAL_ONLY" or local_hint:
             from app.ai.task_router import try_local
             local = try_local(message, conn(), cid, product_id if "product" in contexts else None)
@@ -1462,9 +1527,6 @@ def create_app(config: dict | None = None) -> Flask:
                 life.finish(conn(), task_id, result=payload)
                 return jsonify(payload)
 
-        system = ("Bạn là AFFtool AI, trợ lý affiliate của AFFtool. "
-                  "Trả lời tiếng Việt, ngắn gọn, chỉ dựa trên dữ liệu được cung cấp. "
-                  "Không tự sửa số liệu tài chính; nếu thiếu dữ liệu, hãy nói rõ.")
         user_text = message
         if ctx_text:
             user_text = "Dữ liệu được người dùng cho phép:\n" + ctx_text + "\n\nCâu hỏi: " + message
@@ -1485,27 +1547,43 @@ def create_app(config: dict | None = None) -> Flask:
         life.transition(conn(), task_id, "CONNECTING")
         reservation_id = "res-" + ai_task_key(f"{task_id}|{req_id}")
         life.bind_reservation(conn(), task_id, reservation_id)
-        # Mark the single generation ONLY when the real outbound call is about to start.
+        # Bind the agent's model on the manager's configured provider, but do
+        # so only for the duration of a REAL outbound call. Cache hits must
+        # keep the manager's canonical cache identity; unknown outcomes must
+        # not leave a provider mutated. Shared gateway state is preserved.
+        bound = app.config["AI_AGENTS"][agent_id]
+        gateway_provider = manager.get("genzshop") or (
+            manager.providers[0] if getattr(manager, "providers", None) else None)
+        original_model = getattr(gateway_provider, "model", "") if gateway_provider is not None else None
+        if gateway_provider is not None:
+            gateway_provider.model = bound.model
         should_call = manager.will_generate(prompt, max_out, "genzshop")
         if should_call:
             life.mark_generation(conn(), task_id)
         life.transition(conn(), task_id, "GENERATING")
         try:
-            result = manager.complete(prompt, prefer="genzshop", max_tokens=max_out,
-                                      allow_fallback=False, use_cache=True,
-                                      max_input_tokens=min(mode["input"], cap_in),
-                                      meta=dict(task_id=task_id, request_id=req_id,
-                                                reservation_id=reservation_id,
-                                                conversation_id=str(cid or ""), module="ai_chat"))
+            result = manager.complete(
+                prompt, prefer=gateway_provider.name if gateway_provider is not None else "genzshop", max_tokens=max_out,
+                allow_fallback=False, use_cache=True,
+                max_input_tokens=min(mode["input"], cap_in),
+                meta=dict(task_id=task_id, request_id=req_id,
+                          reservation_id=reservation_id,
+                          conversation_id=str(cid or ""), module="ai_chat",
+                          agent_id=agent_id, agent_model=bound.model))
         except Exception as exc:  # noqa: BLE001 - never leave the task stuck
             out = {"ok": False, "error": str(exc)[:200], "error_class": "NETWORK_ERROR",
                    "state": "UNKNOWN", "task_id": task_id, "request_id": req_id,
                    "risk_note": "Gateway outcome unknown; token có thể đã phát sinh."}
             life.reconcile_unknown(conn(), task_id, error_class="NETWORK_ERROR", error=out["error"])
             return jsonify(out), 400
+        finally:
+            if gateway_provider is not None:
+                gateway_provider.model = original_model
         payload = {"ok": result.ok and not result.mock, "text": result.text,
-                   "model": result.model, "provider": result.provider,
+                   "model": result.model or agent.model, "provider": result.provider,
                    "cached": result.cached, "mock": result.mock,
+                   "agent_id": agent_id, "agent_name": agent.display_name,
+                   "route": route_decision.public(),
                    "max_tokens": max_out, "mode": s.get("ai_mode", "ECO"),
                    "request_mode": request_mode, "data_version": research_version,
                    "source": "deep_research" if request_mode == "deep_research" else "ai_chat",
@@ -2184,7 +2262,14 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(error="confirmation and reviewed anomaly ids required"), 400
         store = app.config["AI_MANAGER"].usage_store
         known = set(store.unacknowledged_mismatch_ids())
-        reviewed = [int(i) for i in ids if int(i) in known]
+        reviewed = []
+        for item in ids:
+            try:
+                value = int(item)
+            except (TypeError, ValueError):
+                return jsonify(ok=False, error="anomaly id không hợp lệ"), 400
+            if value in known:
+                reviewed.append(value)
         if not reviewed:
             return jsonify(ok=False, acknowledged=[], error="Không có anomaly nào được xác nhận.")
         if not store.acknowledge_mismatch_ids(reviewed):

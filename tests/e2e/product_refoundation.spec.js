@@ -1,4 +1,4 @@
-const { test, expect } = require('@playwright/test');
+﻿const { test, expect } = require('@playwright/test');
 
 test('product refoundation: 5 business areas + global utilities, no legacy menu', async ({ page }) => {
   await page.goto('/');
@@ -12,7 +12,7 @@ test('product refoundation: 5 business areas + global utilities, no legacy menu'
   expect(labels.join(' ')).toContain('Nội dung');
   expect(labels.join(' ')).toContain('Hiệu suất');
   expect(labels.join(' ')).toContain('AFFtool AI');
-  expect(labels.join(' ')).toContain('Tác vụ');
+  expect(labels.join(' ')).toContain('Chiến dịch & tác vụ');
   expect(labels.join(' ')).toContain('Cài đặt');
   for (const legacy of ['Product Hunter', 'Command Center', 'Work Log', 'AI Assistant', 'Watchlist', 'Profit Calculator']) {
     expect(labels.join(' ')).not.toContain(legacy);
@@ -21,7 +21,7 @@ test('product refoundation: 5 business areas + global utilities, no legacy menu'
   // Design 2.0: SVG icon system (no emoji primary icons) and the teal accent.
   expect(await page.locator('#nav button[data-v="overview"] svg').count()).toBe(1);
   const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim());
-  expect(accent.toLowerCase()).toBe('#086d63');
+  expect(accent.toLowerCase()).toBe('#2563eb');
   // Sidebar is 220px expanded and 64px collapsed.
   expect(Math.round(await page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width))).toBe(220);
   await page.click('#nav-toggle');
@@ -121,3 +121,5 @@ test('business journey: one goal → local workflow → full report → real dra
     await page.request.delete('/api/products/' + pid);
   }
 });
+
+

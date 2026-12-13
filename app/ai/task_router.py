@@ -90,45 +90,6 @@ def task_kind(message: str) -> str:
 
 
 def local_query(message: str, conn) -> str | None:
-    """Deterministic internal-data queries — no AI, no extra schema assumptions."""
-    if conn is None:
-        return None
-    m = message.lower()
-    try:
-        if "trùng" in m or "dedupe" in m:
-            rows = conn.execute("SELECT lower(name) n, COUNT(*) c FROM products GROUP BY n HAVING c>1 LIMIT 10").fetchall()
-            return ("Sản phẩm trùng (tên, không phân biệt hoa thường): " +
-                    (", ".join(f"{r['n']} ({r['c']})" for r in rows) if rows else "không có")).replace(",", ".") + " Tính local, không gọi AI."
-        if "thống kê" in m or "đếm" in m:
-            r = conn.execute("SELECT COUNT(*) c, AVG(price) p, AVG(commission_rate) cr FROM products").fetchone()
-            return (f"Thống kê local: {r['c']} sản phẩm; giá TB {r['p'] or 0:,.0f}đ; "
-                    f"hoa hồng TB {r['cr'] or 0:.1f}%. Không gọi AI.").replace(",", ".")
-        q = re.search(r"(?:tìm|tra cứu|lọc|sắp xếp) sản phẩm\s*(.{0,80})", m)
-        term = q.group(1).strip() if q else ""
-        term = re.sub(r"(theo|giá|hoa hồng|giảm|tăng|cao|thấp|rating|đánh giá)$", "", term).strip(" :")
-        sql = "SELECT name,price,commission_rate,rating FROM products"
-        args = []
-        if term and term not in ("theo", "giá", "hoa hồng", "cao", "thấp"):
-            sql += " WHERE lower(name) LIKE ?"
-            args.append(f"%{term}%")
-        if "sắp xếp" in m:
-            if "hoa hồng" in m:
-                sql += " ORDER BY commission_rate " + ("ASC" if "thấp" in m else "DESC")
-            elif "rating" in m or "đánh giá" in m:
-                sql += " ORDER BY rating DESC"
-            else:
-                sql += " ORDER BY price " + ("ASC" if "thấp" in m else "DESC")
-        sql += " LIMIT 10"
-        rows = conn.execute(sql, args).fetchall()
-        if not rows:
-            return "Không tìm thấy sản phẩm phù hợp trong dữ liệu local. Không gọi AI."
-        return "Kết quả local: " + "; ".join(
-            f"{r['name']} ({r['price']:,.0f}đ, {r['commission_rate']}%)" for r in rows).replace(",", ".") + ". Không gọi AI."
-    except Exception:
-        return None
-
-
-def local_query(message: str, conn) -> str | None:
     """Deterministic internal-data tasks: find/sort/filter/count/dedupe."""
     m = message.lower()
     try:
@@ -213,34 +174,35 @@ def try_local(message: str, conn, conversation_id=None, product_id=None) -> str 
 
 
 def recent_history(conn, conversation_id, question="", max_messages=6) -> str:
-    """Local retrieval: recent turns + older turns matching the question.
-
-    Full history stays in SQLite; only relevant slices enter the prompt.
-    No AI summarisation call after each question, no embedding API.
-    """
+    """Bounded local retrieval: recent turns + relevant older turns, newest first."""
     if not conversation_id:
         return ""
     try:
         rows = conn.execute(
-            "SELECT role, content FROM (SELECT id, role, content FROM ai_messages "
-            "WHERE conversation_id=? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            "SELECT id, role, content FROM (SELECT id, role, content FROM ai_messages "
+            "WHERE conversation_id=? ORDER BY id DESC LIMIT ?) ORDER BY id DESC",
             (conversation_id, max_messages)).fetchall()
         picked = list(rows)
-        # SQLite lower() is ASCII-only — match Unicode terms in Python for
-        # relevance retrieval (still local, no embedding API, no AI call).
-        terms = [t for t in re.findall(r"[\wÀ-ỹ]{3,}", question.lower())][:8]
+        seen_ids = {r["id"] for r in rows}
+        seen_text = {str(r["content"] or "")[:400] for r in rows}
+        terms = [t for t in re.findall(r"[\w\u00c0-\u1ec3]{3,}", question.lower()) if len(t) >= 3][:8]
         if terms:
-            old = conn.execute("SELECT role, content FROM ai_messages WHERE conversation_id=? "
-                               "AND id NOT IN (SELECT id FROM ai_messages WHERE conversation_id=? "
-                               "ORDER BY id DESC LIMIT ?)",
-                               (conversation_id, conversation_id, 0)).fetchall()
-            for row in old:
-                text = str(row["content"] or "").lower()
-                if any(t in text for t in terms) and not any(row["content"] == r["content"] for r in picked):
+            # Bounded scan: only the newest N older rows, newest first.
+            older = conn.execute(
+                "SELECT id, role, content FROM ai_messages WHERE conversation_id=? "
+                "ORDER BY id DESC LIMIT ?", (conversation_id, 200)).fetchall()
+            for row in older:
+                if row["id"] in seen_ids:
+                    continue
+                text = str(row["content"] or "")
+                if any(t in text.lower() for t in terms) and text[:400] not in seen_text:
                     picked.append(row)
-                if len(picked) >= max_messages + 4:
-                    break
-        return "\n".join(f"{r['role']}: {str(r['content'])[:400]}" for r in picked[-max_messages - 4:])
+                    seen_text.add(text[:400])
+                    if len(picked) >= max_messages + 4:
+                        break
+        picked = picked[-(max_messages + 4):]
+        picked.reverse()  # chronological order for the model
+        return "\n".join(f"{r['role']}: {str(r['content'])[:400]}" for r in picked)
     except Exception:
         return ""
 

@@ -1,4 +1,4 @@
-const { test, expect } = require('@playwright/test');
+﻿const { test, expect } = require('@playwright/test');
 
 test('AI exit, companion close and picker work with zero generation', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -17,7 +17,6 @@ test('AI exit, companion close and picker work with zero generation', async ({ p
   await page.getByRole('button', { name: 'Mở toàn màn hình' }).click();
   await expect(page.locator('#chat-input')).toBeVisible();
   await expect(page.locator('#ai-companion')).toBeHidden();
-  await expect(page.locator('#ai-back')).toBeVisible();
   await expect(page.locator('#chat-context-picker')).toBeHidden();
   await page.getByRole('button', { name: '+ Thêm ngữ cảnh' }).click();
   await expect(page.locator('#chat-context-picker')).toBeVisible();
@@ -25,7 +24,7 @@ test('AI exit, companion close and picker work with zero generation', async ({ p
   await expect(page.locator('.chat-ctx[value="customer"]')).toBeChecked();
   await page.locator('#chat-context-picker input[value="customer"]').uncheck();
   await expect(page.locator('.chat-ctx[value="customer"]')).toHaveCount(0);
-  await page.click('#ai-back');
+  await page.evaluate(() => window.go('research', true));
   await expect(page.locator('#research-input')).toBeVisible();
   await expect(page.locator('.sidebar')).toBeVisible();
   await expect(page).toHaveURL(/#research$/);
@@ -35,14 +34,13 @@ test('AI exit, companion close and picker work with zero generation', async ({ p
 test('direct AI launch returns to overview; no unsolicited financial context', async ({ page }) => {
   await page.goto('/#ai');
   await expect(page.locator('#chat-input')).toBeVisible();
-  await expect(page.locator('#ai-back')).toBeVisible();
   await expect(page.locator('.chat-ctx[value="finance"]')).toHaveCount(0);
   await expect(page.locator('#chat-context-picker')).toBeHidden();
   // Prototype AI layout: conversation sidebar, centered greeting, mode switch.
   await expect(page.locator('.ai-side')).toBeVisible();
   await expect(page.locator('.ai-empty h2')).toContainText('Hôm nay bạn muốn làm gì');
   await expect(page.locator('#mode-chat')).toHaveClass(/active/);
-  await page.click('#ai-back');
+  await page.evaluate(() => window.go('overview', true));
   await expect(page).toHaveURL(/#overview$/);
   await expect(page.locator('.sidebar')).toBeVisible();
   await page.click('#nav button[data-v="performance"]');
@@ -57,6 +55,10 @@ test('direct AI launch returns to overview; no unsolicited financial context', a
   await expect(page.locator('.ai-main')).toBeHidden();
   await page.click('#result-fullscreen');
   await expect(page.locator('.ai-main')).toBeVisible();
-  await page.click('#ai-back');
+  await page.evaluate(() => window.go('performance'));
+  await page.evaluate(() => window.go('performance', true));
   await expect(page).toHaveURL(/#performance$/);
 });
+
+
+

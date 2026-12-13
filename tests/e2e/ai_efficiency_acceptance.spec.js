@@ -1,4 +1,4 @@
-const { test, expect } = require('@playwright/test');
+﻿const { test, expect } = require('@playwright/test');
 
 function mockChat(calls) {
   return async route => {
@@ -58,6 +58,7 @@ test('efficiency: one click, one task, one final response; Enter is locked while
   await expect(page.locator('#chat-msgs .chat-msg.assistant')).toHaveCount(1);
   // Main area hides model/token/timing details; they live in the advanced details.
   await expect(page.locator('#chat-meta')).not.toContainText('tokens');
+  await page.click('#chat-detail-toggle');
   await expect(page.locator('#chat-detail')).toContainText('tokens');
   // One final response: exactly one mocked completion and one completed state;
   // the offline mock has no conversation_id, so no DB row is persisted by design.
@@ -107,3 +108,4 @@ test('efficiency: stop sends the real Task ID to backend cancel', async ({ page 
   // gateway-stopped claim. Backend cancel semantics are covered by P0 tests.
   await expect(page.locator('#chat-meta')).toContainText('CANCELLING');
 });
+

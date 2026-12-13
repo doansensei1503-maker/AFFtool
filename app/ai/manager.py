@@ -393,12 +393,16 @@ class CircuitBreaker:
             return False
         return True
 
-    def record(self, ok: bool) -> None:
+    def record(self, ok: bool, error_class: str = "") -> None:
         if ok:
             self.failures = 0
-        else:
-            self.failures += 1
-            self.opened_at = time.time()
+            return
+        # Auth/config/permission failures are deterministic and MUST stay
+        # visible to the user; a 401 must never become `circuit_open` (D5).
+        if error_class in ("auth", "not_found", "config", "budget"):
+            return
+        self.failures += 1
+        self.opened_at = time.time()
 
 
 # ---------------- persistent usage store ----------------
@@ -1042,7 +1046,13 @@ class AIProviderManager:
         prefer = prefer or self.default_provider
         provider = self.get(prefer)
         model_version = getattr(provider, "model", "") if provider else ""
-        return (prefer, model_version, ai_task_key(prompt), max_tokens, PROMPT_VERSION)
+        # Protocol/base/auth identity belongs in the key: changing them without
+        # changing the model must never replay an old answer (D14).
+        identity = (
+            getattr(provider, "base_url", ""), getattr(provider, "protocol", ""),
+            getattr(provider, "auth_mode", ""),
+        )
+        return (prefer, model_version, identity, ai_task_key(prompt), max_tokens, PROMPT_VERSION)
 
     def peek_cache(self, prompt: str, max_tokens: int, prefer: str | None = None) -> bool:
         return bool(self._cache_get(self._cache_key(prompt, max_tokens, prefer)))
@@ -1145,7 +1155,7 @@ class AIProviderManager:
                            and "input_tokens" in result.usage
                            and "output_tokens" in result.usage)
             uncertain = ((not result.ok and result.error_class in ("timeout", "network"))
-                         or mismatch or not usage_known)
+                         or (result.ok and (mismatch or not usage_known)))
             if uncertain:
                 self.settle(rid, uncertain=True)
             elif self.usage_store:
@@ -1185,7 +1195,7 @@ class AIProviderManager:
                           est_input_tokens=self.estimate_tokens(prompt),
                           max_tokens=max_tokens,
                           usage_mismatch=usage_mismatch(max_tokens, result.usage))
-            breaker.record(result.ok)
+            breaker.record(result.ok, result.error_class)
             if result.error_class == "rate_limit":
                 self._rate_blocked_until = time.time() + 60.0
             mismatch = usage_mismatch(max_tokens, result.usage)
@@ -1196,7 +1206,7 @@ class AIProviderManager:
             # only explicit user reconciliation may release it.
             uncertain = provider.paid and (
                 (not result.ok and result.error_class in ("timeout", "network"))
-                or mismatch or not usage_known)
+                or (result.ok and mismatch) or (result.ok and not usage_known))
             if uncertain:
                 self.settle(rid, uncertain=True)
             elif provider.paid and self.usage_store:

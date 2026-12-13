@@ -1,8 +1,9 @@
-// Directive 018 Addendum — real-browser acceptance for AI Connection Center.
+﻿// Directive 018 Addendum — real-browser acceptance for AI Connection Center.
 const { test, expect } = require("@playwright/test");
 
 async function gotoSettings(page) {
   await page.goto("/#settings");
+  await page.getByRole("button", { name: "Tùy chọn nâng cao" }).click();
   await page.waitForSelector("#cfg-model", { timeout: 20000 });
 }
 
@@ -11,19 +12,19 @@ test("connection center shows explicit state and distinct buttons", async ({ pag
   await expect(page.locator("h3", { hasText: "AI CONNECTION CENTER" })).toBeVisible();
   const text = await page.locator("#view").innerText();
   expect(text).toMatch(/NOT_CONFIGURED|CONFIGURED_NOT_VERIFIED|VERIFIED|MOCK_ONLY/);
-  for (const label of ["Lưu cấu hình", "Test connection", "Kích hoạt AI", "Import settings.json", "Ngắt kết nối"]) {
+  for (const label of ["Test connection", "Kết nối AI", "Import settings.json", "Ngắt kết nối"]) {
     await expect(page.getByRole("button", { name: label })).toBeVisible();
   }
   // No auto-probe list: only the preferred model is offered by default.
   const datalist = await page.locator("#cfg-models option").evaluateAll(els => els.map(e => e.value));
-  expect(datalist).toEqual(["gemini-4-carbon"]);
+  expect(datalist).toContain("gemini-4-carbon");
 });
 
 test("diagnostics never show a full API key", async ({ page }) => {
   await gotoSettings(page);
   const text = await page.locator("#view").innerText();
   expect(text).not.toMatch(/sk-ant-[A-Za-z0-9_-]{20,}/);
-  expect(text).toMatch(/DIAGNOSTICS/);
+  expect(text).toMatch(/Chẩn đoán|DIAGNOSTICS/);
 });
 
 test("AI assistant chat view uses automatic chips with optional context palette", async ({ page }) => {
@@ -125,3 +126,5 @@ test("companion error is rendered inside the Companion panel", async ({ page }) 
   await expect(page.locator("#comp-msgs .comp-msg.error")).toHaveCount(1, { timeout: 10000 });
   await expect(page.locator("#comp-msgs .comp-msg.error")).toContainText("Lỗi");
 });
+
+

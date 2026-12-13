@@ -214,7 +214,8 @@ def test_daily_request_limit_counts_active_reservation_once(app):
     assert manager.admission_error("hello", 100) == "daily_request_limit"
     # Same request persisted to usage: still ONE request, not two.
     conn.execute("INSERT INTO ai_usage (day,provider,model,ok,request_id,input_tokens,output_tokens) "
-                 "VALUES ('2026-12-13','test','m',1,'req-limit',10,20)")
+                 "VALUES (?,?,?,?,?,?,?)", (app_db._today() if hasattr(app_db, '_today') else __import__('app.ai.manager', fromlist=['_today'])._today(),
+                                           'test', 'm', 1, 'req-limit', 10, 20))
     conn.commit()
     snap = manager.usage_store.admission_snapshot()
     assert snap["requests"] == 1 and snap["requests_recorded"] == 1 and snap["requests_reserved"] == 0

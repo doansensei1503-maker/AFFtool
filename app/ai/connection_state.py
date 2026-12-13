@@ -143,7 +143,7 @@ def state_from_probe(result, evidence: ConnectionEvidence, *, key_configured: bo
         st.status = "INVALID_REQUEST"
     elif status_code == 429 or ec == "rate_limit":
         st.status = "RATE_LIMITED"
-    elif status_code and status_code >= 500 or ec == "server":
+    elif (status_code is not None and status_code >= 500) or ec == "server":
         st.status = "GATEWAY_ERROR"
     elif ec == "timeout" or "timeout" in message.lower():
         st.status = "TIMEOUT"

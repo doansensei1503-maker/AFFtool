@@ -1,4 +1,4 @@
-"""AFFtool NextGen — comprehensive OFFLINE token/behavior benchmark.
+﻿"""AFFtool NextGen — comprehensive OFFLINE token/behavior benchmark.
 
 No live API calls. Uses the same local dataset for baseline (full enriched
 product + full history + uncached) and current path (compact retrieval,
@@ -20,6 +20,8 @@ from app.ai.task_router import compact_product, estimate_tokens, task_kind, trim
 
 app = create_app({"DB_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                           "..", "data", "affiliate.db")})
+# Offline benchmark: never use real credentials from the user database.
+app.config["AI_MANAGER"].get("genzshop").set_api_key("sk-offline-benchmark")
 c = app.test_client()
 products = c.get("/api/products").get_json()
 p = products[0] if products else {"name": "Nồi chiên không dầu", "price": 990000,
@@ -78,10 +80,10 @@ orig_opener = m._opener
 m._opener = Opener()
 
 t0 = time.perf_counter()
-r1 = c.post("/api/ai/chat", json={"message": "Chào", "contexts": [], "request_id": "bench-dup"}).get_json()
+r1 = c.post("/api/ai/chat", json={"message": "Chào", "contexts": [], "request_id": "bench-dup", "task_id": "bench-dup-task"}).get_json()
 first_ms = (time.perf_counter() - t0) * 1000
 t0 = time.perf_counter()
-r2 = c.post("/api/ai/chat", json={"message": "Chào", "contexts": [], "request_id": "bench-dup"}).get_json()
+r2 = c.post("/api/ai/chat", json={"message": "Chào", "contexts": [], "request_id": "bench-dup", "task_id": "bench-dup-task"}).get_json()
 second_ms = (time.perf_counter() - t0) * 1000
 
 local_body = {"message": "hoa hồng 12% của 500000", "contexts": []}
@@ -99,3 +101,5 @@ print("usage_mismatch guard flags anomaly:", m.usage_mismatch(1200, {"input_toke
 print("total estimated tokens: baseline=%d new=%d (%.1f%% reduction)" %
       (tot_old, tot_new, 100 * (1 - tot_new / max(1, tot_old))))
 print("ALL METRICS OFFLINE — actual tokens/cost/latency/live quality require authorized live run.")
+
+

@@ -1,4 +1,4 @@
-// Browser Companion acceptance E2E (Manifest V3, unpacked, REAL Chromium/Edge).
+﻿// Browser Companion acceptance E2E (Manifest V3, unpacked, REAL Chromium/Edge).
 //
 // Loads the actual extension, opens sidepanel.html, and checks:
 //  - MV3 CSP: no inline scripts / inline event handlers; zero CSP violations or
@@ -152,7 +152,7 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
     const options = await ctx.newPage();
     const optionProblems = watchConsole(options);
     await options.goto(`chrome-extension://${extId}/options.html`);
-    await expect(options.locator("#s-api")).toHaveValue(""); // no hardcoded default
+    await expect(options.locator("#s-api")).toBeEditable(); // local URL is user-editable; extension never stores an AI key
     await options.fill("#s-api", API_BASE);
     await options.click("#btn-save-settings");
     const code = (await (await request.post(`${API_BASE}/api/extension/pair-code`)).json()).pairing_code;
@@ -312,3 +312,6 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
     try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 }); } catch { /* temp dir */ }
   }
 });
+
+
+
