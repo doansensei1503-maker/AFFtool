@@ -1196,14 +1196,20 @@ const views = {
         ${diag.last_check ? `<span class="muted">· kiểm tra ${esc(diag.last_check)}</span>` : ""}</p>
       <p class="muted" style="margin:4px 0 10px">Key được mã hóa DPAPI. Việc có key KHÔNG phải bằng chứng AI live — chỉ trạng thái VERIFIED sau request thật. Không đọc settings.json tự động.</p>
       <div class="grid" style="grid-template-columns:1fr 1fr">
-        <label class="muted">API Key ${s.key_configured ? "(" + esc(s.key_hint || "") + ")" : ""}
+        <label class="muted">Provider
+          <select id="cfg-provider" onchange="applyProviderPreset()">
+            <option value="genzshop" selected>GenzShop / GWAI gateway</option>
+            <option value="custom">Khác (cấu hình nâng cao)</option>
+          </select></label>
+        <label class="muted">API Key
           <span style="display:flex;gap:6px">
-            <input id="cfg-key" type="password" style="flex:1" placeholder="${s.key_configured ? "để trống = giữ key hiện tại" : "dán API key từ GenzShop"}">
+            <input id="cfg-key" type="password" style="flex:1" placeholder="${s.key_configured ? "để trống = giữ key hiện tại" : "dán API key"}">
             <button class="btn ghost" type="button" onclick="toggleKey()">Hiện</button>
           </span></label>
         <p class="muted" style="grid-column:1/-1;color:#b45309">⚠ Key cũ từng xuất hiện trong ảnh chụp màn hình. Nếu chưa thay, hãy thu hồi tại nhà cung cấp và dán key mới ở đây; để trống giữ key đã lưu.</p>
+        <div id="cfg-advanced" class="${window._showAdvanced ? '' : 'hidden'}" style="grid-column:1/-1">
         <label class="muted">Gateway URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
-        <label class="muted">Model ID (ưu tiên: gemini-4-carbon)
+        <label class="muted">Model ID (để trống = tự phát hiện)
           <input id="cfg-model" list="cfg-models" value="${esc(s.settings.model)}">
           <datalist id="cfg-models">${["gemini-4-carbon"].map(m => `<option value="${m}">`).join("")}</datalist></label>
         <label class="muted">Protocol
@@ -1216,6 +1222,7 @@ const views = {
             <option value="auth_token" ${s.settings.auth_mode === "auth_token" ? "selected" : ""}>ANTHROPIC_AUTH_TOKEN (Bearer)</option>
             <option value="api_key" ${s.settings.auth_mode === "api_key" ? "selected" : ""}>ANTHROPIC_API_KEY (x-api-key)</option>
           </select></label>
+        </div>
         <label class="muted">Max Output Tokens<input id="cfg-maxtok" type="number" value="${esc(s.settings.max_tokens)}"></label>
         <label class="muted">Timeout (giây)<input id="cfg-timeout" type="number" value="${esc(s.settings.timeout)}"></label>
         <label class="muted">Chế độ AI
@@ -1229,9 +1236,9 @@ const views = {
         <label class="muted"><input type="checkbox" id="cfg-strict" ${s.settings.strict_usd_budget === "1" ? "checked" : ""}> Chặn khi chi phí chưa xác minh</label>
       </div>
       <div class="toolbar" style="margin-top:10px">
-        <button class="btn ghost" onclick="saveAiConfig()">Lưu cấu hình</button>
+        <button class="btn" onclick="activateAi()">Kết nối AI</button>
+        <button class="btn ghost" type="button" onclick="toggleAdvanced()">Tùy chọn nâng cao</button>
         <button class="btn ghost" onclick="testAi()">Test connection</button>
-        <button class="btn" onclick="activateAi()">Kích hoạt AI</button>
         <button class="btn ghost" onclick="importClaudeCfg()">Import settings.json</button>
         <button class="btn ghost" onclick="disconnectAi()">Ngắt kết nối</button>
         <input type="file" id="cfg-import-file" accept=".json" class="hidden" onchange="previewClaudeCfg(this)">
@@ -2714,6 +2721,23 @@ function toggleKey(){
 }
 
 const AI_MODE_LABELS = {ECO:"ECO – tiết kiệm (4k in / 800 out)", BALANCED:"BALANCED – cân bằng (8k / 1.5k)", DEEP:"DEEP – chuyên sâu (16k / 3k)"};
+function toggleAdvanced(){
+  window._showAdvanced = !window._showAdvanced;
+  const box = $("#cfg-advanced");
+  if (box) box.classList.toggle("hidden", !window._showAdvanced);
+}
+function applyProviderPreset(){
+  const v = $("#cfg-provider")?.value || "genzshop";
+  const adv = $("#cfg-advanced");
+  if (adv) adv.classList.toggle("hidden", v !== "custom");
+  if (v === "genzshop"){
+    const base = $("#cfg-base"), model = $("#cfg-model"), protocol = $("#cfg-protocol"), auth = $("#cfg-authmode");
+    if (base) base.value = "https://1gw.gwai.cloud";
+    if (model) model.value = "gemini-4-carbon";
+    if (protocol) protocol.value = "anthropic";
+    if (auth) auth.value = "auth_token";
+  }
+}
 function aiFormBody(){
   return {api_key: $("#cfg-key") ? $("#cfg-key").value.trim() || undefined : undefined,
     base_url: $("#cfg-base").value, model: $("#cfg-model").value,
