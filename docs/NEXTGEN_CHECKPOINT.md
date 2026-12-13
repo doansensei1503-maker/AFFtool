@@ -113,3 +113,44 @@ py -m pytest -q                        # 200 passed
 npx playwright test                    # 21 passed (Edge channel)
 py scripts/benchmark_tokens.py         # offline, 76.7% estimated reduction
 ```
+
+## P0 — AI REQUEST LIFECYCLE / SINGLE PIPELINE (13/12/2026 07:05)
+
+### Kiểm toán → gaps đã sửa
+- Trước: frontend có single-flight nhưng chỉ 3 state thấp; backend CHƯA có trạng thái tác vụ
+  có thẩm quyện, CHƯA có concurrency limit=1, CHƯA phân biệt same-ID/same-payload vs conflict,
+  timeout chưa có UNKNOWN, manager có thể fallback âm thầm sang provider khác.
+- Sau: `app/ai/task_lifecycle.py` — bảng `ai_task_runs`, 11 state, transition atomic có validate,
+  global lock, `begin()` nhận 1 slot; stale >15 phút → UNKNOWN (không kẹt loading).
+- `app/__init__.py:ai_chat()` là pipeline DUY NHẤT: VALIDATING→PREPARING→[local] COMPLETED
+  hoặc QUEUED→CONNECTING→GENERATING→COMPLETED/FAILED/TIMED_OUT/UNKNOWN. Local-first mở rộng:
+  commission/profit/ROI/tìm/sắp xếp/lọc/thống kê/đếm/trùng — không gọi AI.
+- `mark_generation()` bảo đảm tối đa MỘT generation call/tác vụ; `allow_fallback=False`
+  (không Ollama/Mock/provider khác), `max_retries=0`.
+- Request ID trùng + payload khác → 400 INVALID_REQUEST; cùng payload → replay kết quả đã lưu,
+  **không cộng token, không tạo bản ghi generation mới**. Không dedupe vĩnh viễn theo nội dung.
+- Task-specific caps: chat 1000/500, sản phẩm 2000/800, review 3000/800, content 2000/1200,
+  so sánh 3000/1000 — lấy min với chế độ ECO/BALANCED/DEEP.
+- Anomaly circuit: `usage_mismatch` hôm nay > `ai_anomaly_ack_count` → chặn generation,
+  error USAGE_MISMATCH; endpoint `/api/ai/anomaly/acknowledge` chỉ mở lại sau user xác nhận.
+  Không tự retry, giữ nguyên usage gốc.
+- API `/api/ai/tasks/active`, `/api/ai/tasks/<id>`, `/api/ai/tasks/<id>/cancel` — poll status
+  KHÔNG sinh generation. Frontend khôi phục trạng thái khi mở lại workspace/refresh.
+
+### UI
+- Composer cố định; `sendChat()` khóa VALIDATING trước await đầu tiên, disable Gửi, bật Dừng,
+  hiển thị user message ngay, spinner + thời gian đã xử lý (không % giả), error class rõ ràng
+  với nút Thử lại có kiểm soát; markdown/bảng/code an toàn; usage thu gọn.
+- Status header: "Đã lưu cấu hình / Đã xác minh kết nối / provider" — không hiện nhiều provider.
+- Cảnh báo key cũ lộ ảnh + hướng dẫn thay; để trống giữ key đã lưu.
+
+### Bằng chứng
+- `tests/test_ai_request_lifecycle.py`: 22 tests offline (20 acceptance + 2 bổ sung).
+- `py -m pytest -q`: **222 passed**. `npx playwright test`: **21 passed** (5 aicc, 1 workspace).
+- `py scripts/benchmark_tokens.py`: 76.7% estimated reduction, 1 outbound cho 2 submit trùng.
+- Không paid API call; KHÔNG LIVE VERIFIED; business acceptance vẫn BLOCKED chờ key mới.
+
+### State transition (tóm tắt)
+`IDLE → VALIDATING → PREPARING → {COMPLETED(local) | QUEUED → CONNECTING → GENERATING → COMPLETED|FAILED|TIMED_OUT|UNKNOWN|CANCELLED}`; terminal → IDLE.
+
+Commit P0: xem git log trên `directive-018`.

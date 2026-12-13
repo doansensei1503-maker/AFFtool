@@ -500,6 +500,24 @@ class UsageStore:
         except Exception:  # noqa: BLE001
             return {"input": 0, "output": 0}
 
+    def recent_mismatch(self) -> int:
+        """Count today's flagged usage anomalies — a circuit breaker signal."""
+        try:
+            conn = self._conn_factory()
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM ai_usage WHERE day=? AND COALESCE(usage_mismatch,0)=1",
+                (_today(),)).fetchone()[0] or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def acknowledged_mismatch(self) -> int:
+        try:
+            conn = self._conn_factory()
+            row = conn.execute("SELECT value FROM settings WHERE key='ai_anomaly_ack_count'").fetchone()
+            return int(row[0] or 0) if row else 0
+        except Exception:  # noqa: BLE001
+            return 0
+
     def requests_today(self, provider: str | None = None) -> int:
         try:
             conn = self._conn_factory()
@@ -607,6 +625,8 @@ class AIProviderManager:
         so concurrent calls cannot overspend the same budget.
         """
         if self.usage_store:
+            if self.usage_store.recent_mismatch() > self.usage_store.acknowledged_mismatch():
+                return "usage_mismatch_circuit_open"  # freeze until user reviews anomaly
             if self.usage_store.requests_today("genzshop") >= self.daily_request_limit:
                 return "daily_request_limit"
             tokens = self.usage_store.tokens_today()

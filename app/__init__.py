@@ -5,6 +5,7 @@ import os
 import secrets
 import json
 import sys
+import time
 from datetime import datetime, timezone
 
 from flask import Flask, g, has_app_context, jsonify, request, send_from_directory
@@ -698,10 +699,43 @@ def create_app(config: dict | None = None) -> Flask:
             contexts = []
         allowed_ctx = {"product", "customer", "campaign", "content", "performance", "finance", "experiment"}
         contexts = [c for c in contexts if c in allowed_ctx][:7]
+        product_id = data.get("product_id")
+
+        # Authoritative lifecycle: claim the global AI slot BEFORE any work.
+        from app.ai import task_lifecycle as life
+        from app.ai.manager import ai_task_key
+        fp = life.fingerprint_payload(
+            message=message, cid=str(cid or ""), contexts=sorted(contexts),
+            product_id=str(product_id or ""), mode=str(ai_settings().get("ai_mode", "ECO")),
+            max_tokens=str(data.get("max_tokens") or ""))
+        task_id = str(data.get("task_id") or "")
+        req_id = str(data.get("request_id") or request.headers.get("X-Request-ID") or
+                     request.headers.get("Idempotency-Key") or "")
+        if not req_id:
+            req_id = ai_task_key(fp + "|" + str(time.time()))
+        if not task_id:
+            task_id = "run-" + ai_task_key(req_id + "|" + fp)[:20]
+        run, claim_error = life.begin(conn(), task_id=task_id, request_id=req_id,
+                                      payload={"message": message, "conversation_id": cid,
+                                               "contexts": contexts}, fingerprint=fp)
+        if claim_error == "busy":
+            out = run.public()
+            out.update(ok=False, error="Một tác vụ AI đang xử lý. Chờ tác vụ hiện tại kết thúc.",
+                       error_class="BUSY", duplicate_suppressed=True)
+            return jsonify(out), 409
+        if claim_error == "request_id_conflict":
+            return jsonify(ok=False, error=life.request_id_mismatch_message(),
+                           error_class="INVALID_REQUEST", task_id=task_id), 400
+        if claim_error == "duplicate":
+            prior_ledger = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?",
+                                    (ai_task_key("task|" + req_id),))
+            out = json.loads(prior_ledger[0]["response"]) if prior_ledger else (run.result or {"ok": True})
+            out.update(cached=True, duplicate_suppressed=True, task_id=task_id,
+                       state=run.state, request_id=req_id)
+            return jsonify(out)
 
         # Build ONLY the context the user explicitly opted into. No full DB dump.
         parts = []
-        product_id = data.get("product_id")
         if "product" in contexts:
             rows = db.query(conn(), "SELECT * FROM products WHERE id=?", (product_id,)) if product_id else []
             if rows:
@@ -721,51 +755,61 @@ def create_app(config: dict | None = None) -> Flask:
             if ctx in contexts:
                 parts.append(f"[Ngữ cảnh {ctx}: người dùng đã chọn nhưng chưa có bộ lọc dữ liệu cụ thể — không suy diện.]")
 
-        # Idempotency: one user operation -> at most one billable call.
+        life.transition(conn(), task_id, "PREPARING")
         from app.ai.task_router import recent_history, trim_context, estimate_tokens
-        from app.ai.manager import ai_task_key
         hist = recent_history(conn(), cid, message)
         if hist:
             parts.append("Hội thoại gần đây:\n" + hist)
         s = ai_settings()
         mode = AI_MODES.get(s.get("ai_mode", "ECO"), AI_MODES["ECO"])
-        parts.append(f"Ngân sách ngữ cảnh: {mode['input']} tokens (chế độ {s.get('ai_mode','ECO')}).")
-        ctx_text, truncated = trim_context(parts, mode["input"])
+        # Task-specific ceilings: never spend the full mode budget by default.
+        low = message.lower()
+        TASK_CAPS = {"chat": (1000, 500), "product": (2000, 800), "review": (3000, 800),
+                     "content": (2000, 1200), "compare": (3000, 1000)}
+        cap_in, cap_out = TASK_CAPS["product"] if "phân tích sản phẩm" in low else \
+                          TASK_CAPS["review"] if any(k in low for k in ("review", "đánh giá")) else \
+                          TASK_CAPS["content"] if any(k in low for k in ("viết", "kịch bản", "nội dung")) else \
+                          TASK_CAPS["compare"] if "so sánh" in low else TASK_CAPS["chat"]
+        parts.append(f"Ngân sách ngữ cảnh: {min(mode['input'], cap_in)} tokens (chế độ {s.get('ai_mode','ECO')}).")
+        ctx_text, truncated = trim_context(parts, min(mode["input"], cap_in))
         if truncated:
             ctx_text += "\n[CẢNH BÁO: ngữ cảnh đã được cắt gọn để giữ ngân sách. Không kết luận chắc chắn khi thiếu dữ liệu.]"
-        max_out = min(int(data.get("max_tokens") or s["max_tokens"]), mode["output"])
+        max_out = min(int(data.get("max_tokens") or s["max_tokens"]), mode["output"], cap_out)
         if data.get("confirm_deep") is not True and s.get("ai_mode") == "DEEP" and mode["output"] > 1500:
             max_out = min(max_out, 1500)  # DEEP needs explicit confirmation for larger output
 
-        req_id = str(data.get("request_id") or request.headers.get("X-Request-ID") or
-                     request.headers.get("Idempotency-Key") or "")
-        idem_key = ai_task_key(f"{cid}|{message}|{','.join(contexts)}|{product_id if 'product' in contexts else ''}")
-        if req_id:
-            idem_key = ai_task_key(idem_key + "|" + req_id)
-        processed = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?", (idem_key,))
-        if processed:
-            out = json.loads(processed[0]["response"])
-            out["cached"] = False
-            out["duplicate_suppressed"] = True
-            return jsonify(out)
-
+        idem_key = ai_task_key("task|" + req_id)
         # Task router: local arithmetic never needs a paid generation call.
         import re
         from app.ai.task_router import task_kind
-        local_hint = bool(re.search(r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d", message.lower()))
+        local_hint = bool(re.search(
+            r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d|roi|hoàn vốn|"
+            r"tìm sản phẩm|tra cứu sản phẩm|sắp xếp sản phẩm|lọc sản phẩm|thống kê sản phẩm|"
+            r"trùng sản phẩm|đếm sản phẩm", message.lower()))
         if message.startswith("/calc ") or task_kind(message) == "LOCAL_ONLY" or local_hint:
             from app.ai.task_router import try_local
             local = try_local(message, conn(), cid, product_id if "product" in contexts else None)
             if local is not None:
+                payload = {"ok": True, "text": local, "provider": "local",
+                           "model": "local-rule-engine", "local_only": True,
+                           "input_tokens": 0, "output_tokens": 0, "latency_ms": 0,
+                           "state": "COMPLETED", "task_id": task_id, "request_id": req_id}
                 try:
                     conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
-                                   (idem_key, json.dumps({"ok": True, "text": local, "local_only": True}, ensure_ascii=False), _now()))
+                                   (idem_key, json.dumps(payload, ensure_ascii=False), _now()))
                     conn().commit()
                 except Exception:  # noqa: BLE001
                     pass
-                return jsonify({"ok": True, "text": local, "provider": "local",
-                                "model": "local-rule-engine", "local_only": True,
-                                "input_tokens": 0, "output_tokens": 0, "latency_ms": 0})
+                if cid:
+                    try:
+                        db.execute(conn(), "INSERT INTO ai_messages (conversation_id,role,content,created_at) VALUES (?,?,?,?)",
+                                   (cid, "user", message, _now()))
+                        db.execute(conn(), "INSERT INTO ai_messages (conversation_id,role,content,created_at) VALUES (?,?,?,?)",
+                                   (cid, "assistant", local, _now()))
+                    except Exception:  # noqa: BLE001
+                        pass
+                life.finish(conn(), task_id, result=payload)
+                return jsonify(payload)
 
         system = ("Bạn là trợ lý AI của AFFtool cho thương hiệu Món Đáng Mua. "
                   "Trả lời tiếng Việt, ngắn gọn, chỉ dựa trên dữ liệu được cung cấp. "
@@ -775,17 +819,42 @@ def create_app(config: dict | None = None) -> Flask:
             user_text = "Dữ liệu được người dùng cho phép:\n" + ctx_text + "\n\nCâu hỏi: " + message
         prompt = system + "\n\n" + user_text
         manager = app.config["AI_MANAGER"]
-        result = manager.complete(prompt, prefer="genzshop", meta=dict(task_id=req_id or "",
-                     conversation_id=str(cid or ""), module="ai_chat"), max_tokens=max_out)
+        life.transition(conn(), task_id, "QUEUED")
+        life.transition(conn(), task_id, "CONNECTING")
+        life.mark_generation(conn(), task_id)
+        # Single gateway, no silent fallback, no extra agent/formatting calls.
+        result = manager.complete(prompt, prefer="genzshop", max_tokens=max_out,
+                                  allow_fallback=False,
+                                  meta=dict(task_id=task_id, request_id=req_id,
+                                            conversation_id=str(cid or ""), module="ai_chat"))
+        life.transition(conn(), task_id, "GENERATING")
         payload = {"ok": result.ok and not result.mock, "text": result.text,
                    "model": result.model, "provider": result.provider,
                    "cached": result.cached, "mock": result.mock,
                    "max_tokens": max_out, "mode": s.get("ai_mode", "ECO"),
-                   "context_truncated": truncated,
+                   "context_truncated": truncated, "task_id": task_id, "request_id": req_id,
+                   "state": "COMPLETED" if result.ok and not result.mock else "FAILED",
                    "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                    "latency_ms": result.latency_ms}
         if not result.ok:
-            payload.update(error=result.error, error_class=result.error_class, status=result.status)
+            eclass = life.ERROR_MAP.get(result.error_class, "PROVIDER_ERROR")
+            if "mismatch" in (result.error or "").lower():
+                eclass = "USAGE_MISMATCH"
+            if result.error_class == "budget" and "input" in result.error:
+                eclass = "TOKEN_LIMIT"
+            state = "TIMED_OUT" if eclass == "TIMEOUT" else \
+                    "UNKNOWN" if "unknown" in (result.error or "").lower() else "FAILED"
+            payload.update(error=result.error, error_class=eclass, status=result.status,
+                           state=state)
+            life.finish(conn(), task_id, result=payload, error_class=eclass,
+                        error=result.error or eclass, state=state)
+            return jsonify(payload), 400
+        # Validate response: empty or mock output is not a valid final answer.
+        if not result.text.strip() or result.mock:
+            payload.update(ok=False, error="Phản hồi từ nhà cung cấp không đúng định dạng.",
+                           error_class="INVALID_RESPONSE", state="FAILED")
+            life.finish(conn(), task_id, result=payload, error_class="INVALID_RESPONSE",
+                        error=payload["error"], state="FAILED")
             return jsonify(payload), 400
         if cid:
             try:
@@ -803,7 +872,60 @@ def create_app(config: dict | None = None) -> Flask:
             conn().commit()
         except Exception:  # noqa: BLE001
             pass
+        life.finish(conn(), task_id, result=payload)
         return jsonify(payload)
+
+    @app.get("/api/ai/tasks/active")
+    def ai_task_active():
+        from app.ai import task_lifecycle as life
+        run = life.active_run(conn())
+        return jsonify(run.public() if run else {"state": "IDLE", "ok": True})
+
+    @app.get("/api/ai/tasks/<task_id>")
+    def ai_task_status(task_id):
+        """Poll task state only — never triggers generation."""
+        from app.ai import task_lifecycle as life
+        run = life.get_run(conn(), task_id)
+        if not run:
+            return jsonify(error="not found"), 404
+        out = run.public()
+        out["ok"] = run.state == "COMPLETED"
+        return jsonify(out)
+
+    @app.post("/api/ai/tasks/<task_id>/cancel")
+    def ai_task_cancel(task_id):
+        from app.ai import task_lifecycle as life
+        run = life.get_run(conn(), task_id)
+        if not run:
+            return jsonify(error="not found"), 404
+        if run.state in life.TERMINAL:
+            return jsonify(**run.public(), ok=False)
+        # Direct transition (may skip intermediate states for responsive cancel).
+        try:
+            c = conn()
+            c.execute("UPDATE ai_task_runs SET state='CANCELLED',finished_at=?,updated_at=? WHERE task_id=?",
+                      (time.time(), time.time(), task_id))
+            c.commit()
+        except Exception as exc:  # noqa: BLE001
+            return jsonify(ok=False, error=str(exc)), 500
+        out = life.get_run(conn(), task_id).public()
+        out.update(ok=True, error="Đã hủy phía AFFtool; gateway có thể vẫn sinh token.")
+        return jsonify(out)
+
+    @app.post("/api/ai/anomaly/acknowledge")
+    def ai_anomaly_acknowledge():
+        """User reviewed flagged usage anomalies — allow generation to resume."""
+        d = request.get_json(silent=True) or {}
+        if d.get("confirm") is not True:
+            return jsonify(error="confirmation required"), 400
+        from app.ai import manager as m
+        n = app.config["AI_MANAGER"].usage_store.recent_mismatch()
+        db.execute(conn(), "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES ('ai_anomaly_ack_count',?,?)",
+                   (str(n), _now()))
+        app.config["AI_MANAGER"] = m.build_manager_from_env(
+            api_key=ai_secrets.load_api_key(secret_path()),
+            usage_store=m.UsageStore(conn()), settings=ai_settings())
+        return jsonify(ok=True, acknowledged=n)
 
     @app.get("/api/ai/usage")
     def ai_usage():

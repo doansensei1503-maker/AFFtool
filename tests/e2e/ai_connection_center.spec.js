@@ -47,6 +47,27 @@ test("ten rapid clicks create a single outbound chat request", async ({ page }) 
   await page.fill("#chat-input", "Câu hỏi kiểm tra");
   const btn = page.locator("#chat-send");
   for (let i = 0; i < 10; i++) await btn.click({ force: true });
-  await expect(page.locator("#chat-meta")).toContainText("completed", { timeout: 10000 });
+  await expect(page.locator("#chat-meta")).toContainText("COMPLETED", { timeout: 10000 });
+  expect(calls).toBe(1);
+});
+
+test("send button locks immediately and failed task offers controlled retry", async ({ page }) => {
+  let calls = 0;
+  await page.route("**/api/ai/chat", async route => {
+    calls++;
+    await new Promise(r => setTimeout(r, 250));
+    await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({
+      ok: false, error: "Không thể hoàn thành yêu cầu", error_class: "NETWORK_ERROR",
+      state: "FAILED", task_id: "e2e-failed", request_id: "e2e-req" }) });
+  });
+  await page.goto("/#ai");
+  await page.waitForSelector("#chat-input", { timeout: 20000 });
+  await page.fill("#chat-input", "Câu hỏi lỗi");
+  await page.click("#chat-send");
+  await expect(page.locator("#chat-send")).toBeDisabled();
+  await expect(page.locator("#chat-working")).not.toHaveClass(/hidden/);
+  await expect(page.locator("#chat-meta")).toContainText("FAILED", { timeout: 10000 });
+  await expect(page.locator("#chat-retry")).toBeVisible();
+  await expect(page.locator("#chat-msgs .error")).toHaveCount(1);
   expect(calls).toBe(1);
 });

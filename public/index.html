@@ -171,7 +171,7 @@ const api = async (path, opts = {}) => {
         await new Promise((r) => setTimeout(r, 250 * (n + 1)));
         return attempt(n + 1);
       }
-      throw new ApiError(classifyHttp(res.status), res.status, msg, path, requestId);
+      throw new ApiError((body && body.error_class) || classifyHttp(res.status), res.status, msg, path, requestId);
     }
     return body;
   };
@@ -747,7 +747,7 @@ const views = {
             </div></div>`).join("") || `<p class="muted">Chưa có cuộc trò chuyện.</p>`}</div>
         <details style="margin-top:8px"><summary class="muted">Đã lưu trữ</summary><div id="chat-archived" class="muted"></div></details>
       </div>
-      <div class="card" style="flex:1;min-height:420px;display:flex;flex-direction:column"><h3>AI ASSISTANT · Món Đáng Mua</h3>
+      <div class="card" style="flex:1;min-height:420px;display:flex;flex-direction:column"><h3>AI ASSISTANT · Món Đáng Mua <span id="chat-status" class="muted" style="font-size:11px"></span></h3>
         <div id="chat-msgs" style="flex:1;overflow:auto;min-height:240px"></div>
         <div class="muted" style="font-size:12px;margin:6px 0">Ngữ cảnh (chỉ gửi khi bạn chọn):
           ${ctxOptions.map(([k,label]) => `<label style="margin-right:10px"><input type="checkbox" class="chat-ctx" value="${k}"> ${label}</label>`).join("")}
@@ -755,8 +755,10 @@ const views = {
         </div>
         <div style="display:flex;gap:6px"><textarea id="chat-input" placeholder="Đặt câu hỏi cho AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}"></textarea>
           <button class="btn" id="chat-send" onclick="sendChat()">Gửi</button>
-          <button class="btn ghost" onclick="stopChat()">Dừng</button>
+          <button class="btn ghost" id="chat-stop" onclick="stopChat()" disabled>Dừng</button>
+          <button class="btn ghost hidden" id="chat-retry" onclick="retryChat()">Thử lại</button>
           <button class="btn ghost" onclick="previewChatContext()">Xem ngữ cảnh</button></div>
+        <div class="muted" id="chat-working" style="font-size:12px"></div>
         <div id="chat-context-preview" class="muted" style="font-size:12px;white-space:pre-wrap"></div>
         <div class="muted" id="chat-meta" style="margin-top:6px">Chưa có phản hồi.</div>
         <details style="margin-top:4px"><summary class="muted">Thống kê token (nâng cao)</summary>
@@ -809,6 +811,7 @@ const views = {
             <input id="cfg-key" type="password" style="flex:1" placeholder="${s.key_configured ? "để trống = giữ key hiện tại" : "dán API key từ GenzShop"}">
             <button class="btn ghost" type="button" onclick="toggleKey()">Hiện</button>
           </span></label>
+        <p class="muted" style="grid-column:1/-1;color:#b45309">⚠ Key cũ từng xuất hiện trong ảnh chụp màn hình. Nếu chưa thay, hãy thu hồi tại nhà cung cấp và dán key mới ở đây; để trống giữ key đã lưu.</p>
         <label class="muted">Gateway URL<input id="cfg-base" value="${esc(s.settings.base_url)}"></label>
         <label class="muted">Model ID (ưu tiên: gemini-4-carbon)
           <input id="cfg-model" list="cfg-models" value="${esc(s.settings.model)}">
@@ -962,7 +965,7 @@ async function go(name, skipHistory){
   }
   if (gen === route.gen && route.state === ROUTE_STATES.READY) {
     if (name === "profit") loadExps();
-    if (name === "ai") renderChat();
+    if (name === "ai") { renderChat(); restoreChatState(); refreshAiStatus(); }
     if (name !== "products" && name !== "hunter") { const io = $("#intel-out"); if (io) io.innerHTML = ""; }
   }
 }
@@ -1460,20 +1463,68 @@ function mdSafe(s){
   t = t.split(/\n{2,}/).map(p => /^<(?:pre|table|h[34])/.test(p) ? p : `<p>${p.replace(/\n/g,"<br>")}</p>`).join("");
   return t;
 }
-const CHAT = { state: "idle", inflight: null, requestId: null, lastMessage: "" };
+const CHAT = { state: "IDLE", inflight: null, requestId: null, taskId: null,
+               lastMessage: "", lastContexts: [], lastProductId: null, elapsedTimer: null,
+               startedAt: 0, recovering: false };
+const CHAT_STATES = ["IDLE","VALIDATING","PREPARING","QUEUED","CONNECTING","GENERATING",
+  "COMPLETED","FAILED","TIMED_OUT","CANCELLED","UNKNOWN"];
+const BUSY_STATES = ["VALIDATING","PREPARING","QUEUED","CONNECTING","GENERATING","UNKNOWN"];
+const STATE_TEXT = {VALIDATING:"Đang kiểm tra yêu cầu...", PREPARING:"Đang chuẩn bị dữ liệu...",
+  QUEUED:"Đang chờ xử lý...", CONNECTING:"Đang kết nối AI...", GENERATING:"Đang nhận phản hồi...",
+  COMPLETED:"Hoàn tất", FAILED:"Thất bại", TIMED_OUT:"Hết thời gian chờ",
+  CANCELLED:"Đã hủy", UNKNOWN:"Không xác định kết quả gateway", IDLE:"Sẵn sàng"};
+const ERROR_TEXT = {INVALID_REQUEST:"Yêu cầu không hợp lệ.", INVALID_API_KEY:"API Key không còn hợp lệ. Vui lòng kiểm tra cấu hình.",
+  PERMISSION_DENIED:"Không có quyền truy cập nhà cung cấp.", NETWORK_ERROR:"Không thể hoàn thành yêu cầu vì máy chủ AI chưa phản hồi.",
+  RATE_LIMIT:"Nhà cung cấp đang giới hạn request. Vui lòng đợi.", TOKEN_LIMIT:"Yêu cầu bị từ chối vì đã vượt ngân sách token.",
+  BUDGET_EXCEEDED:"Đã vượt ngân sách chi phí hằng ngày.", PROVIDER_ERROR:"Máy chủ AI báo lỗi.",
+  INVALID_RESPONSE:"Phản hồi từ nhà cung cấp không đúng định dạng.", TIMEOUT:"Không thể hoàn thành yêu cầu vì máy chủ AI chưa phản hồi.",
+  CANCELLED:"Đã hủy yêu cầu; gateway có thể đã tiêu thụ token.", USAGE_MISMATCH:"Usage bất thường. Đã tạm dừng generation để đối soát.",
+  BUSY:"Một tác vụ AI đang xử lý. Vui lòng đợi tác vụ hiện tại kết thúc."};
 function chatState(s, text){
   CHAT.state = s;
-  const meta = $("#chat-meta"); if (meta) meta.textContent = `[${s}] ${text || ""}`;
-  const btn = $("#chat-send"); if (btn) btn.disabled = !["idle","failed","completed","cancelled"].includes(s);
+  const meta = $("#chat-meta"); if (meta) meta.textContent = `[${s}] ${text || STATE_TEXT[s] || ""}`;
+  const send = $("#chat-send"), stop = $("#chat-stop"), retry = $("#chat-retry");
+  if (send) send.disabled = BUSY_STATES.includes(s);
+  if (stop) stop.disabled = !BUSY_STATES.includes(s);
+  if (retry) retry.classList.toggle("hidden", s !== "FAILED");
+  const spinner = $("#chat-working");
+  if (spinner) {
+    spinner.classList.toggle("hidden", !BUSY_STATES.includes(s));
+    spinner.textContent = text || STATE_TEXT[s] || "Đang xử lý...";
+  }
+  if (BUSY_STATES.includes(s)) startChatTimer(); else stopChatTimer();
+}
+function startChatTimer(){
+  stopChatTimer();
+  CHAT.startedAt = Date.now();
+  const tick = () => {
+    const el = $("#chat-elapsed");
+    if (el) el.textContent = `${((Date.now() - CHAT.startedAt)/1000).toFixed(1)}s`;
+  };
+  tick(); CHAT.elapsedTimer = setInterval(tick, 200);
+}
+function stopChatTimer(){ if (CHAT.elapsedTimer) { clearInterval(CHAT.elapsedTimer); CHAT.elapsedTimer = null; } }
+function showChatError(eclass, error){
+  const box = $("#chat-msgs"); if (!box) return;
+  box.insertAdjacentHTML("beforeend", `<div class="chat-msg error"><b>Lỗi · ${esc(eclass || "PROVIDER_ERROR")}</b>
+    <div>${esc(ERROR_TEXT[eclass] || error || "Không thể hoàn thành yêu cầu.")}</div></div>`);
+  box.scrollTop = box.scrollHeight;
+}
+function clearErrorMessages(){
+  const box = $("#chat-msgs"); if (!box) return;
+  box.querySelectorAll(".chat-msg.error").forEach(e => e.remove());
 }
 async function sendChat(){
-  if (!["idle","failed","completed","cancelled"].includes(CHAT.state)) return; // single-flight guard
+  // Lock synchronously BEFORE the first await, Enter and clicks included.
+  if (BUSY_STATES.includes(CHAT.state) || CHAT.inflight) return;
   const input = $("#chat-input");
   const message = input.value.trim();
   if (!message) return;
+  chatState("VALIDATING", "Đang kiểm tra yêu cầu...");
   const contexts = Array.from(document.querySelectorAll(".chat-ctx:checked")).map(e => e.value);
   const productId = $("#chat-product") && $("#chat-product").value ? Number($("#chat-product").value) : null;
-  // Render the user's question IMMEDIATELY (optimistic local echo).
+  CHAT.lastMessage = message; CHAT.lastContexts = contexts; CHAT.lastProductId = productId;
+  clearErrorMessages();
   const box = $("#chat-msgs");
   if (box && box.querySelector(".muted")) box.innerHTML = "";
   if (box) box.insertAdjacentHTML("beforeend",
@@ -1481,27 +1532,73 @@ async function sendChat(){
   input.value = "";
   if (contexts.includes("product") && $("#chat-product")) $("#chat-product").classList.remove("hidden");
   const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
-  CHAT.requestId = requestId; CHAT.lastMessage = message;
+  CHAT.requestId = requestId;
   const ctrl = new AbortController();
   CHAT.inflight = ctrl;
-  chatState("preparing", "Đang chuẩn bị ngữ cảnh…");
+  chatState("PREPARING", "Đang chuẩn bị dữ liệu...");
   const r = await api("/api/ai/chat", {method:"POST", signal: ctrl.signal, timeoutMs: 180000,
     headers: {"X-Request-ID": requestId},
     body:JSON.stringify({message, conversation_id: window._chatConvId || null, contexts,
-      product_id: productId, request_id: requestId})}).catch(e => ({ok:false,
-        error: e.name === "AbortError" ? "Đã hủy" : String(e), error_class: e.name === "AbortError" ? "cancelled" : "network"}));
-  if (CHAT.requestId !== requestId) return; // a newer action superseded this one
-  CHAT.inflight = null; CHAT.requestId = null;
-  if (!r.ok){ chatState(r.error_class === "cancelled" ? "cancelled" : "failed", `${r.state || r.error_class || "LỖI"}: ${r.error || "không rõ"}`); return; }
-  chatState("completed", `${r.model} · ${r.input_tokens + r.output_tokens} tokens · ${r.latency_ms}ms${r.cached ? " · cache" : ""}${r.mock ? " · MOCK" : ""}`);
+      product_id: productId, request_id: requestId, task_id: CHAT.taskId || undefined})}).catch(e => ({
+        ok:false, error: e.message || String(e), error_class: e.kind ||
+          (e.name === "AbortError" ? "cancelled" : "network_error"),
+        state: e.name === "AbortError" ? "CANCELLED" : "UNKNOWN"}));
+  if (CHAT.requestId !== requestId) return; // superseded
+  CHAT.inflight = null; CHAT.requestId = null; CHAT.taskId = null;
+  if (!r.ok){
+    const eclass = (r.error_class || "PROVIDER_ERROR").toUpperCase();
+    if (eclass === "CANCELLED") chatState("CANCELLED", ERROR_TEXT.CANCELLED);
+    else if (eclass === "TIMEOUT" || eclass === "TIMEOUT_OR_NETWORK") chatState("TIMED_OUT", ERROR_TEXT.TIMEOUT);
+    else if (eclass === "BUSY") chatState("IDLE", ERROR_TEXT.BUSY);
+    else chatState("FAILED", `${eclass}: ${r.error || ""}`);
+    showChatError(eclass, r.error);
+    return;
+  }
+  chatState("COMPLETED", `${r.model || "AI"} · ${(r.input_tokens||0)+(r.output_tokens||0)} tokens · ${r.latency_ms||0}ms`);
   const det = $("#chat-detail");
-  if (det) det.textContent = `in ${r.input_tokens} / out ${r.output_tokens} · max_tokens gửi đi ${r.max_tokens || "—"} · chế độ ${r.mode || "—"}${r.context_truncated ? " · ngữ cảnh đã cắt gọn" : ""}${r.duplicate_suppressed ? " · request trùng đã chặn" : ""}`;
-  await renderChat();
+  if (det) det.textContent = `task ${r.task_id || "—"} · in ${r.input_tokens} / out ${r.output_tokens} · max_tokens ${r.max_tokens || "—"} · ${r.mode || "—"}${r.context_truncated ? " · ngữ cảnh đã cắt gọn" : ""}`;
+  await renderChat(); // backend is authoritative: exactly one final assistant message
+}
+async function retryChat(){
+  if (BUSY_STATES.includes(CHAT.state)) return;
+  const message = CHAT.lastMessage;
+  if (!message) return;
+  // Explicit user action: new Task ID + linked previous failed state.
+  CHAT.taskId = null;
+  const input = $("#chat-input"); if (input) input.value = message;
+  await sendChat();
+}
+async function refreshAiStatus(){
+  const el = $("#chat-status"); if (!el) return;
+  try {
+    const s = await api("/api/ai/status");
+    el.textContent = `· ${s.key_configured ? "Đã lưu cấu hình" : "Chưa cấu hình key"} · ${s.ai_active ? "Đã xác minh kết nối" : "Chưa xác minh"} · ${s.default_provider || "genzshop"}`;
+    el.title = s.key_configured ? "API Key đã lưu an toàn. Không cần nhập lại." : "Chưa có API Key đã lưu.";
+  } catch (_) { el.textContent = "· trạng thái AI không xác định"; }
+}
+async function restoreChatState(){
+  if (CHAT.inflight) return;
+  const r = await api("/api/ai/tasks/active").catch(() => ({state:"IDLE"}));
+  if (!BUSY_STATES.includes(r.state)) { chatState(r.state === "UNKNOWN" ? "UNKNOWN" : "IDLE", r.error || ""); return; }
+  CHAT.taskId = r.task_id; CHAT.requestId = r.request_id;
+  chatState(r.state, `Đang khôi phục tác vụ ${r.task_id}...`);
+  // Poll status ONLY — no generation request.
+  const timer = setInterval(async () => {
+    const s = await api(`/api/ai/tasks/${r.task_id}`).catch(() => null);
+    if (!s || !BUSY_STATES.includes(s.state)) {
+      clearInterval(timer);
+      chatState(s?.state || "UNKNOWN", s?.error || "");
+      if (s?.state === "COMPLETED") await renderChat();
+      else if (s?.error_class) showChatError(s.error_class, s.error);
+    }
+  }, 1500);
 }
 function stopChat(){
   if (!CHAT.inflight) return;
+  const task = CHAT.taskId;
   CHAT.inflight.abort(); CHAT.inflight = null;
-  chatState("cancelled", "Đã hủy yêu cầu; gateway có thể đã tiêu thụ token.");
+  if (task) api(`/api/ai/tasks/${task}/cancel`, {method:"POST", body:"{}"}).catch(() => {});
+  chatState("CANCELLED", ERROR_TEXT.CANCELLED);
 }
 
 async function pairExt(){

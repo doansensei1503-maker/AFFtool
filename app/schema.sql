@@ -91,6 +91,23 @@ CREATE TABLE IF NOT EXISTS ai_request_ledger (
     created_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS ai_task_runs (
+    task_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    payload TEXT,
+    result TEXT,
+    error_class TEXT,
+    error TEXT,
+    generation_calls INTEGER DEFAULT 0,
+    started_at REAL,
+    finished_at REAL,
+    updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_task_runs_request ON ai_task_runs(request_id);
+CREATE INDEX IF NOT EXISTS idx_ai_task_runs_state ON ai_task_runs(state);
+
 CREATE TABLE IF NOT EXISTS ai_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     day TEXT NOT NULL,
