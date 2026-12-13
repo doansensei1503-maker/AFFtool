@@ -106,6 +106,7 @@ def data_version(conn: sqlite3.Connection, scope: str = "products") -> int:
 # (UTC ISO with offset), otherwise string range comparisons silently mislead.
 TS_COLUMNS = (
     ("commission_ledger", "recorded_at", "id"),
+    ("cost_entries", "incurred_at", "id"),
     ("cost_entries", "recorded_at", "id"),
     ("content_performance", "recorded_at", "id"),
     ("work_sessions", "started_at", "id"),

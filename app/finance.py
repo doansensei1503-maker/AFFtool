@@ -234,11 +234,15 @@ def cost_events(conn, since: str | None = None, until: str | None = None,
                 product_id: int | None = None, campaign_id: int | None = None) -> list[dict]:
     sql = "SELECT * FROM cost_entries WHERE 1=1"
     params: list = []
+    # Cost windows follow the business event date, NOT the bookkeeping date.
+    # A cost incurred in month 1 but recorded in month 2 belongs to month 1;
+    # legacy rows without incurred_at fall back to recorded_at.
+    event_date = "COALESCE(incurred_at, recorded_at)"
     if since:
-        sql += " AND recorded_at>=?"
+        sql += f" AND {event_date}>=?"
         params.append(since)
     if until:
-        sql += " AND recorded_at<?"
+        sql += f" AND {event_date}<?"
         params.append(until)
     if product_id is not None:
         sql += " AND product_id=?"
@@ -246,7 +250,7 @@ def cost_events(conn, since: str | None = None, until: str | None = None,
     if campaign_id is not None:
         sql += " AND campaign_id=?"
         params.append(campaign_id)
-    return _rows(conn, sql + " ORDER BY recorded_at, id", params)
+    return _rows(conn, sql + f" ORDER BY {event_date}, id", params)
 
 
 def _cost_map(events: list[dict]) -> dict:
