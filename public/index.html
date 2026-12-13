@@ -2129,7 +2129,8 @@ const ERROR_TEXT = {INVALID_REQUEST:"Yêu cầu không hợp lệ.", INVALID_API
   RATE_LIMIT:"Nhà cung cấp đang giới hạn request. Vui lòng đợi.", TOKEN_LIMIT:"Yêu cầu bị từ chối vì đã vượt ngân sách token.",
   BUDGET_EXCEEDED:"Đã vượt ngân sách chi phí hằng ngày.", PROVIDER_ERROR:"Máy chủ AI báo lỗi.",
   INVALID_RESPONSE:"Phản hồi từ nhà cung cấp không đúng định dạng.", TIMEOUT:"Không thể hoàn thành yêu cầu vì máy chủ AI chưa phản hồi.",
-  CANCELLED:"Đã hủy yêu cầu; gateway có thể đã tiêu thụ token.", USAGE_MISMATCH:"Usage bất thường. Đã tạm dừng generation để đối soát.",
+   CANCELLED:"Đã hủy yêu cầu; gateway có thể đã tiêu thụ token.", USAGE_MISMATCH:"Usage bất thường. Đã tạm dừng generation để đối soát.",
+   IMAGE_NOT_SUPPORTED:"Chưa có image model được xác minh cho gateway này. AFFtool chỉ chuẩn bị brief prompt; không tạo ảnh và không hiển thị văn bản như ảnh.",
   BUSY:"Một tác vụ AI đang xử lý. Vui lòng đợi tác vụ hiện tại kết thúc."};
 function chatState(s, text){
   CHAT.state = s;
@@ -2197,6 +2198,13 @@ async function sendChat(inputSel = "#chat-input", scopeConfirmed = false){
   if (!input) return;
   const message = input.value.trim();
   if (!message) return;
+  if (CHAT.mode === "image"){
+    // Image generation is NOT available on the configured gateway. Produce a
+    // reusable prompt brief through the ordinary chat path, clearly labelled;
+    // never present text as a generated image.
+    showChatError("IMAGE_NOT_SUPPORTED", error || "Chưa có image model được xác minh cho gateway này. AFFtool chỉ chuẩn bị brief prompt; không tạo ảnh và không hiển thị văn bản như ảnh.");
+    return;
+  }
   if (CHAT.mode === "deep_research" && !CHAT.restoring &&
       inputSel === "#chat-input" && !currentEntityRefs().product_id &&
       !document.querySelector(".chat-ctx:checked") && !(scopeConfirmed && CHAT.pendingScope)) {
