@@ -1,4 +1,4 @@
-/* AFFtool design system 2.0
+﻿/* AFFtool design system 2.0
    Tokens distilled from the AFFtool 2.0 prototype: calm neutral surfaces, one
    teal accent, tight typography and a compact shell. Everything here is pure
    CSS/SVG (no external assets, no emoji as primary icons). */
@@ -258,7 +258,29 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: v
   .companion { width: min(92vw, 380px); }
   main { padding: var(--sp-4); }
 }
+@media (max-width: 900px) {
+  .app-shell, .app-shell.collapsed, .app-shell.ai-focus { grid-template-columns: 1fr; }
+  .sidebar { position: sticky; height: auto; max-height: 132px; overflow: auto; border-right: 0;
+    border-bottom: 1px solid var(--line); }
+  .sidebar nav { display: flex; flex-wrap: wrap; gap: 2px; }
+  .sidebar nav button { width: auto; padding: 7px 10px; }
+  .topbar .global-search { display: none; }
+  .toolbar, .actions { gap: 6px; }
+  .toolbar input, .toolbar select { max-width: 100%; }
+  table { min-width: 520px; }
+}
 @media (max-width: 760px) {
+  html, body { overflow-x: hidden; }
+  main, .toolbar, .actions, .card, .surface, .stack, .grid { max-width: 100%; }
+  .toolbar input[style*="280px"], .toolbar input { min-width: 0 !important; flex: 1 1 140px !important; }
+  .tablewrap { max-width: 100%; }
+  .ai-workspace, .ai-workspace.result-hidden, .ai-workspace.expanded { grid-template-columns: minmax(0, 1fr); }
+  .ai-workspace .ai-side, .ai-workspace .ai-result { display: none; }
+  .companion { width: 100vw; }
+  .card, .surface, main, label, p, .item, .section-head { overflow-wrap: anywhere; }
+  .card > *, .surface > *, .grid > *, .stack > * { max-width: 100%; min-width: 0; }
+  .card label, .card input, .card select, .card textarea { max-width: 100%; }
+  .card .row, .card .actions, .card .toolbar { flex-direction: column; align-items: stretch; }
   .topbar { flex-wrap: wrap; padding: var(--sp-2) var(--sp-3); min-height: 0; }
   .topbar .global-search { display: none; }
   main { padding: var(--sp-3); }
@@ -269,3 +291,7 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: v
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+
+
+

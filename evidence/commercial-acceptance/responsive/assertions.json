@@ -1,0 +1,546 @@
+[
+  {
+    "viewport": "360x780",
+    "route": "overview",
+    "state": {
+      "gen": 2,
+      "state": "READY",
+      "name": "overview",
+      "error": null,
+      "timer": 5
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "research",
+    "state": {
+      "gen": 3,
+      "state": "READY",
+      "name": "research",
+      "error": null,
+      "timer": 7
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "catalog",
+    "state": {
+      "gen": 4,
+      "state": "READY",
+      "name": "catalog",
+      "error": null,
+      "timer": 10
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 0,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "content",
+    "state": {
+      "gen": 5,
+      "state": "READY",
+      "name": "content",
+      "error": null,
+      "timer": 13
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "performance",
+    "state": {
+      "gen": 6,
+      "state": "READY",
+      "name": "performance",
+      "error": null,
+      "timer": 18
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "tasks",
+    "state": {
+      "gen": 7,
+      "state": "READY",
+      "name": "tasks",
+      "error": null,
+      "timer": 20
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "settings",
+    "state": {
+      "gen": 8,
+      "state": "READY",
+      "name": "settings",
+      "error": null,
+      "timer": 25
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 6,
+    "navVisible": true,
+    "sidebarWidth": 360,
+    "errors": 0
+  },
+  {
+    "viewport": "360x780",
+    "route": "ai",
+    "state": {
+      "gen": 9,
+      "state": "READY",
+      "name": "ai",
+      "error": null,
+      "timer": 31
+    },
+    "scrollWidth": 360,
+    "clientWidth": 360,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 0,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "overview",
+    "state": {
+      "gen": 2,
+      "state": "READY",
+      "name": "overview",
+      "error": null,
+      "timer": 5
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "research",
+    "state": {
+      "gen": 3,
+      "state": "READY",
+      "name": "research",
+      "error": null,
+      "timer": 7
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "catalog",
+    "state": {
+      "gen": 4,
+      "state": "READY",
+      "name": "catalog",
+      "error": null,
+      "timer": 10
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 0,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "content",
+    "state": {
+      "gen": 5,
+      "state": "READY",
+      "name": "content",
+      "error": null,
+      "timer": 13
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "performance",
+    "state": {
+      "gen": 6,
+      "state": "READY",
+      "name": "performance",
+      "error": null,
+      "timer": 18
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "tasks",
+    "state": {
+      "gen": 7,
+      "state": "READY",
+      "name": "tasks",
+      "error": null,
+      "timer": 20
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "settings",
+    "state": {
+      "gen": 8,
+      "state": "READY",
+      "name": "settings",
+      "error": null,
+      "timer": 25
+    },
+    "scrollWidth": 927,
+    "clientWidth": 768,
+    "visibleCards": 6,
+    "navVisible": true,
+    "sidebarWidth": 768,
+    "errors": 0
+  },
+  {
+    "viewport": "768x900",
+    "route": "ai",
+    "state": {
+      "gen": 9,
+      "state": "READY",
+      "name": "ai",
+      "error": null,
+      "timer": 31
+    },
+    "scrollWidth": 768,
+    "clientWidth": 768,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 0,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "overview",
+    "state": {
+      "gen": 2,
+      "state": "READY",
+      "name": "overview",
+      "error": null,
+      "timer": 5
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "research",
+    "state": {
+      "gen": 3,
+      "state": "READY",
+      "name": "research",
+      "error": null,
+      "timer": 7
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "catalog",
+    "state": {
+      "gen": 4,
+      "state": "READY",
+      "name": "catalog",
+      "error": null,
+      "timer": 10
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 0,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "content",
+    "state": {
+      "gen": 5,
+      "state": "READY",
+      "name": "content",
+      "error": null,
+      "timer": 13
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "performance",
+    "state": {
+      "gen": 6,
+      "state": "READY",
+      "name": "performance",
+      "error": null,
+      "timer": 18
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "tasks",
+    "state": {
+      "gen": 7,
+      "state": "READY",
+      "name": "tasks",
+      "error": null,
+      "timer": 20
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "settings",
+    "state": {
+      "gen": 8,
+      "state": "READY",
+      "name": "settings",
+      "error": null,
+      "timer": 25
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 6,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1366x768",
+    "route": "ai",
+    "state": {
+      "gen": 9,
+      "state": "READY",
+      "name": "ai",
+      "error": null,
+      "timer": 31
+    },
+    "scrollWidth": 1366,
+    "clientWidth": 1366,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 0,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "overview",
+    "state": {
+      "gen": 2,
+      "state": "READY",
+      "name": "overview",
+      "error": null,
+      "timer": 5
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "research",
+    "state": {
+      "gen": 3,
+      "state": "READY",
+      "name": "research",
+      "error": null,
+      "timer": 7
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "catalog",
+    "state": {
+      "gen": 4,
+      "state": "READY",
+      "name": "catalog",
+      "error": null,
+      "timer": 10
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 0,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "content",
+    "state": {
+      "gen": 5,
+      "state": "READY",
+      "name": "content",
+      "error": null,
+      "timer": 13
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "performance",
+    "state": {
+      "gen": 6,
+      "state": "READY",
+      "name": "performance",
+      "error": null,
+      "timer": 18
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "tasks",
+    "state": {
+      "gen": 7,
+      "state": "READY",
+      "name": "tasks",
+      "error": null,
+      "timer": 20
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 4,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "settings",
+    "state": {
+      "gen": 8,
+      "state": "READY",
+      "name": "settings",
+      "error": null,
+      "timer": 25
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 6,
+    "navVisible": true,
+    "sidebarWidth": 220,
+    "errors": 0
+  },
+  {
+    "viewport": "1920x1080",
+    "route": "ai",
+    "state": {
+      "gen": 9,
+      "state": "READY",
+      "name": "ai",
+      "error": null,
+      "timer": 31
+    },
+    "scrollWidth": 1920,
+    "clientWidth": 1920,
+    "visibleCards": 3,
+    "navVisible": true,
+    "sidebarWidth": 0,
+    "errors": 0
+  }
+]
