@@ -1,13 +1,12 @@
-﻿/* AFFtool design system 2.0
-   Tokens distilled from the AFFtool 2.0 prototype: calm neutral surfaces, one
-   teal accent, tight typography and a compact shell. Everything here is pure
-   CSS/SVG (no external assets, no emoji as primary icons). */
+﻿/* AFFtool AI 2.0 — Intelligence Blue design system.
+   Calm neutral surfaces and one professional blue accent. Pure CSS/SVG,
+   no external assets, Inter or Segoe UI only. */
 
 :root {
   /* palette */
-  --bg: #f7f8fa; --paper: #ffffff; --ink: #18232c; --muted-ink: #65717e;
-  --line: #e4e8ec; --accent: #086d63; --soft: #e8f5f1; --shadow: 0 5px 24px #18372c09;
-  --good: #0f7a58; --warn: #9a6700; --bad: #c22f2f; --info: #3457a6;
+  --bg: #f8fafc; --paper: #ffffff; --ink: #0f172a; --muted-ink: #64748b;
+  --line: #e2e8f0; --accent: #2563eb; --accent-hover: #1d4ed8; --soft: #dbeafe; --shadow: 0 5px 24px #0f172a0d;
+  --good: #0f7a58; --warn: #9a6700; --bad: #c22f2f; --info: #2563eb;
   --accent-ink: #ffffff;
   /* aliases used by existing view code */
   --panel: var(--paper); --text: var(--ink);
@@ -16,15 +15,15 @@
   /* radii 8-12 */
   --radius-sm: 8px; --radius: 10px; --radius-lg: 12px;
   --sidebar-w: 220px; --sidebar-collapsed: 64px; --topbar-h: 64px;
-  --accent-soft: #e8f5f1;
+  --accent-soft: #dbeafe;
   --dur: 140ms; --ease: cubic-bezier(.2,.6,.3,1);
   --font: "Inter", "Segoe UI", system-ui, "Segoe UI Variable", sans-serif;
 }
 
 html[data-theme="dark"] {
-  --bg: #121719; --paper: #1b2225; --ink: #edf3f2; --muted-ink: #9ba9ad;
-  --line: #303b40; --accent: #65d4bd; --soft: #253c38; --shadow: none;
-  --accent-ink: #07211d; --accent-soft: #253c38;
+  --bg: #0b1120; --paper: #111827; --ink: #edf3f2; --muted-ink: #94a3b8;
+  --line: #263449; --accent: #60a5fa; --accent-hover: #3b82f6; --soft: #1e3a5f; --shadow: none;
+  --accent-ink: #0b1120; --accent-soft: #1e3a5f;
   --good: #3ddc97; --warn: #ffcc66; --bad: #ff6b6b; --info: #8fb4ff;
 }
 
@@ -96,6 +95,7 @@ button, .btn {
   transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), transform var(--dur) var(--ease);
 }
 button:hover, .btn:hover { border-color: var(--accent); }
+button.primary:hover, .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 button:active, .btn:active { transform: translateY(1px); }
 button.primary, .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 button.ghost, .btn.ghost, .btn.secondary { background: transparent; border-color: var(--line); color: var(--ink); }
@@ -197,9 +197,16 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: v
 .ai-empty p { margin-bottom: var(--sp-4); }
 .ai-composer { position: sticky; bottom: 0; z-index: 2; background: var(--paper);
   border-top: 1px solid var(--line); padding-top: var(--sp-2); margin-top: var(--sp-2); }
-.ai-composer-actions { display: flex; gap: 6px; flex-wrap: wrap; }
-.ai-composer-actions textarea { min-width: 0; flex: 1 1 240px !important; font-family: inherit; }
-.tools-popover { position: absolute; right: 12px; bottom: 96px; z-index: 5; background: var(--paper);
+.ai-topbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding-bottom:8px; border-bottom:1px solid var(--line); }
+.ai-topbar h2 { margin-right:auto; }
+.ai-mode-row { display:flex; gap:4px; margin-bottom:6px; }
+.ai-composer-box { position:relative; border:1px solid var(--line); border-radius:var(--radius); padding:8px; background:var(--paper); }
+.ai-composer-box textarea { width:100%; min-height:56px; max-height:220px; resize:none; border:0; background:transparent; font-family:inherit; }
+.ai-composer-box textarea:focus { outline:0; }
+.ai-composer-actions { display:flex; gap:6px; align-items:center; }
+.ai-composer-actions #chat-working { margin-right:auto; }
+.chat-thread { flex:1; overflow:auto; min-height:240px; max-width:820px; width:100%; margin:0 auto; }
+.tools-popover { position:absolute; left:8px; bottom:calc(100% + 6px); z-index:5; background:var(--paper);
   border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
   padding: var(--sp-2); display: flex; flex-wrap: wrap; gap: 6px; max-width: 420px; }
 .tools-popover.hidden { display: none; }
@@ -213,6 +220,16 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: v
 .chat-conv { padding: 8px 10px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px;
   border: 1px solid transparent; transition: background var(--dur) var(--ease); }
 .chat-conv:hover { background: var(--bg); border-color: var(--line); }
+.chat-conv.selected { background: var(--soft); border-color: var(--accent); }
+.chat-conv.pinned .conv-pin { color: var(--accent); font-size: 10px; }
+.chat-conv-title { border: 0; background: transparent; padding: 0; min-height: 0; font-weight: 600; text-align: left; color: var(--ink); }
+.conv-meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.conv-menu-btn { margin-left: auto; padding: 2px 6px; min-height: 24px; min-width: 24px; }
+.context-menu { position: fixed; z-index: 40; min-width: 150px; padding: 4px;
+  background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.context-menu button { width: 100%; justify-content: flex-start; border: 0; min-height: 32px; padding: 6px 10px; }
+.context-menu button:hover { background: var(--soft); }
+.context-menu button.danger { color: var(--bad); }
 .chat-msg { padding: 10px 12px; border-radius: var(--radius-sm); margin-bottom: 10px;
   background: var(--paper); border: 1px solid var(--line); }
 .chat-msg.user { background: var(--soft); border-color: transparent; }

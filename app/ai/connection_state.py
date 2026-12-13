@@ -16,6 +16,30 @@ from datetime import datetime, timezone
 
 VERIFIED_STATES = {"VERIFIED"}
 
+# User-facing connection statuses. All UI surfaces must map the authoritative
+# backend `state` through this single table; mere key presence (`ai_active`) is
+# never evidence of a verified connection.
+CONNECTION_LABELS = {
+    "NOT_CONFIGURED": "Chưa kết nối",
+    "CONFIGURED_NOT_VERIFIED": "Đã lưu — chưa xác minh",
+    "VERIFYING": "Đang kết nối",
+    "VERIFIED": "AI sẵn sàng",
+    "MOCK_ONLY": "Chưa kết nối",
+    "LAST_REQUEST_FAILED": "Lỗi kết nối",
+    "AUTH_ERROR": "Cần kết nối lại",
+    "MODEL_NOT_ALLOWED": "Cần kết nối lại",
+    "INVALID_REQUEST": "Lỗi kết nối",
+    "RATE_LIMITED": "Giới hạn tốc độ",
+    "GATEWAY_ERROR": "Lỗi kết nối",
+    "TIMEOUT": "Lỗi kết nối",
+    "BUDGET_EXHAUSTED": "Hết hạn mức",
+}
+
+
+def connection_label(state: str) -> str:
+    """Friendly Vietnamese label for an authoritative backend state."""
+    return CONNECTION_LABELS.get(state, "Lỗi kết nối")
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -36,6 +60,13 @@ class ConnectionEvidence:
     output_tokens: int = 0
     latency_ms: int = 0
     stop_reason: str = ""
+    cache_status: str = ""
+    thinking_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
+    reservation_state: str = ""
+    profile: str = ""
+    capability: str = ""
 
     def matches(self, other: "ConnectionEvidence") -> bool:
         return (self.base_url == other.base_url and self.model == other.model
@@ -57,6 +88,8 @@ class ConnectionState:
                 settings: dict | None = None) -> dict:
         return {
             "status": self.status,
+            "state": self.status,
+            "label": connection_label(self.status),
             "live_usable": self.status in VERIFIED_STATES and not mock_only,
             "mock_only": mock_only,
             "key_configured": key_configured,

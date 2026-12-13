@@ -152,7 +152,15 @@ def create_app(config: dict | None = None) -> Flask:
                      ("verified_key_fp", e.key_fingerprint), ("verified_request_id", e.request_id),
                      ("verified_stop_reason", e.stop_reason),
                      ("verified_input_tokens", str(e.input_tokens)),
-                     ("verified_output_tokens", str(e.output_tokens))):
+                     ("verified_output_tokens", str(e.output_tokens)),
+                     ("verified_latency_ms", str(e.latency_ms)),
+                     ("verified_cache_status", getattr(e, "cache_status", "")),
+                     ("verified_thinking_tokens", str(getattr(e, "thinking_tokens", 0) or 0)),
+                     ("verified_reasoning_tokens", str(getattr(e, "reasoning_tokens", 0) or 0)),
+                     ("verified_cached_tokens", str(getattr(e, "cached_tokens", 0) or 0)),
+                     ("verified_reservation_state", getattr(e, "reservation_state", "")),
+                     ("verified_profile", getattr(e, "profile", "")),
+                     ("verified_capability", getattr(e, "capability", ""))):
             set_setting(f"ai_{k}", v or "")
 
 
@@ -1151,6 +1159,16 @@ def create_app(config: dict | None = None) -> Flask:
         db.execute(c, "UPDATE ai_conversations SET title=?, updated_at=? WHERE id=?", (title, _now(), cid))
         return jsonify(ok=True, title=title)
 
+    @app.post("/api/ai/conversations/<int:cid>/pin")
+    def ai_conversation_pin(cid):
+        c = conn()
+        row = db.query(c, "SELECT pinned FROM ai_conversations WHERE id=?", (cid,))
+        if not row:
+            return jsonify(ok=False, error="not found"), 404
+        value = 0 if row[0].get("pinned") else 1
+        db.execute(c, "UPDATE ai_conversations SET pinned=?, updated_at=? WHERE id=?", (value, _now(), cid))
+        return jsonify(ok=True, pinned=value)
+
     @app.post("/api/ai/conversations/<int:cid>/archive")
     def ai_conversation_archive(cid):
         d = request.get_json(silent=True) or {}
@@ -1172,16 +1190,6 @@ def create_app(config: dict | None = None) -> Flask:
         db.execute(c, "DELETE FROM ai_messages WHERE conversation_id=?", (cid,))
         db.execute(c, "DELETE FROM ai_conversations WHERE id=?", (cid,))
         return jsonify(ok=True)
-
-    @app.post("/api/ai/conversations/<int:cid>/pin")
-    def ai_conversation_pin(cid):
-        d = request.get_json(silent=True) or {}
-        value = 0 if d.get("unpin") else 1
-        c = conn()
-        if not db.query(c, "SELECT id FROM ai_conversations WHERE id=?", (cid,)):
-            return jsonify(error="not found"), 404
-        db.execute(c, "UPDATE ai_conversations SET pinned=? WHERE id=?", (value, cid))
-        return jsonify(ok=True, pinned=value)
 
     @app.post("/api/ai/conversations")
     def ai_conversation_new():
@@ -2192,7 +2200,7 @@ def create_app(config: dict | None = None) -> Flask:
         verified against the CURRENT configuration fingerprint. The existence
         of an API key is NEVER evidence of a live connection.
         """
-        from app.ai.connection_state import ConnectionState, config_invalidates_prior
+        from app.ai.connection_state import ConnectionState, config_invalidates_prior, connection_label
         manager = app.config["AI_MANAGER"]
         health = manager.health()
         providers = health.get("providers") or []
@@ -2217,6 +2225,15 @@ def create_app(config: dict | None = None) -> Flask:
             key_fingerprint=get_setting("ai_verified_key_fp", ""),
             verified_at=get_setting("ai_verified_at", ""),
             reported_model=get_setting("ai_verified_model", ""),
+            request_id=get_setting("ai_verified_request_id", ""),
+            latency_ms=int(get_setting("ai_verified_latency_ms", "0") or 0),
+            cache_status=get_setting("ai_verified_cache_status", ""),
+            thinking_tokens=int(get_setting("ai_verified_thinking_tokens", "0") or 0),
+            reasoning_tokens=int(get_setting("ai_verified_reasoning_tokens", "0") or 0),
+            cached_tokens=int(get_setting("ai_verified_cached_tokens", "0") or 0),
+            reservation_state=get_setting("ai_verified_reservation_state", ""),
+            profile=get_setting("ai_verified_profile", ""),
+            capability=get_setting("ai_verified_capability", ""),
         )
         current = _current_evidence()
 
@@ -2240,6 +2257,8 @@ def create_app(config: dict | None = None) -> Flask:
                                  error_class=prior.error_class, evidence=prior.evidence)
         out = state.to_dict(key_configured=key_configured, active=active,
                             mock_only=mock_only, settings=s)
+        out["label"] = connection_label(status)
+        out["connection_state"] = status
         out["providers"] = [p.get("provider") for p in providers]
         out["budget"] = health.get("budget", {})
         return out
@@ -2253,10 +2272,14 @@ def create_app(config: dict | None = None) -> Flask:
         status["settings"] = {k: v for k, v in ai_settings().items()}
         status["ai_active"] = bool(status["key_configured"]
                                    and status["settings"].get("default_provider") == "genzshop")
+        # Diagnostic field only. NEVER use ai_active/key_configured to claim a
+        # verified connection: `state`, `label` and `live_usable` come from the
+        # authoritative state machine below and are the only UI inputs.
         status["last_check"] = get_setting("ai_last_check", "")
         status["last_check_ok"] = get_setting("ai_last_check_ok", "") == "1"
         machine = ai_status_dict()
-        status["state"] = machine["status"]
+        status["state"] = status["connection_state"] = machine["status"]
+        status["label"] = machine["label"]
         status["live_usable"] = machine["live_usable"]
         status["mock_only"] = machine["mock_only"]
         status["last_error"] = get_setting("ai_last_check_error", "")
@@ -2533,6 +2556,15 @@ def create_app(config: dict | None = None) -> Flask:
             "key_hint": ai_secrets.mask(ai_secrets.load_api_key(secret_path())),
             "input_tokens_verified": int(get_setting("ai_verified_input_tokens", "0") or 0),
             "output_tokens_verified": int(get_setting("ai_verified_output_tokens", "0") or 0),
+            "latency_ms": int(get_setting("ai_verified_latency_ms", "0") or 0),
+            "estimated_cost": get_setting("ai_verified_cost", "") or None,
+            "cached_tokens": int(get_setting("ai_verified_cached_tokens", "0") or 0),
+            "reasoning_tokens": int(get_setting("ai_verified_reasoning_tokens", "0") or 0),
+            "thinking_tokens": int(get_setting("ai_verified_thinking_tokens", "0") or 0),
+            "cache_status": get_setting("ai_verified_cache_status", ""),
+            "reservation_state": get_setting("ai_verified_reservation_state", ""),
+            "profile": get_setting("ai_verified_profile", ""),
+            "capability": get_setting("ai_verified_capability", ""),
             "usage_today": app.config["AI_MANAGER"].health().get("budget", {}),
             "usage_mismatch_count": int((conn().execute(
                 "SELECT COUNT(*) FROM ai_usage WHERE day=? AND usage_mismatch=1",

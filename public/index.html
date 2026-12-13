@@ -1085,6 +1085,7 @@ const views = {
       ["research", "Nghiên cứu thị trường"], ["reviews", "Phân tích review"],
       ["product", "Đánh giá sản phẩm"], ["competitor", "So sánh đối thủ"],
       ["script", "Tạo kịch bản"], ["strategy", "Lập chiến lược nội dung"],
+      ["image", "Tạo ảnh (chờ capability)"],
     ];
     const empty = !window._chatConvId;
     return `<div class="ai-workspace result-hidden ${empty ? "empty" : ""}" id="ai-workspace">
@@ -1092,64 +1093,60 @@ const views = {
         <div class="section-head"><h2>AFFtool AI</h2></div>
         <button class="btn primary" style="width:100%" onclick="newChat()">+ Cuộc trò chuyện mới</button>
         <input id="chat-search" placeholder="Tìm hội thoại…" oninput="searchChats(this.value)" style="width:100%;margin-top:8px">
-        <div id="chat-convs" style="margin-top:8px">${convs.map(c =>
-          `<div class="chat-conv" onclick="openChat(${c.id})"><span class="chat-conv-title" title="${esc(c.title)}">${esc(c.title)}</span>
-            <div class="muted" style="font-size:11px">${esc((c.updated_at||"").slice(0,16))}
-            <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();renameChat(${c.id},${JSON.stringify(c.title).replace(/"/g,'&quot;')})">Đổi tên</button>
-            <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();archiveChat(${c.id})">${c.archived?'Khôi phục':'Lưu trữ'}</button>
-            <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();deleteChat(${c.id})">Xóa</button>
-            </div></div>`).join("") || `<p class="muted">Chưa có cuộc trò chuyện.</p>`}</div>
-        <details style="margin-top:8px"><summary class="muted">Đã lưu trữ</summary><div id="chat-archived" class="muted"></div></details>
+        <div id="chat-convs" style="margin-top:8px">${convs.map(c => convRow(c,false)).join("") || `<p class="muted">Chưa có cuộc trò chuyện.</p>`}</div>
+        <h3 class="muted" style="margin-top:12px">Gần đây</h3>
+        <details style="margin-top:8px" open><summary class="muted">Đã lưu trữ</summary><div id="chat-archived" class="muted"></div></details>
         <div class="nav-utility"><h3 class="muted">KẾT QUẢ ĐÃ LƯU</h3>
           <div id="saved-results"></div>
           <button class="btn ghost skill-btn" onclick="go('research',true)">Nghiên cứu đã lưu</button>
           <button class="btn ghost skill-btn" onclick="go('content',true)">Bản nháp</button></div>
       </aside>
       <section class="ai-main card">
-        <div class="section-head"><h2>Hội thoại</h2>
-          <div class="segmented" role="group" aria-label="Chế độ AI" style="display:flex;gap:4px">
-            <button class="btn subtle active" id="mode-chat" onclick="setAiMode('chat')">Hỏi AI</button>
-            <button class="btn subtle" id="mode-deep" onclick="setAiMode('deep_research')">Nghiên cứu sâu</button>
-            <button class="btn subtle" id="mode-image" onclick="setAiMode('image')">Tạo ảnh</button>
-          </div>
-           <span id="chat-status" class="muted" style="font-size:11px"></span>
-           <button type="button" id="ai-connect-manager" class="btn secondary" onclick="openConnectionManager()">Kết nối AI</button>
-          <button class="btn ghost" id="ai-expand" title="Mở rộng vùng hội thoại" onclick="toggleAiExpand()">⤢</button>
+        <div class="ai-topbar">
+          <button class="btn ghost" onclick="returnFromAi()">← Quay lại AFFtool</button>
+          <button class="btn ghost icon-only" onclick="toggleAiExpand()" aria-label="Thu gọn sidebar" title="Thu gọn sidebar">☰</button>
+          <h2>AFFtool AI</h2>
+          <span id="chat-status" class="muted" style="font-size:11px"></span>
+          <button type="button" id="ai-connect-manager" class="btn secondary" onclick="openConnectionManager()">Kết nối AI</button>
           <button class="btn ghost" id="ai-result-toggle" title="Ẩn/hiện panel kết quả" onclick="toggleResultPanel()">Kết quả</button>
         </div>
-         <p class="muted" id="ai-mode-hint" style="margin:0 0 8px">Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.</p>
-         <button type="button" id="ai-scope-confirm" class="btn secondary hidden" onclick="sendChat('#chat-input', true)">Xác nhận phạm vi và nghiên cứu</button>
+        <p class="muted" id="ai-mode-hint" style="margin:0 0 8px">Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.</p>
+        <button type="button" id="ai-scope-confirm" class="btn secondary hidden" onclick="sendChat('#chat-input', true)">Xác nhận phạm vi và nghiên cứu</button>
         ${empty ? `<div class="ai-empty">
           <div class="logo" style="margin:0 auto 16px;width:48px;height:48px;border-radius:14px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:800;font-size:24px">A</div>
           <h2>Hôm nay bạn muốn làm gì?</h2>
           <p class="muted">Hỏi đáp nhanh hoặc giao một việc Affiliate. Ngữ cảnh chỉ được đính kèm khi bạn chọn.</p>
         </div>` : ""}
-        <div id="chat-msgs" style="flex:1;overflow:auto;min-height:240px" aria-live="polite"></div>
+        <div id="chat-msgs" class="chat-thread" aria-live="polite"></div>
         <div class="muted" style="font-size:12px;margin:6px 0">Ngữ cảnh đang đính kèm (bấm để bớt hoặc thêm):
-          <div id="chat-context-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div>
           <select id="chat-product" class="hidden"><option value="">— sản phẩm —</option>${list.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
         </div>
         <div class="ai-composer">
-          <div style="position:relative">
+          <div class="ai-mode-row" role="group" aria-label="Chế độ AI">
+            <button class="btn subtle active" id="mode-chat" onclick="setAiMode('chat')">Hỏi AI</button>
+            <button class="btn subtle" id="mode-deep" onclick="setAiMode('deep_research')">Nghiên cứu sâu</button>
+            <button class="btn subtle" id="mode-image" onclick="setAiMode('image')">Tạo ảnh</button>
+          </div>
+          <div class="ai-composer-box">
+            <div id="chat-context-chips" class="ai-context-chips"></div>
+            <textarea id="chat-input" aria-label="Câu hỏi cho AFFtool AI" placeholder="Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}" oninput="CHAT.pendingScope=false;document.getElementById('ai-scope-confirm')?.classList.add('hidden');autoGrowComposer(this)"></textarea>
+            <div class="ai-composer-actions">
+              <button class="btn ghost icon-only" id="chat-tools-toggle" aria-expanded="false" onclick="toggleChatTools()" title="Công cụ và ngữ cảnh">+</button>
+              <span class="muted" id="chat-working" style="font-size:12px"></span>
+              <button class="btn ghost hidden" id="chat-retry" onclick="retryChat()">Thử lại</button>
+              <button class="btn ghost" id="chat-stop" onclick="stopChat()" disabled>Dừng</button>
+              <button class="btn primary" id="chat-send" onclick="sendChat()">Gửi</button>
+            </div>
             <div id="chat-tools" class="tools-popover hidden">
-              <span class="muted" style="width:100%">Công cụ / Kỹ năng</span>
+              <span class="muted" style="width:100%">Công cụ / Ngữ cảnh</span>
               ${skills.map(([k,l]) => `<button class="btn subtle" onclick="applySkill('${k}')" title="Kỹ năng tái sử dụng: ${l}">${l}</button>`).join("")}
+              <button class="btn subtle" onclick="previewChatContext()">Xem ngữ cảnh</button>
             </div>
           </div>
-          <div class="ai-composer-actions" style="display:flex;gap:6px;margin-top:8px"><textarea id="chat-input" aria-label="Câu hỏi cho AFFtool AI" placeholder="Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}" oninput="CHAT.pendingScope=false;document.getElementById('ai-scope-confirm')?.classList.add('hidden')"></textarea>
-            <button class="btn" id="chat-send" onclick="sendChat()">Gửi</button>
-            <button class="btn ghost" id="chat-stop" onclick="stopChat()" disabled>Dừng</button>
-            <button class="btn ghost hidden" id="chat-retry" onclick="retryChat()">Thử lại</button>
-            <button class="btn ghost" id="chat-tools-toggle" aria-expanded="false" onclick="toggleChatTools()">Công cụ</button>
-            <button class="btn ghost" onclick="previewChatContext()">Xem ngữ cảnh</button></div>
-          <div class="muted" id="chat-working" style="font-size:12px"></div>
         </div>
         <div id="chat-context-preview" class="muted" style="font-size:12px;white-space:pre-wrap"></div>
         <div class="muted" id="chat-meta" style="margin-top:6px">Chưa có phản hồi.</div>
-        <details style="margin-top:4px"><summary class="muted">Chi tiết kỹ thuật (nâng cao)</summary>
-          <div id="chat-detail" class="muted">Chưa có dữ liệu.</div>
-          <div class="muted">Model, token, thời gian và nhật ký kỹ thuật chỉ hiển thị ở đây. Hội thoại được lưu local; khi gọi model chỉ truy xuất lượt gần và đoạn liên quan. Không gửi toàn bộ database.</div>
-        </details>
+        <button class="btn ghost skill-btn" id="chat-detail-toggle" onclick="openDiagnosticsModal()" title="Mở chẩn đoán trong Kết nối AI → Mức sử dụng → Chẩn đoán">Chi tiết kỹ thuật →</button>
       </section>
       <aside class="ai-result card" id="ai-result-panel">
         <div class="section-head"><h2>Panel kết quả</h2>
@@ -1243,7 +1240,10 @@ const views = {
       <div id="cfg-import-preview"></div>
     </div>
     <div class="row">
-      <div class="card"><h3>DIAGNOSTICS (đã redact)</h3>
+      <div class="card"><h3>MỨC SỬ DỤNG</h3>
+        <table><thead><tr><th>Ngày</th><th>Provider</th><th>In/Out</th><th>Cost</th><th>KQ</th></tr></thead>
+        <tbody>${usageRows}</tbody></table>
+        <details id="ai-diagnostics" style="margin-top:10px"><summary class="muted">Chẩn đoán (Kết nối AI → Mức sử dụng → Chẩn đoán)</summary>
         <table><tbody>
           <tr><td class="muted">Trạng thái</td><td>${esc(st)}</td></tr>
           <tr><td class="muted">Model đã xác minh</td><td>${esc(diag.verified_model || "—")}</td></tr>
@@ -1251,12 +1251,19 @@ const views = {
           <tr><td class="muted">Endpoint</td><td class="muted">${esc(diag.endpoint || "")}</td></tr>
           <tr><td class="muted">Request ID</td><td class="muted">${esc(diag.request_id || "—")}</td></tr>
           <tr><td class="muted">Latency / Stop reason</td><td class="muted">${esc(String(diag.stop_reason || "—"))}</td></tr>
-          <tr><td class="muted">Tokens (in/out)</td><td>${esc(diag.input_tokens_verified)} / ${esc(diag.output_tokens_verified)}</td></tr>
+          <tr><td class="muted">Chi phí ước tính</td><td>${costShown}</td></tr>
+          <tr><td class="muted">Token (in/out)</td><td>${esc(diag.input_tokens_verified)} / ${esc(diag.output_tokens_verified)}</td></tr>
+          <tr><td class="muted">Cache status</td><td>${esc(diag.cache_status || "—")}</td></tr>
+          <tr><td class="muted">Thinking usage</td><td>${esc(diag.thinking_tokens || "—")}</td></tr>
+          <tr><td class="muted">Stop reason</td><td>${esc(String(diag.stop_reason || "—"))}</td></tr>
+          <tr><td class="muted">Reservation state</td><td>${esc(diag.reservation_state || "—")}</td></tr>
           <tr><td class="muted">Error class</td><td>${esc(diag.error_class || "—")}</td></tr>
+          <tr><td class="muted">Profile / capability</td><td>${esc(diag.profile || "—")} · ${esc(diag.capability || "—")}</td></tr>
           <tr><td class="muted">Lỗi gần nhất</td><td class="muted">${esc((diag.last_error || "—").slice(0,200))}</td></tr>
           <tr><td class="muted">Usage mismatch (ngày)</td><td>${esc(diag.usage_mismatch_count || 0)} <span class="muted">· gateway báo token bất thường, không tự sửa số liệu</span></td></tr>
         </tbody></table>
         <p class="muted" style="margin-top:8px">Không ghi lại Authorization header, API key hay prompt nhạy cảm.</p>
+        </details>
       </div>
       <div class="card"><h3>PROVIDERS &amp; MODEL STATUS</h3>
         <button class="btn ghost" onclick="window._showAdvanced=!window._showAdvanced;go('settings')">${window._showAdvanced ? "Ẩn nâng cao" : "Hiện nâng cao"}</button>
@@ -1879,28 +1886,146 @@ async function loadChatList(q=""){
   if (list) list.innerHTML = active.map(c => convRow(c,false)).join("") || `<p class="muted">Không có hội thoại phù hợp.</p>`;
   const arc = $("#chat-archived");
   if (arc) arc.innerHTML = archived.map(c => convRow(c,true)).join("") || "Trống";
+  bindConversationRows();
 }
 function convRow(c, archived){
-  return `<div class="chat-conv" onclick="openChat(${c.id})"><span title="${esc(c.title)}">${esc(c.title)}</span>
-    <div class="muted" style="font-size:11px">${esc((c.updated_at||"").slice(0,16))}
-    <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();renameChat(${c.id},${JSON.stringify(c.title).replace(/"/g,'&quot;')})">Đổi tên</button>
-    <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();archiveChat(${c.id},${archived})">${archived?'Khôi phục':'Lưu trữ'}</button>
-    <button class="btn ghost" style="padding:0 4px;font-size:11px" onclick="event.stopPropagation();deleteChat(${c.id})">Xóa</button></div></div>`;
+  const row = document.createElement("div");
+  row.className = "chat-conv";
+  row.dataset.convId = String(c.id);
+  row.dataset.archived = archived ? "1" : "";
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  const title = document.createElement("button");
+  title.type = "button";
+  title.className = "chat-conv-title conv-title-btn";
+  title.textContent = String(c.title || "Cuộc trò chuyện mới");
+  title.title = title.textContent;
+  title.dataset.action = "open";
+  const meta = document.createElement("div");
+  meta.className = "muted conv-meta";
+  const when = document.createElement("span");
+  when.textContent = String(c.updated_at || "").slice(0,16);
+  const pin = document.createElement("span");
+  pin.className = "conv-pin";
+  pin.textContent = c.pinned ? "● Ghim" : "";
+  const menuBtn = document.createElement("button");
+  menuBtn.type = "button";
+  menuBtn.className = "btn ghost icon-only conv-menu-btn";
+  menuBtn.dataset.action = "menu";
+  menuBtn.setAttribute("aria-label", "Tùy chọn hội thoại");
+  menuBtn.setAttribute("aria-haspopup", "menu");
+  menuBtn.textContent = "⋮";
+  meta.append(when, pin, menuBtn);
+  row.append(title, meta);
+  return row.outerHTML;
 }
-async function searchChats(q){ await loadChatList(q); }
+function bindConversationRows(){
+  const boxes = [$("#chat-convs"), $("#chat-archived")].filter(Boolean);
+  boxes.forEach(box => {
+    box.querySelectorAll(".chat-conv[data-conv-id]").forEach(row => {
+      if (row.dataset.bound === "1") return;
+      row.dataset.bound = "1";
+      const open = () => openChat(Number(row.dataset.convId));
+      row.addEventListener("click", (e) => {
+        if (e.target.closest('[data-action="menu"]')) return;
+        open();
+      });
+      row.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+      });
+      row.querySelector('[data-action="menu"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openConversationMenu(Number(row.dataset.convId), row.dataset.archived === "1", e.currentTarget);
+      });
+    });
+  });
+  syncConversationSelection();
+}
+function syncConversationSelection(){
+  document.querySelectorAll(".chat-conv[data-conv-id]").forEach(row => {
+    row.classList.toggle("selected", Number(row.dataset.convId) === window._chatConvId);
+  });
+}
+async function openConversationMenu(id, archived, anchor){
+  closeConversationMenu();
+  const menu = document.createElement("div");
+  menu.id = "conversation-menu";
+  menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `<button type="button" data-action="rename" role="menuitem">Đổi tên</button>
+    <button type="button" data-action="pin" role="menuitem">Ghim</button>
+    <button type="button" data-action="archive" role="menuitem">${archived ? "Khôi phục" : "Lưu trữ"}</button>
+    <button type="button" data-action="delete" role="menuitem" class="danger">Xóa</button>`;
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.top = `${Math.min(r.bottom + 4, window.innerHeight - menu.offsetHeight - 8)}px`;
+  menu.style.left = `${Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)}px`;
+  menu.querySelectorAll("button").forEach(b => b.addEventListener("click", async () => {
+    const action = b.dataset.action;
+    closeConversationMenu();
+    if (action === "rename") renameChat(id);
+    if (action === "pin") togglePinChat(id);
+    if (action === "archive") archiveChat(id, archived);
+    if (action === "delete") deleteChat(id);
+  }));
+}
+function closeConversationMenu(){ $("#conversation-menu")?.remove(); }
+function openRenameModal(id, current){
+  $("#chat-rename-modal")?.remove();
+  const modal = document.createElement("div");
+  modal.id = "chat-rename-modal"; modal.className = "modal-backdrop";
+  modal.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="Đổi tên hội thoại">
+    <div class="section-head"><h2>Đổi tên hội thoại</h2>
+      <button type="button" class="btn ghost icon-only" data-action="close" aria-label="Đóng">✕</button></div>
+    <input id="chat-rename-input" type="text" maxlength="120" autocomplete="off" aria-label="Tên hội thoại">
+    <div class="row" style="gap:8px;margin-top:12px;justify-content:flex-end">
+      <button type="button" class="btn ghost" data-action="close">Hủy</button>
+      <button type="button" class="btn primary" data-action="save">Lưu</button></div>
+    <p class="muted" id="chat-rename-msg"></p>
+  </div>`;
+  document.body.appendChild(modal);
+  const input = $("#chat-rename-input");
+  input.value = String(current || "");
+  input.focus(); input.select();
+  const close = () => modal.remove();
+  modal.querySelectorAll('[data-action="close"]').forEach(b => b.addEventListener("click", close));
+  modal.addEventListener("click", e => { if (e.target === modal) close(); });
+  input.addEventListener("keydown", e => {
+    if (e.key === "Escape") { e.stopPropagation(); close(); }
+    if (e.key === "Enter") { e.preventDefault(); modal.querySelector('[data-action="save"]').click(); }
+  });
+  modal.querySelector('[data-action="save"]').addEventListener("click", async () => {
+    const title = input.value.trim();
+    const msg = $("#chat-rename-msg");
+    if (!title) { msg.textContent = "Tên hội thoại không được trống."; return; }
+    const r = await api(`/api/ai/conversations/${id}/rename`, {method:"POST", body:JSON.stringify({title})}).catch(e => ({ok:false,error:e.message}));
+    if (!r.ok) { msg.textContent = `Đổi tên thất bại: ${r.error || "unknown"}.`; return; }
+    close();
+    await loadChatList();
+    if (id === window._chatConvId) await renderChat();
+  });
+}
 async function renameChat(id, current){
-  const title = prompt("Tên cuộc trò chuyện", current);
-  if (!title) return;
-  await api(`/api/ai/conversations/${id}/rename`, {method:"POST", body:JSON.stringify({title})});
-  await loadChatList(); if (id === window._chatConvId) await go("ai");
+  if (!current) {
+    const rows = [...document.querySelectorAll(`.chat-conv[data-conv-id="${id}"] .conv-title-btn`)];
+    current = rows[0]?.textContent || "";
+  }
+  openRenameModal(id, current);
+}
+async function togglePinChat(id){
+  const r = await api(`/api/ai/conversations/${id}/pin`, {method:"POST", body:"{}"}).catch(e => ({ok:false,error:e.message}));
+  if (!r.ok) { alert(`Không đổi được trạng thái ghim: ${r.error || "unknown"}`); return; }
+  await loadChatList();
 }
 async function archiveChat(id, restore=false){
-  await api(`/api/ai/conversations/${id}/archive`, {method:"POST", body:JSON.stringify({restore})});
+  const r = await api(`/api/ai/conversations/${id}/archive`, {method:"POST", body:JSON.stringify({restore})}).catch(e => ({ok:false,error:e.message}));
+  if (!r.ok) { alert(`Lưu trữ/khôi phục thất bại: ${r.error || "unknown"}`); return; }
   await loadChatList();
 }
 async function deleteChat(id){
   if (!confirm("Xóa vĩnh viễn cuộc trò chuyện này và toàn bộ tin nhắn?")) return;
-  await api(`/api/ai/conversations/${id}`, {method:"DELETE", body:JSON.stringify({confirm:true})});
+  const r = await api(`/api/ai/conversations/${id}`, {method:"DELETE", body:JSON.stringify({confirm:true})}).catch(e => ({ok:false,error:e.message}));
+  if (!r.ok) { alert(`Xóa thất bại: ${r.error || "unknown"}`); return; }
   if (id === window._chatConvId) { window._chatConvId = null; await go("ai"); }
   else await loadChatList();
 }
@@ -1915,16 +2040,21 @@ async function previewChatContext(){
   box.textContent = `Ước tính input tokens: ${r.est_input_tokens} · cắt bớt: ${r.truncated ? "có" : "không"}\n${r.preview}`.slice(0,2000);
 }
 async function openChat(id){
-  if ((CHAT.inflight || BUSY_STATES.includes(CHAT.state)) && id !== window._chatConvId) return;
   window._chatConvId = id;
   const ws = $("#ai-workspace");
   if (ws) { ws.classList.remove("empty"); const emp = $(".ai-empty", ws); if (emp) emp.remove(); }
+  // Reading history is always allowed. An in-flight task keeps writing to its
+  // original conversation id (captured at send time); stale responses are
+  // ignored in sendChat via requestId, so switching views cannot overwrite it.
   await renderChat();
+  syncConversationSelection();
   await syncCompanionMessages();
 }
 async function renderChat(){
   const box = $("#chat-msgs"); if (!box || !window._chatConvId) return;
-  const msgs = await api(`/api/ai/conversations/${window._chatConvId}/messages`);
+  const cid = window._chatConvId;
+  const msgs = await api(`/api/ai/conversations/${cid}/messages`);
+  if (cid !== window._chatConvId) return;  // user navigated away while loading
   box.innerHTML = msgs.map(m => `<div class="chat-msg ${m.role}">
     <b>${m.role === "user" ? "Bạn" : "AI"}</b>
     <div>${mdSafe(m.content)}</div></div>`).join("") || `<p class="muted">Bắt đầu bằng một câu hỏi.</p>`;
@@ -2001,8 +2131,6 @@ function chatState(s, text){
   // Main conversation area shows only the human state; model/token/timing
   // details stay behind the advanced details toggle.
   if (meta) meta.textContent = `[${s}] ${STATE_TEXT[s] || ""}`;
-  const detail = $("#chat-detail");
-  if (detail && text) detail.textContent = text;
   const send = $("#chat-send"), stop = $("#chat-stop"), retry = $("#chat-retry");
   if (send) send.disabled = busy;
   if (stop) stop.disabled = !busy || s === "CANCELLING" || s === "RECONCILING";
@@ -2156,9 +2284,7 @@ async function sendChat(inputSel = "#chat-input", scopeConfirmed = false){
       `<div class="chat-msg assistant" data-task="${esc(r.task_id || taskId)}"><b>AI</b><div>${mdSafe(text)}</div></div>`);
     chatBox.scrollTop = chatBox.scrollHeight;
   }
-  chatState("COMPLETED", `${r.model || "AI"} · ${(r.input_tokens||0)+(r.output_tokens||0)} tokens · ${r.latency_ms||0}ms`);
-  const det = $("#chat-detail");
-  if (det) det.textContent = `task ${r.task_id || taskId} · in ${r.input_tokens} / out ${r.output_tokens} · max_tokens ${r.max_tokens || "—"} · ${r.mode || "—"}${r.context_truncated ? " · ngữ cảnh đã cắt gọn" : ""}`;
+  chatState("COMPLETED", `AI sẵn sàng · ${(r.input_tokens||0)+(r.output_tokens||0)} tokens · ${r.latency_ms||0}ms`);
   window._lastAiResult = {text, model: r.model, task_id: r.task_id || taskId,
     conversation_id: conversationId, product_id: productId, mode: CHAT.mode,
     request_mode: r.request_mode || CHAT.mode, data_version: r.data_version || "",
@@ -2176,16 +2302,29 @@ async function retryChat(){
   const input = $("#chat-input"); if (input) input.value = CHAT.lastMessage || "";
   await sendChat();
 }
-const CONN_STATE_LABELS = {
-  NOT_CONFIGURED:"Chưa cấu hình", CONFIGURED_NOT_VERIFIED:"Đã lưu cấu hình · chưa xác minh",
-  VERIFYING:"Đang xác minh", VERIFIED:"Sẵn sàng", MOCK_ONLY:"Chỉ mock · không live",
-  LAST_REQUEST_FAILED:"Yêu cầu gần nhất thất bại", AUTH_ERROR:"Hết hạn hoặc sai khóa",
-  MODEL_NOT_ALLOWED:"Không được cấp quyền với model", INVALID_REQUEST:"Yêu cầu không hợp lệ",
-  RATE_LIMITED:"Giới hạn tốc độ", GATEWAY_ERROR:"Lỗi nhà cung cấp", TIMEOUT:"Mất kết nối / hết thời gian",
-  BUDGET_EXHAUSTED:"Vượt ngân sách nội bộ"
-};
+const CONN_STATE_LABELS = Object.freeze({
+  NOT_CONFIGURED:"Chưa kết nối", CONFIGURED_NOT_VERIFIED:"Đã lưu — chưa xác minh",
+  VERIFYING:"Đang kết nối", VERIFIED:"AI sẵn sàng", MOCK_ONLY:"Chưa kết nối",
+  LAST_REQUEST_FAILED:"Lỗi kết nối", AUTH_ERROR:"Cần kết nối lại",
+  MODEL_NOT_ALLOWED:"Cần kết nối lại", INVALID_REQUEST:"Lỗi kết nối",
+  RATE_LIMITED:"Giới hạn tốc độ", GATEWAY_ERROR:"Lỗi kết nối", TIMEOUT:"Lỗi kết nối",
+  BUDGET_EXHAUSTED:"Hết hạn mức"
+});
+// Single source of truth: the authoritative backend state from /api/ai/status.
+// ai_active/key_configured are diagnostics only and never imply "verified".
+function aiConnectionStatus(s){
+  const state = s?.state || s?.connection_state || s?.label || "NOT_CONFIGURED";
+  return {state, label: s?.label || CONN_STATE_LABELS[state] || "Lỗi kết nối",
+          live: s?.live_usable === true && state === "VERIFIED"};
+}
+function setAiConnectionStore(s){
+  window._aiStatus = s || null;
+  window._aiConnection = s ? aiConnectionStatus(s) : aiConnectionStatus(null);
+  return window._aiConnection;
+}
 const CONN_CAPABILITIES = [
-  ["Text generation","VERIFIED · gemini-4-carbon (Anthropic-compatible)","ok"],
+  ["Trả lời nhanh (Hỏi AI)","Chờ xác minh model Flash được cấp quyền",""],
+  ["Nghiên cứu sâu","Chờ xác minh quyền gemini-4-carbon",""],
   ["Image understanding (input)","NOT VERIFIED on GWAI gateway",""],
   ["Text-to-image","NOT VERIFIED / BLOCKED — no GWAI image model documented","blocked"],
   ["Image editing","NOT VERIFIED / BLOCKED","blocked"],
@@ -2198,15 +2337,17 @@ async function refreshAiStatus(){
   const el = $("#chat-status"); if (!el) return;
   try {
     const s = await api("/api/ai/status");
-    window._aiStatus = s;
-    const state = s.state || (s.live_usable ? "VERIFIED" : "CONFIGURED_NOT_VERIFIED");
-    const label = CONN_STATE_LABELS[state] || state;
-    el.textContent = `· ${label} · ${s.settings?.default_provider || "genzshop"}`;
+    const conn = setAiConnectionStore(s);
+    el.textContent = `· ${conn.label} · ${s.settings?.default_provider || "genzshop"}`;
     el.title = s.key_hint ? `Key đã lưu: ${s.key_hint}` : "Chưa có API Key đã lưu.";
     const top = $("#ai-indicator");
-    if (top) { top.textContent = label; top.title = el.title; }
+    if (top) { top.textContent = conn.label; top.title = el.title; }
     if ($("#ai-connection-layer")?.firstChild) await renderConnectionManager(s);
-  } catch (_) { el.textContent = "· trạng thái AI không xác định"; }
+  } catch (_) {
+    const conn = setAiConnectionStore(null);
+    el.textContent = `· ${conn.label}`;
+    const top = $("#ai-indicator"); if (top) top.textContent = conn.label;
+  }
 }
 function closeConnectionManager(){
   const layer = $("#ai-connection-layer"); if (layer) layer.innerHTML = "";
@@ -2215,13 +2356,13 @@ async function openConnectionManager(){
   const layer = $("#ai-connection-layer"); if (!layer) return;
   const s = await api("/api/ai/status").catch(() => null);
   if (!s) return;
-  window._aiStatus = s;
+  setAiConnectionStore(s);
   await renderConnectionManager(s);
 }
 async function renderConnectionManager(s){
   const layer = $("#ai-connection-layer"); if (!layer) return;
-  const state = s.state || (s.live_usable ? "VERIFIED" : "CONFIGURED_NOT_VERIFIED");
-  const label = CONN_STATE_LABELS[state] || state;
+  const conn = setAiConnectionStore(s);
+  const state = conn.state, label = conn.label;
   const st = s.settings || {};
   const budget = s.budget || {};
   const kv = (k,v) => `<div class="conn-kv"><small>${esc(k)}</small><b>${esc(String(v ?? "—"))}</b></div>`;
@@ -2252,12 +2393,31 @@ async function renderConnectionManager(s){
         </div>
         <div id="conn-msg" class="muted"></div>
         <a href="https://genzshop.vn/vi/huong-dan/gemini" target="_blank" rel="noopener">Hướng dẫn nạp credit chính thức</a>
+        <details id="conn-diagnostics" class="muted"><summary class="muted">Mức sử dụng → Chẩn đoán</summary>
+          <div id="conn-diag-body">Đang tải chẩn đoán…</div>
+        </details>
         <details><summary class="muted">Thiết lập nâng cao</summary>
           <div class="muted">Base URL, protocol và auth mode chỉ chỉnh trong Cài đặt. Không dùng mã kích hoạt Cursor làm API Key AFFtool.</div>
           <button class="btn ghost" onclick="closeConnectionManager();go('settings')">Mở Cài đặt</button>
         </details>
       </div>
     </aside>`;
+  loadConnectionDiagnostics();
+}
+async function loadConnectionDiagnostics(){
+  const box = $("#conn-diag-body"); if (!box) return;
+  const d = await api("/api/ai/diagnostics").catch(() => null);
+  if (!d || !$("#conn-diag-body")) return;
+  const rows = [
+    ["Model thực tế", d.model || "—"], ["Profile", d.profile || "—"],
+    ["Request ID", d.request_id || "—"], ["Token usage", `${d.input_tokens_verified||0} in / ${d.output_tokens_verified||0} out`],
+    ["Cached / reasoning", `${d.cached_tokens||0} / ${d.reasoning_tokens||0}`],
+    ["Thinking usage", d.thinking_tokens || "—"], ["Cache status", d.cache_status || "—"],
+    ["Latency", d.latency_ms || "—"], ["Cost", d.estimated_cost ?? "Chưa xác định"],
+    ["Stop reason", d.stop_reason || "—"], ["Error class", d.error_class || "—"],
+    ["Reservation state", d.reservation_state || "—"]
+  ];
+  box.innerHTML = rows.map(([k,v]) => `<div class="conn-kv"><small>${esc(k)}</small><b>${esc(String(v))}</b></div>`).join("");
 }
 async function connectionSaveKey(verify){
   const key = $("#conn-new-key")?.value.trim() || "";
@@ -2268,16 +2428,18 @@ async function connectionSaveKey(verify){
   const r = await api("/api/ai/settings", {method:"POST", body:JSON.stringify({api_key:key})});
   if (!r.ok) { if (msg) msg.textContent = `Lưu thất bại: ${r.error||"unknown"}. Cấu hình cũ vẫn được giữ.`; return; }
   if ($("#conn-new-key")) $("#conn-new-key").value = "";
-  if (msg) msg.textContent = "Đã lưu key. Trạng thái chuyển sang CHƯA XÁC MINH cho đến khi kiểm tra kết nối.";
+  if (msg) msg.textContent = "Đã lưu key an toàn. Trạng thái: Đã lưu — chưa xác minh cho đến khi kiểm tra kết nối.";
   await refreshAiStatus();
   if (verify) await connectionVerify();
 }
 async function connectionVerify(){
   const msg = $("#conn-msg");
   if (CHAT.inflight || BUSY_STATES.includes(CHAT.state)) { if (msg) msg.textContent = "Không đổi/xác minh key khi đang tạo."; return; }
-  if (msg) msg.textContent = "Đang gửi 1 request xác minh thật (có thể tính phí)…";
+  if (!confirm("Gửi 1 request xác minh tối thiểu, có thể tính phí, tới gateway đã cấu hình? AFFtool sẽ hiển thị chi phí ước tính trong Chẩn đoán nếu provider trả về.")) return;
+  if (msg) msg.textContent = "Đã xác nhận. Đang gửi đúng 1 request xác minh thật…";
   const r = await api("/api/ai/activate", {method:"POST", body:JSON.stringify({})});
-  if (msg) msg.textContent = r.ok ? `VERIFIED · ${r.verified_model||r.model||""}` : `Xác minh thất bại [${r.state||r.error_class||""}]: ${r.error||""}`;
+  if (msg) msg.textContent = r.ok ? `AI sẵn sàng · ${r.verified_model||r.model||""}`
+    : `Xác minh thất bại [${(window._aiConnection||aiConnectionStatus(r)).label}]: ${r.error||""}`;
   await refreshAiStatus();
 }
 async function connectionDisconnect(){
@@ -2714,15 +2876,40 @@ const SKILL_PROMPTS = {
   product:"Đánh giá sản phẩm đang mở: giá, hoa hồng, rủi ro và khoảng trống dữ liệu. Nếu thiếu nguồn hãy nói rõ.",
   competitor:"So sánh các sản phẩm đã lưu trong cùng danh mục: định vị, hook, điểm mạnh/yếu. Chỉ dùng dữ liệu có sẵn.",
   script:"Tạo kịch bản ngắn cho sản phẩm đã chọn, gồm hook, nội dung chính và CTA. Không đăng bài.",
-  strategy:"Lập chiến lược nội dung 7 ngày từ các sản phẩm đã lưu. Gắn mỗi ý tưởng với Product ID."
+  strategy:"Lập chiến lược nội dung 7 ngày từ các sản phẩm đã lưu. Gắn mỗi ý tưởng với Product ID.",
+  image:" Chuẩn bị brief tạo ảnh. Chế độ tạo ảnh vẫn chờ xác minh capability; không gọi generation khi chưa được phép."
 };
 function applySkill(k){
   const input = $("#chat-input") || $("#comp-input");
   if (!input) return;
   input.value = SKILL_PROMPTS[k] || "";
   input.focus();
+  autoGrowComposer(input);
+  if (k === "image") setAiMode("image");
 }
-function toggleAiExpand(){ $("#ai-workspace")?.classList.toggle("expanded"); }
+function autoGrowComposer(el){
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+}
+function openDiagnosticsModal(){
+  const layer = $("#ai-connection-layer"); if (!layer) return;
+  openConnectionManager();
+  setTimeout(() => {
+    const d = $("#conn-diagnostics"); if (!d) return;
+    d.open = true;
+    d.scrollIntoView({block:"nearest"});
+  }, 150);
+}
+window.openDiagnosticsModal = openDiagnosticsModal;
+
+// Escape closes in-app dialogs and menus without touching generation state.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if ($("#chat-rename-modal")) { $("#chat-rename-modal").remove(); e.stopPropagation(); return; }
+  if ($("#conversation-menu")) { closeConversationMenu(); e.stopPropagation(); return; }
+  if ($("#ai-connection-layer")?.firstChild) { closeConnectionManager(); e.stopPropagation(); }
+});
 function toggleChatTools(){
   const pop = $("#chat-tools"); if (!pop) return;
   pop.classList.toggle("hidden");
@@ -3247,12 +3434,15 @@ async function refreshAiIndicator(){
     const s = await api("/api/ai/status");
     const el = $("#ai-indicator");
     if (!el) return;
-    const st = s.state || "NOT_CONFIGURED";
-    const ok = st === "VERIFIED" && s.live_usable;
-    el.innerHTML = ok ? pill("high", "● Gemini AI – VERIFIED")
-      : (st === "MOCK_ONLY" ? pill("low", "AI chưa kết nối (mock)")
-      : (s.key_configured ? pill("monitor", `AI ${st}`) : pill("low", "AI chưa kết nối")));
-  } catch (e) { /* indicator must never break the app */ }
+    const conn = setAiConnectionStore(s);
+    const cls = conn.live ? "high" : conn.state === "NOT_CONFIGURED" || conn.state === "MOCK_ONLY" ? "low" : "monitor";
+    el.innerHTML = pill(cls, `AFFtool AI · ${conn.label}`);
+    el.title = s.key_hint ? `Key đã lưu: ${s.key_hint}` : "Chưa có API Key đã lưu.";
+  } catch (_) {
+    const el = $("#ai-indicator");
+    const conn = setAiConnectionStore(null);
+    if (el) { el.innerHTML = pill("low", `AFFtool AI · ${conn.label}`); el.title = "Không đọc được trạng thái kết nối."; }
+  }
 }
 
 // Minimal inline SVG icon set (no external assets and no emoji as primary icons).
