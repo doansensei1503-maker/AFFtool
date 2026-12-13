@@ -35,3 +35,9 @@
 ## Not accepted as live
 
 `gemini-3.8-flash` / `gemini-4-carbon` acceptance quality, web search, image generation and browser capture are **not** claimed live. They are labeled configured or `BLOCKED`. Live verification requires an authorized paid request and explicit capability proof.
+## Final verification record
+
+- Final commit: `b8adc40` (final build-evidence documentation commit); implementation commit `f74fc08`.
+- Rebuilt `dist/AFFtool/AFFtool.exe` SHA256: `340F93EB196D5F7DFDF46D79710C30F922021C83C6152B1CEA4C5FF835BD6ED1`.
+- Installed/running EXE SHA256 unchanged: `0778DBD462E71A95DF3F2F90F033B62CFF7D81369FDEE087E3A0B14E19435FDA`.
+- Rebuilt EXE smoke test: `/api/health` HTTP 200, `status=ok`, `database.writable=true`, version `1.0.0-rc1`; process stopped after probe.
