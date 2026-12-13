@@ -1566,6 +1566,25 @@ def create_app(config: dict | None = None) -> Flask:
         except Exception:  # noqa: BLE001
             pass
         life.finish(conn(), task_id, result=payload, gateway_confirmed=True)
+        # Backend is the single source of truth: a fresh, real (non-cache,
+        # non-mock) chat response against the CURRENT configuration is valid
+        # proof of a live connection. Persist it with the same fingerprint the
+        # status endpoint checks so every UI surface synchronizes immediately.
+        if not getattr(result, "mock", False) and not getattr(result, "cached", False):
+            try:
+                from app.ai.connection_state import state_from_probe
+                live_state = state_from_probe(
+                    result, _current_evidence(reported_model=result.model or s.get("model", ""),
+                                              request_id=result.request_id or "",
+                                              stop_reason=result.stop_reason or "",
+                                              input_tokens=result.input_tokens,
+                                              output_tokens=result.output_tokens,
+                                              latency_ms=result.latency_ms),
+                    key_configured=True, active=True)
+                if live_state.status == "VERIFIED":
+                    _persist_connection_state(live_state)
+            except Exception as exc:  # noqa: BLE001 - never fail a completed chat
+                app.logger.warning("connection state sync failed: %s", type(exc).__name__)
         return jsonify(payload)
 
     def dashboard_read_model(c, since=None, until=None):
@@ -2283,6 +2302,11 @@ def create_app(config: dict | None = None) -> Flask:
         status["live_usable"] = machine["live_usable"]
         status["mock_only"] = machine["mock_only"]
         status["last_error"] = get_setting("ai_last_check_error", "")
+        # machine already carries last_verified_at / verified_model evidence
+        # from the authoritative state; expose it to all UI surfaces.
+        for key in ("last_verified_at", "verified_model"):
+            if key in machine:
+                status[key] = machine[key]
         return jsonify(status)
 
     @app.post("/api/ai/activate")

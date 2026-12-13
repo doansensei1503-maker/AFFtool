@@ -59,8 +59,34 @@ def is_afftool(timeout=1) -> bool:
 
 
 def pid_alive(pid: int) -> bool:
+    """Check a PID without signalling it.
+
+    ``os.kill(pid, 0)`` is a POSIX probe that can be interpreted as a signal
+    request on Windows and is unsafe under PID reuse. On Windows we inspect
+    process metadata with the Win32 API (no termination, no signalling).
+    """
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok and code.value == 259)  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except (OSError, AttributeError, ValueError):
+            return False
     try:
         os.kill(pid, 0)
         return True

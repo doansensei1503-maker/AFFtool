@@ -67,8 +67,18 @@ def test_launcher_pid_file_and_identity_helpers(tmp_path, monkeypatch):
     assert mod.existing_pid() == os.getpid()
     assert mod.pid_alive(os.getpid()) is True
     assert mod.pid_alive(-1) is False
+    assert mod.pid_alive(999_999_997) is False  # stale/never-used PID
     mod.remove_pid()
     assert mod.existing_pid() is None
+
+
+def test_windows_pid_probe_never_signals_process(monkeypatch):
+    """Regression: no os.kill(pid, 0) outside the POSIX branch."""
+    import inspect
+    mod = _load_run_server()
+    src = inspect.getsource(mod.pid_alive)
+    win_branch = src.split('if sys.platform == "win32":', 1)[1].split("try:\n        os.kill", 1)[0]
+    assert "os.kill" not in win_branch
 
 
 def test_stop_script_never_uses_port_kill():
