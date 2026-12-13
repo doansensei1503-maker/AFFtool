@@ -1,268 +1,316 @@
-"""Safe web -> desktop SQLite migration (offline, backup-first, remapped IDs).
+﻿"""Safe web -> desktop SQLite migration (offline, backup-first, remapped IDs).
 
-The script never prints/decrypts credentials and never overwrites a usable
-credential merely because its hash differs. Source databases are opened
-read-only and a consistent snapshot is taken with SQLite's Backup API.
-
-The legacy script used raw numeric IDs from two independent databases, which
-could merge unrelated conversations/messages or collide on products/usage.
-This version creates an explicit source-id -> destination-id mapping and
-remaps every migrated foreign key.
+Consistent snapshots via SQLite Backup API (including WAL), canonical product
+identity, explicit source-id -> destination-id maps, FK verification,
+transactional rollback, and no credential reads/prints.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.stdout.reconfigure(encoding="utf-8")
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "app" / "schema.sql"
+DB_NAME = "affiliate.db"
+CREDENTIAL_NAME = "genzshop_api_key.bin"
+MARKER_KEY = "migration.web_to_desktop.last_run"
 
-WEB = Path(os.environ.get("AFFTOOL_WEB_DIR", r"D:\appfilate\tool\data"))
-DESK = Path(os.environ.get("AFFTOOL_DESK_DIR", Path(os.environ["LOCALAPPDATA"]) / "AFFtool"))
-STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
-SCHEMA = Path(__file__).resolve().parent.parent / "app" / "schema.sql"
+class MigrationError(RuntimeError):
+    pass
 
-# Ordered so referenced rows are inserted before dependants.
-PRODUCT_LINKED_TABLES = (
-    "watchlist", "product_history", "ai_analyses", "content_drafts", "reviews",
-    "affiliate_links", "experiments", "cost_entries", "viral_references",
-    "product_history",  # harmless duplicate guard is handled by a set
-)
+class MigrationRefused(MigrationError):
+    pass
 
 
-def digest(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
 
 
-def columns(conn: sqlite3.Connection, table: str) -> list[str]:
-    return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+def table_names(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
 
 
-def tables(conn: sqlite3.Connection) -> set[str]:
-    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+def primary_key(conn: sqlite3.Connection, table: str):
+    info = list(conn.execute(f'PRAGMA table_info("{table}")'))
+    pk = [r[1] for r in info if r[5]]
+    return (pk[0], info) if len(pk) == 1 else (None, info)
 
 
-def safe_snapshot(src: sqlite3.Connection, dst_path: Path) -> sqlite3.Connection:
-    """Consistent copy including WAL pages; unlike shutil.copy2."""
-    dst = sqlite3.connect(dst_path)
-    src.backup(dst)
-    dst.commit()
-    return dst
+def foreign_keys(conn: sqlite3.Connection, table: str):
+    out = []
+    for r in conn.execute(f'PRAGMA foreign_key_list("{table}")'):
+        out.append((r[3], r[2]))
+    return out
+
+
+def table_order(conn: sqlite3.Connection, tables: set[str]) -> list[str]:
+    pending = set(tables)
+    ordered = []
+    while pending:
+        progressed = False
+        for table in sorted(pending):
+            deps = {target for col, target in foreign_keys(conn, table)
+                    if target in pending and target != table}
+            if not deps:
+                ordered.append(table)
+                pending.remove(table)
+                progressed = True
+        if not progressed:
+            ordered.extend(sorted(pending))
+            break
+    return ordered
+
+
+def backup(src: sqlite3.Connection, dest_path: Path) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dst = sqlite3.connect(str(dest_path))
+    try:
+        src.backup(dst)
+        dst.commit()
+    finally:
+        dst.close()
 
 
 def canonical_identity(row: dict) -> str:
-    from app.research_scope import canonical_identity
-    return canonical_identity(row)
+    pid = str(row.get("product_id") or "").strip()
+    platform = str(row.get("platform") or "unknown").strip().lower()
+    url = str(row.get("source_url") or row.get("product_url") or "").strip().lower()
+    if pid:
+        return f"listing:{platform}:{pid}"
+    if url:
+        return f"url:{url}"
+    # No name+platform+price fallback: use a full natural fingerprint.
+    cols = ("name", "platform", "price", "source", "collected_at", "shop_id")
+    return "natural:" + "|".join(str(row.get(c) if row.get(c) is not None else "") for c in cols)
 
 
-def migrate() -> dict:
-    source_path = WEB / "affiliate.db"
-    dest_path = DESK / "affiliate.db"
-    if not source_path.is_file() or not dest_path.is_file():
-        raise SystemExit("Source or destination database is missing; no migration performed.")
+def _copy_credential(src_path: Path, dst_path: Path) -> str:
+    if not src_path.is_file():
+        return "absent"
+    if not dst_path.is_file():
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, dst_path)
+        return "copied"
+    # Destination credential wins; never read/decrypt/compare its bytes.
+    if dst_path.stat().st_mtime >= src_path.stat().st_mtime:
+        return "keep-destination"
+    backup_path = dst_path.with_name(dst_path.name + ".bak-" + str(int(time.time())))
+    shutil.copy2(dst_path, backup_path)
+    shutil.copy2(src_path, dst_path)
+    return "replaced-older-destination"
 
-    web = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
-    web.row_factory = sqlite3.Row
-    desk = sqlite3.connect(dest_path)
-    desk.row_factory = sqlite3.Row
-    if web.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-        raise SystemExit("Source integrity check failed; no migration performed.")
-    if desk.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-        raise SystemExit("Destination integrity check failed; no migration performed.")
 
-    snapshot_path = DESK / f"affiliate.db.snapshot-{STAMP}"
-    snap = safe_snapshot(desk, snapshot_path)
-    print("SNAPSHOT", snapshot_path.name, "sha256", digest(snapshot_path)[:16])
+def _ensure_destination(path: Path) -> None:
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = connect(path)
+    try:
+        conn.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
+        conn.commit()
+    finally:
+        conn.close()
 
-    if SCHEMA.is_file():
-        desk.executescript(SCHEMA.read_text(encoding="utf-8"))
-    stats: dict[str, int] = {}
-    maps: dict[str, dict[object, int]] = {
-        "products": {}, "ai_conversations": {}, "ai_messages": {},
-        "affiliate_links": {}, "campaigns": {}, "content_drafts": {},
-        "content_items": {},
-    }
 
-    def insert_remapped(table: str, row: sqlite3.Row, overrides: dict | None = None) -> int | None:
-        source_cols = columns(web, table)
-        dest_cols = set(columns(desk, table))
-        d = dict(row)
-        d.update(overrides or {})
-        remap_cols = {"product_id": "products", "conversation_id": "ai_conversations",
-                      "affiliate_link_id": "affiliate_links", "campaign_id": "campaigns",
-                      "draft_id": "content_drafts", "content_item_id": "content_items"}
-        for col, name in remap_cols.items():
-            if col not in d or d[col] is None or name not in maps:
-                continue
-            # A reference to an existing destination row is already correct.
-            if desk.execute(f"SELECT 1 FROM {name} WHERE id=?", (d[col],)).fetchone():
-                continue
-            if d[col] in maps[name]:
-                d[col] = maps[name][d[col]]
-        d = {k: v for k, v in d.items() if k in dest_cols and k != "id"}
-        keys = list(d)
-        placeholders = ",".join("?" for _ in keys)
-        cur = desk.execute(f"INSERT INTO {table}({','.join(keys)}) VALUES ({placeholders})",
-                           [d[k] for k in keys])
-        return cur.lastrowid
+def _checkpoint(path: Path) -> None:
+    conn = connect(path)
+    try:
+        busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise MigrationError("destination database is in use; close AFFtool before migrating")
+    finally:
+        conn.close()
 
-    # Credentials: encrypted blob only. Never read/decrypt/print its value.
-    src_key = WEB / "secrets" / "genzshop_api_key.bin"
-    dst_key = DESK / "secrets" / "genzshop_api_key.bin"
-    if src_key.is_file():
-        if not dst_key.is_file():
-            dst_key.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_key, dst_key)
-            stats["credential_added"] = 1
-        else:
-            stats["credential_preserved"] = 1  # never overwrite an existing key
-    print("CREDENTIAL preserved/added without reading value")
 
-    # Settings: only explicit missing keys, never overwrite newer values.
-    web_settings = dict(web.execute("SELECT key,value FROM settings"))
-    desk_settings = dict(desk.execute("SELECT key,value FROM settings"))
-    for key, value in web_settings.items():
-        if key.startswith(("ai_", "ai.", "gateway_", "provider_")) and key not in desk_settings:
-            desk.execute("INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)",
-                         (key, value, datetime.now(timezone.utc).isoformat()))
-            stats["settings_added"] = stats.get("settings_added", 0) + 1
+def _migrate_records(src: sqlite3.Connection, dest: sqlite3.Connection, *,
+                     allow_orphans: bool) -> dict:
+    common = set(table_names(src)) & set(table_names(dest))
+    common -= {"sqlite_sequence"}
+    order = table_order(dest, common)
+    maps: dict[str, dict[object, object]] = {}
+    result = {"tables": {}}
 
-    # Products: canonical marketplace identity, no numeric-ID collision and
-    # no name+platform+price fallback that could merge distinct listings.
-    existing = {canonical_identity(dict(r)): r["id"] for r in desk.execute("SELECT * FROM products")}
-    for row in web.execute("SELECT * FROM products ORDER BY id"):
-        d = dict(row)
-        ident = canonical_identity(d)
-        if ident in existing:
-            maps["products"][row["id"]] = existing[ident]
+    for table in order:
+        pk, info = primary_key(src, table)
+        if pk is None:
             continue
-        new_id = insert_remapped("products", row)
-        maps["products"][row["id"]] = new_id
-        existing[ident] = new_id
-    stats["products_added"] = len([1 for k, v in maps["products"].items() if k != v])
+        dest_cols = {r[1] for r in dest.execute(f'PRAGMA table_info("{table}")')}
+        src_cols = [r[1] for r in info]
+        fks = foreign_keys(dest, table)
+        existing = [dict(r) for r in dest.execute(f'SELECT * FROM "{table}"')]
+        identity_cache: dict[object, object] = {}
+        for row in existing:
+            if table == "products":
+                identity_cache[canonical_identity(row)] = row[pk]
+            else:
+                natural = tuple(sorted((k, str(v)) for k, v in row.items()
+                                       if k not in (pk, "updated_at", "last_updated", "added_at")))
+                identity_cache[natural] = row[pk]
 
-    # Conversations: match by (title, created_at) when numeric IDs collide.
-    existing_convs = {}
-    for r in desk.execute("SELECT * FROM ai_conversations"):
-        existing_convs.setdefault((r["title"], r["created_at"]), r["id"])
-    for row in web.execute("SELECT * FROM ai_conversations ORDER BY id"):
-        key = (row["title"], row["created_at"])
-        if key in existing_convs:
-            maps["ai_conversations"][row["id"]] = existing_convs[key]
-        else:
-            new_id = insert_remapped("ai_conversations", row)
-            maps["ai_conversations"][row["id"]] = new_id
-            existing_convs[key] = new_id
-
-    # Messages: dedupe by (conversation, role, content, created_at), not raw id.
-    seen_msgs = set()
-    for r in desk.execute("SELECT conversation_id,role,content,created_at FROM ai_messages"):
-        seen_msgs.add(tuple(r))
-    added_msgs = 0
-    for row in web.execute("SELECT * FROM ai_messages ORDER BY id"):
-        mapped_conv = maps["ai_conversations"].get(row["conversation_id"])
-        if not mapped_conv:
-            continue  # never link an orphan message to a wrong conversation
-        key = (mapped_conv, row["role"], row["content"], row["created_at"])
-        if key in seen_msgs:
-            continue
-        insert_remapped("ai_messages", row, {"conversation_id": mapped_conv})
-        seen_msgs.add(key)
-        added_msgs += 1
-    stats["messages_added"] = added_msgs
-
-    # Usage: request_id first, then exact natural key; never reuse raw id.
-    added_usage = 0
-    for row in web.execute("SELECT * FROM ai_usage ORDER BY id"):
-        d = dict(row)
-        rid = d.get("request_id")
-        exists = (rid and desk.execute("SELECT 1 FROM ai_usage WHERE request_id=?", (rid,)).fetchone())
-        if exists:
-            continue
-        natural = (d.get("day"), d.get("provider"), d.get("model"), d.get("ts_local"),
-                   d.get("input_tokens"), d.get("output_tokens"))
-        if desk.execute("SELECT 1 FROM ai_usage WHERE day IS ? AND provider IS ? AND model IS ? "
-                        "AND ts_local IS ? AND input_tokens IS ? AND output_tokens IS ?", natural).fetchone():
-            continue
-        insert_remapped("ai_usage", row)
-        added_usage += 1
-    stats["usage_added"] = added_usage
-
-    # Product-linked relationships with remapped internal product IDs.
-    for table in dict.fromkeys(PRODUCT_LINKED_TABLES):
-        if table not in tables(web) or table not in tables(desk):
-            continue
-        added = 0
-        seen = set()
-        for r in desk.execute(f"SELECT * FROM {table}"):
-            d = dict(r)
-            seen.add(tuple(sorted((k, str(v)) for k, v in d.items() if k != "id")))
-        for row in web.execute(f"SELECT * FROM {table} ORDER BY id"):
+        inserted = deduped = remapped = skipped = 0
+        for row in src.execute(f'SELECT * FROM "{table}" ORDER BY "{pk}"'):
             d = dict(row)
-            if d.get("product_id") is not None and d["product_id"] not in maps["products"]:
-                continue  # never attach to an unresolved product
-            sig = tuple(sorted((k, str(v)) for k, v in d.items()
-                               if k != "id" and k != "product_id"))
-            if sig in seen:
-                continue
-            insert_remapped(table, row)
-            seen.add(sig)
-            added += 1
-        stats[f"{table}_added"] = added
-
-    # Larger relationship graph: remap every known FK and keep row uniqueness.
-    for table, fks in (
-        ("campaigns", {"product_id": "products", "affiliate_link_id": "affiliate_links"}),
-        ("content_drafts", {"product_id": "products"}),
-        ("content_items", {"campaign_id": "campaigns", "product_id": "products", "draft_id": "content_drafts"}),
-        ("content_performance", {"content_item_id": "content_items"}),
-        ("cost_entries", {"product_id": "products", "campaign_id": "campaigns", "content_item_id": "content_items"}),
-        ("content_versions", {"draft_id": "content_drafts"}),
-    ):
-        if table not in tables(web) or table not in tables(desk):
-            continue
-        existing_rows = {tuple(dict(r).get(k) for k in columns(web, table) if k != "id")
-                         for r in desk.execute(f"SELECT * FROM {table}")}
-        added = 0
-        for row in web.execute(f"SELECT * FROM {table} ORDER BY id"):
-            overrides = {}
+            source_pk = d[pk]
+            overrides: dict[str, object] = {}
             skip = False
-            for col, target in fks.items():
-                if col in row.keys() and row[col] is not None:
-                    if row[col] not in maps[target]:
+            for col, target in fks:
+                if col not in d or d[col] is None:
+                    continue
+                if d[col] in maps.get(target, {}):
+                    new_value = maps[target][d[col]]
+                    if new_value != d[col]:
+                        overrides[col] = new_value
+                        remapped += 1
+                elif target in maps:
+                    if not allow_orphans:
                         skip = True
                         break
-                    overrides[col] = maps[target][row[col]]
+                    overrides[col] = None
             if skip:
+                skipped += 1
                 continue
-            sig = tuple(overrides.get(k, row[k]) for k in columns(web, table) if k != "id")
-            if sig in existing_rows:
-                continue
-            new_id = insert_remapped(table, row, overrides)
-            maps.setdefault(table, {})[row["id"]] = new_id
-            existing_rows.add(sig)
-            added += 1
-        stats[f"{table}_added"] = added
+            d.update(overrides)
+            if table == "products":
+                ident = canonical_identity(d)
+                if ident in identity_cache:
+                    maps.setdefault(table, {})[source_pk] = identity_cache[ident]
+                    deduped += 1
+                    continue
+            else:
+                # Conversations/usage with colliding integer IDs are distinct
+                # rows; dedupe by complete natural content, not by source ID.
+                natural = tuple(sorted((k, str(v)) for k, v in d.items()
+                                       if k not in (pk, "updated_at", "last_updated", "added_at")))
+                if natural in identity_cache:
+                    maps.setdefault(table, {})[source_pk] = identity_cache[natural]
+                    deduped += 1
+                    continue
+            cols = [c for c in src_cols if c in dest_cols and c != pk]
+            values = [d[c] for c in cols]
+            cur = dest.execute(
+                f'INSERT INTO "{table}" ({",".join(chr(34)+c+chr(34) for c in cols)}) '
+                f'VALUES ({",".join("?" for _ in cols)})', values)
+            maps.setdefault(table, {})[source_pk] = cur.lastrowid
+            if table == "products":
+                identity_cache[canonical_identity(dict(d, id=cur.lastrowid))] = cur.lastrowid
+            else:
+                natural = tuple(sorted((k, str(v)) for k, v in d.items()
+                                       if k not in (pk, "updated_at", "last_updated", "added_at")))
+                identity_cache[natural] = cur.lastrowid
+            identity_cache[cur.lastrowid] = cur.lastrowid
+            inserted += 1
+        result["tables"][table] = {
+            "inserted": inserted, "deduped": deduped,
+            "remapped": remapped, "skipped": skipped,
+        }
+    fk_violations = [tuple(r) for r in dest.execute("PRAGMA foreign_key_check")]
+    if fk_violations:
+        raise MigrationError(f"foreign_key_check failed: {fk_violations[:3]}")
+    return result
 
-    fk_check = desk.execute("PRAGMA foreign_key_check").fetchall()
-    if fk_check:
-        desk.rollback()
-        raise SystemExit(f"foreign_key_check failed ({len(fk_check)} rows); rolled back to snapshot")
-    desk.commit()
-    stats["integrity"] = desk.execute("PRAGMA integrity_check").fetchone()[0]
-    print("MIGRATION STATS", stats)
-    print("ROLLBACK SNAPSHOT", snapshot_path)
-    web.close(); desk.close(); snap.close()
-    return stats
+
+def migrate(source: Path, destination: Path, *, apply: bool = False,
+            force: bool = False, allow_orphans: bool = False) -> dict:
+    source, destination = Path(source), Path(destination)
+    source_db = source / DB_NAME
+    dest_db = destination / DB_NAME
+    if not source_db.is_file():
+        raise MigrationError(f"missing source database: {source_db}")
+    _ensure_destination(dest_db)
+
+    src = connect(source_db)
+    marker = dest_db.exists() and connect(dest_db).execute("SELECT value FROM settings WHERE key=?", (MARKER_KEY,)).fetchone()
+    if marker and not force:
+        src.close()
+        raise MigrationRefused("already migrated to desktop")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    work = Path(tempfile.mkdtemp(prefix="afftool-migrate-"))
+    staged = work / "dest.db"
+    snapshot = destination / f"{DB_NAME}.snapshot-{stamp}"
+    try:
+        if dest_db.exists():
+            backup(connect(dest_db), staged)
+        else:
+            shutil.copy2(SCHEMA_FILE, work / "schema.sql")
+            staged_conn = connect(staged)
+            staged_conn.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
+            staged_conn.commit()
+            staged_conn.close()
+        backup(connect(source_db), work / "source.db")
+
+        dest = connect(staged)
+        src_snap = connect(work / "source.db")
+        try:
+            if src_snap.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise MigrationError("source integrity_check failed")
+            result = _migrate_records(src_snap, dest, allow_orphans=allow_orphans)
+            dest.execute(
+                "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES(?,?,?)",
+                (MARKER_KEY, stamp, datetime.now(timezone.utc).isoformat()))
+            dest.commit()
+            violations = [tuple(r) for r in dest.execute("PRAGMA foreign_key_check")]
+            if violations:
+                raise MigrationError(f"foreign_key_check failed: {violations[:3]}")
+            integrity = dest.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise MigrationError(f"integrity_check failed: {integrity}")
+        finally:
+            dest.close()
+            src_snap.close()
+
+        credential = _copy_credential(
+            source / "secrets" / CREDENTIAL_NAME,
+            destination / "secrets" / CREDENTIAL_NAME)
+        result["credential"] = credential
+        result["source"] = str(source_db)
+        result["destination"] = str(dest_db) if apply else None
+        result["snapshot"] = str(snapshot)
+
+        if apply:
+            backup(connect(staged), snapshot)
+            before = dest_db.with_name(dest_db.name + ".pre-migration-" + stamp)
+            if dest_db.exists():
+                shutil.copy2(dest_db, before)
+            try:
+                _checkpoint(dest_db)
+                shutil.copy2(staged, dest_db)
+            except Exception:
+                if before.exists():
+                    shutil.copy2(before, dest_db)
+                raise
+        return result
+    finally:
+        src.close()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--source", required=True)
+    p.add_argument("--destination", required=True)
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--allow-orphans", action="store_true")
+    args = p.parse_args()
+    result = migrate(Path(args.source), Path(args.destination), apply=args.apply,
+                     force=args.force, allow_orphans=args.allow_orphans)
+    print(json.dumps(result, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    migrate()
+    raise SystemExit(main())
+
