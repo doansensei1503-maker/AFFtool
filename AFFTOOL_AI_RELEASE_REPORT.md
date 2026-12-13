@@ -37,3 +37,11 @@ The rebuilt EXE is produced under `dist/AFFtool` only. The installer was not run
 ## Release decision
 
 **Conditional release / local bundle accepted.** All offline, deterministic and UI regression checks pass. Live provider quality, web search, image generation and browser capture remain unverified and are honestly gated. Deploy the rebuilt EXE only after closing PID 832 and preserving the user database; do not claim live AI capability without a verified request under the current configuration fingerprint.
+## Final build verification (recorded)
+
+- Final commit: `f74fc08` (`feat(ai): Directive 019 dual agents, workspace, audit fixes and deliverables`).
+- Rebuild command: `py -3 scripts/build_desktop.py` → exit 0, 148 files hashed.
+- Rebuilt `dist/AFFtool/AFFtool.exe`: SHA256 `340F93EB196D5F7DFDF46D79710C30F922021C83C6152B1CEA4C5FF835BD6ED1`, size 7,170,938 bytes.
+- Installed/running `C:\Users\Lapto\AppData\Local\Programs\AFFtool\AFFtool.exe`: SHA256 `0778DBD462E71A95DF3F2F90F033B62CFF7D81369FDEE087E3A0B14E19435FDA`, unchanged; PID 832 preserved.
+- Smoke test of rebuilt bundle on loopback `http://127.0.0.1:5010/api/health`: HTTP 200, `status=ok`, `database.writable=true`, version `1.0.0-rc1`; process stopped cleanly after the probe.
+- User DB `%LOCALAPPDATA%\AFFtool\affiliate.db`: length 315,392 bytes, last modified `2026-12-14 02:08:21` before and after build/verification.
