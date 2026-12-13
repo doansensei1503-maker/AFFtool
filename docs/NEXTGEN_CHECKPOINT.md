@@ -154,3 +154,8 @@ py scripts/benchmark_tokens.py         # offline, 76.7% estimated reduction
 `IDLE → VALIDATING → PREPARING → {COMPLETED(local) | QUEUED → CONNECTING → GENERATING → COMPLETED|FAILED|TIMED_OUT|UNKNOWN|CANCELLED}`; terminal → IDLE.
 
 Commit P0: xem git log trên `directive-018`.
+
+### Windows Release sau P0
+`py scripts/build_desktop.py` chạy lại thành công (146 files, unsigned). EXE chạy đơn lẻ,
+chiếm cổng 5010, `/api/health`=200, `/api/ai/tasks/active`=`IDLE`, `/api/ai/actions`=200,
+`/api/ai/status`=200; shutdown sạch (port free). Không có paid call. Chưa ký code signing.
