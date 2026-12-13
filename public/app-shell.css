@@ -285,6 +285,10 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: v
   .toolbar, .actions { gap: 6px; }
   .toolbar input, .toolbar select { max-width: 100%; }
   table { min-width: 520px; }
+  .tablewrap { overflow-x: auto; max-width: 100%; }
+  .grid { grid-template-columns: minmax(0, 1fr) !important; }
+  main .card { max-width: 100%; overflow: hidden; }
+  .conn-drawer { max-width: calc(100vw - 16px); }
 }
 @media (max-width: 760px) {
   html, body { overflow-x: hidden; }
