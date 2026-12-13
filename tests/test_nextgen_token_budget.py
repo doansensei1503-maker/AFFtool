@@ -29,6 +29,21 @@ def test_local_task_never_calls_manager(c, monkeypatch):
     assert r["ok"] is True and r["local_only"] is True and not called
 
 
+def test_manager_full_payload_cap_blocks_outbound(c, monkeypatch):
+    """Cap applies to the FINAL prompt, not just the context slice."""
+    manager = c.application.config["AI_MANAGER"]
+    provider = manager.get("genzshop")
+    assert provider is not None
+    calls = []
+    def forbidden(*a, **kw):
+        calls.append(True)
+        raise AssertionError("provider must not be called")
+    monkeypatch.setattr(provider, "complete", forbidden)
+    r = manager.complete("system " + "x" * 2000, prefer="genzshop",
+                         max_input_tokens=10, allow_fallback=False)
+    assert r.ok is False and r.error_class == "TOKEN_LIMIT" and calls == []
+
+
 def test_chat_idempotency_suppresses_duplicate(c, monkeypatch):
     """Same request_id + payload -> one outbound call, second suppressed."""
     calls = []

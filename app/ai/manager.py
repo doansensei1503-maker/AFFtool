@@ -777,8 +777,14 @@ class AIProviderManager:
 
     def complete(self, prompt: str, prefer: str | None = None, max_tokens: int = 512,
                  use_cache: bool = True, allow_fallback: bool = False,
+                 max_input_tokens: int | None = None,
                  meta: dict | None = None) -> AIResult:
         prefer = prefer or self.default_provider
+        if max_input_tokens is not None and self.estimate_tokens(prompt) > max_input_tokens:
+            # Full outbound payload check (system + question + context), not only
+            # the context slice. No provider call, no reservation, no task slot.
+            return AIResult(ok=False, error="full_payload_exceeds_task_cap",
+                            error_class="TOKEN_LIMIT", provider=prefer or "")
         if not allow_fallback and not prefer:
             # Production policy: the single primary GenzShop pipeline. In tests,
             # the first registered provider stands in for it explicitly.
@@ -919,9 +925,9 @@ def build_manager_from_env(env=None, api_key: str = "", usage_store=None,
     default_provider = settings.get("default_provider") or None
     manager = AIProviderManager(
         daily_cost_budget=float(settings.get("daily_cost_budget", env.get("GENZSHOP_DAILY_BUDGET", "1.0"))),
-        daily_request_limit=int(settings.get("daily_request_limit", env.get("GENZSHOP_DAILY_REQUEST_LIMIT", "50"))),
-        daily_input_token_limit=int(settings.get("daily_input_tokens", env.get("GENZSHOP_DAILY_INPUT_TOKENS", "200000"))),
-        daily_output_token_limit=int(settings.get("daily_output_tokens", env.get("GENZSHOP_DAILY_OUTPUT_TOKENS", "40000"))),
+        daily_request_limit=int(settings.get("daily_request_limit", env.get("GENZSHOP_DAILY_REQUEST_LIMIT", "30"))),
+        daily_input_token_limit=int(settings.get("daily_input_tokens", env.get("GENZSHOP_DAILY_INPUT_TOKENS", "60000"))),
+        daily_output_token_limit=int(settings.get("daily_output_tokens", env.get("GENZSHOP_DAILY_OUTPUT_TOKENS", "24000"))),
         strict_usd_budget=str(settings.get("strict_usd_budget", env.get("GENZSHOP_STRICT_USD", "0"))).lower() in ("1", "true", "yes"),
         min_interval=float(settings.get("min_interval", "1.5")),
         cache_ttl=float(settings.get("cache_ttl", "300")),

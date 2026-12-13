@@ -284,3 +284,50 @@ uncertain timeout/network → `UNKNOWN` (giữ reservation, không retry). Termi
 - Blockers / chưa hoạt động: chưa LIVE VERIFIED với provider thật (key cũ cần thay); market/customer/
   competitor chưa có nguồn tự động hợp lệ nên UI hiển thị missing data và import/capture thay vì số giả;
   attachment file trong AI composer chưa triển khai; dark mode extension chưa toggle trong side panel.
+
+## MANDATORY AI EFFICIENCY & UX ACCEPTANCE (13/12/2026)
+
+### Nguồn cấu hình AI (audit runtime)
+- `scripts/audit_ai_config.py` (mới) in ra nguồn cấu hình, **không in giá trị key**.
+- Development shell: không có biến môi trường provider nào (`GENZSHOP_API_KEY`, `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY` đều absent). Runtime lấy key từ
+  `data/secrets/genzshop_api_key.bin` (DPAPI) và settings `ai_*` trong `data/affiliate.db`.
+- Desktop runtime dùng cùng `create_app()`/secret path; Browser/Extension không chứa provider key,
+  chỉ pairing token. Browser UI không có trường key trong chat; settings hiển thị mask, để trống giữ key cũ.
+- Một `AIProviderManager` duy nhất tại `app.config["AI_MANAGER"]` (`create_app` → `rebuild_ai()` khi
+  đổi cấu hình). Không tạo manager riêng cho AI Workspace/Companion/Extension.
+
+### Gap đã sửa (chỉ phần còn thiếu)
+- `app/intelligence.py:analyze`: gọi `manager.complete` với `prefer="genzshop"`,
+  `allow_fallback=False`, `use_cache=True`, meta đầy đủ — mọi research/product/content analysis
+  đi chung single gateway.
+- `app/ai/manager.py:complete`: thêm `max_input_tokens` — kiểm tra **toàn bộ payload cuối cùng**
+  (system + question + context) trước cache/provider/reservation. Giới hạn theo tác vụ:
+  chat = `min(mode.input, cap_in)`, analyze = 3000, intelligence = 4000. Không có outbound call
+  khi vượt cap.
+- `app/ai/manager.py:build_manager_from_env` và `.env.example`: fallback env đồng nhất
+  30 requests/ngày, 60.000 input tokens/ngày, 24.000 output tokens/ngày. User settings trong DB
+  vẫn ưu tiên, không bị ghi đè.
+
+### Cơ chế đã có, đối chiếu trực tiếp
+- `sendChat(inputSel)`: `chatState("VALIDATING")` trước await đầu tiên; `BUSY_STATES` chặn Enter/click;
+  task/request ID tạo trước request; 10 click vẫn 1 request. Không auto retry (`max_retries=0`,
+  timeout không nằm trong `RETRYABLE`). `allow_fallback=False` mọi call site.
+- Cancel: `stopChat()` gửi `/api/ai/tasks/<task_id>/cancel` rồi `/transport-cancelled`; UI nói rõ
+  gateway có thể vẫn sinh token, không tuyên bố đã dừng sinh. Late response → UNKNOWN, không lưu final.
+- Local `/calc`, rule engine, local search: `provider=local`, 0 outbound. Cache hit: `cached=true`,
+  0 outbound. Anomaly/usage mismatch persistent qua day rollover/restart. Cost unknown = `None`, không phải 0.
+- Concurrency=1 (`threading.Semaphore(1)`), atomic admission (`BEGIN IMMEDIATE`), reservation giữ khi
+  transport outcome không xác định.
+
+### Nghiệm thu offline
+- Targeted: `py -3 -m pytest -q tests/test_nextgen_token_budget.py tests/test_p0_audit_correction.py tests/test_ai_request_lifecycle.py`
+  → **48 passed** (gồm test full-payload cap mới).
+- E2E mới: `tests/e2e/ai_efficiency_acceptance.spec.js` (4 tests) → **4 passed offline**:
+  không AI call khi mở workspace/AI/settings; 1 click = 1 task = 1 response; Enter bị khóa;
+  `/calc` local; nút Dừng gửi đúng Task ID.
+- Full test: `py -3 -m pytest -q` → **237 passed**;
+  `npx playwright test --workers=1 --reporter=line` → **30 passed** serial.
+- Request log E2E: `chat_post=1`, `cancel_post=1`, `ai_test_post=0`, `ai_activate_post=0`
+  (các test khác chặn request bằng Playwright route nên không xuất hiện trong server log).
+- EXE: rebuild → 146 files hashed; smoke 4 endpoint HTTP 200. Không paid API, không LIVE VERIFIED.

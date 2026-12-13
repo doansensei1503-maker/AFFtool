@@ -538,7 +538,7 @@ def create_app(config: dict | None = None) -> Flask:
             life.mark_generation(conn(), tid)
         life.transition(conn(), tid, "GENERATING")
         result = manager.complete(prompt, prefer="genzshop", max_tokens=max_tokens,
-                                  allow_fallback=False,
+                                  allow_fallback=False, max_input_tokens=3000,
                                   meta=dict(module="ai_analyze", task_id=tid, request_id=req_id))
         payload = {"ok": result.ok, "text": result.text, "provider": result.provider,
                    "model": result.model, "cached": result.cached, "mock": result.mock,
@@ -872,6 +872,7 @@ def create_app(config: dict | None = None) -> Flask:
         try:
             result = manager.complete(prompt, prefer="genzshop", max_tokens=max_out,
                                       allow_fallback=False, use_cache=True,
+                                      max_input_tokens=min(mode["input"], cap_in),
                                       meta=dict(task_id=task_id, request_id=req_id,
                                                 conversation_id=str(cid or ""), module="ai_chat"))
         except Exception as exc:  # noqa: BLE001 - never leave the task stuck

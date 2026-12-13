@@ -50,9 +50,14 @@ def _extract_json(text: str):
         return None
 
 
-def analyze(manager, conn, product: dict, kind: str, prompt: str, max_tokens: int = 1200) -> dict:
-    """Run one AI analysis and persist it. Returns {ok, data|error, analysis_id}."""
-    result = manager.complete(prompt, max_tokens=max_tokens)
+def analyze(manager, conn, product: dict, kind: str, prompt: str, max_tokens: int = 1200,
+            max_input_tokens: int = 4000) -> dict:
+    """Run one AI analysis through the single pipeline and persist it."""
+    result = manager.complete(prompt, prefer="genzshop", max_tokens=max_tokens,
+                              use_cache=True, allow_fallback=False,
+                              max_input_tokens=max_input_tokens,
+                              meta=dict(module="intelligence", kind=kind,
+                                        product_id=product.get("id")))
     if not result.ok:
         return {"ok": False, "error": result.error, "error_class": result.error_class}
     data = _extract_json(result.text)

@@ -24,8 +24,8 @@ test('opening any workspace or AI panel makes zero generation calls', async ({ p
   await page.goto('/');
   for (const v of ['research', 'catalog', 'content', 'performance', 'overview']) {
     await page.evaluate(x => window.go(x, true), v);
-    await page.waitForTimeout(450);
-    expect((await page.evaluate(() => window.routeState())).state).toBe('READY');
+    await expect.poll(() => page.evaluate(() => window.routeState()), { timeout: 8000 })
+      .toMatchObject({ name: v, state: 'READY' });
   }
   await page.click('#ai-companion-open');
   await expect(page.locator('#ai-companion')).toBeVisible();
