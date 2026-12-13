@@ -32,6 +32,8 @@ test('opening any workspace or AI panel makes zero generation calls', async ({ p
   expect(calls).toBe(0);
   await page.click('text=Mở toàn màn hình');
   await expect(page.locator('#chat-input')).toBeVisible();
+  // Full-screen: the business sidebar is hidden, only chat + conversation sidebar remain.
+  await expect(page.locator('#shell')).toHaveClass(/ai-focus/);
   expect(calls).toBe(0);
 });
 
@@ -51,6 +53,9 @@ test('context is inferred from the active workspace and product', async ({ page 
     await page.evaluate(() => window.go('ai', true));
     await page.waitForTimeout(400);
     await expect(page.locator('#chat-context-chips')).toContainText('Sản phẩm');
+    // Easy chip removal: unchecking the product chip drops it from the context.
+    await page.locator('#chat-context-chips input.chat-ctx[value="product"]').click();
+    await expect(page.locator('#chat-context-chips input.chat-ctx[value="product"]')).toHaveCount(0);
   }
 });
 
@@ -73,4 +78,36 @@ test('one question creates exactly one outbound chat request even on rapid click
   await expect(page.locator('#chat-meta')).toContainText('COMPLETED', { timeout: 10000 });
   expect(calls).toBe(1);
   await expect(page.locator('#ai-result-body')).toContainText('Một câu trả lời');
+});
+
+test('business journey: one goal → local workflow → full report → real draft, zero AI calls', async ({ page }) => {
+  let chatCalls = 0;
+  await page.route('**/api/ai/chat', route => {
+    chatCalls += 1;
+    route.fulfill({ status: 500, contentType: 'application/json', body: '{}' });
+  });
+  const name = 'E2E workflow product ' + Date.now();
+  const created = await page.request.post('/api/products', { data: {
+    name, platform: 'shopee', price: 990000, commission_rate: 12,
+    sales_volume: 1200, review_count: 240, rating: 4.6,
+    content_opportunity: 0.8, seller_trust: 0.9, data_status: 'real' } });
+  expect(created.ok()).toBeTruthy();
+  const pid = (await created.json()).id;
+  try {
+    await page.goto('/#research');
+    await page.waitForSelector('#research-input');
+    await page.fill('#research-input', 'Tìm sản phẩm tiềm năng từ dữ liệu đã lưu');
+    await page.click('#research-run');
+    await expect(page.locator('#research-results')).toContainText('Mở báo cáo đầy đủ', { timeout: 15000 });
+    await expect(page.locator('#research-results')).toContainText('không generation call');
+    await page.click('#research-results >> text=Mở báo cáo đầy đủ');
+    await expect(page.locator('#saved-result-body')).toContainText(name);
+    await expect(page.locator('#saved-result-body')).toContainText('Nhu cầu 25%');
+    await expect(page.locator('#saved-result-body')).toContainText('Thiếu: market API');
+    await page.click('#saved-result-modal >> text=Lưu vào nội dung');
+    await expect(page.locator('#st-versions')).toContainText(name, { timeout: 10000 });
+    expect(chatCalls).toBe(0);
+  } finally {
+    await page.request.delete('/api/products/' + pid);
+  }
 });

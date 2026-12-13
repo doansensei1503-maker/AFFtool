@@ -7,7 +7,7 @@ const path = require("path");
 
 const dbPath = path.join(os.tmpdir(), `afftool-e2e-${process.pid}.db`);
 // 'py' is the Windows launcher; Linux CI has 'python' only.
-const PY = process.platform === "win32" ? "py" : "python";
+const PY = process.env.AFFTOOL_PYTHON || (process.platform === "win32" ? "py" : "python");
 
 module.exports = defineConfig({
   testDir: "./tests/e2e",

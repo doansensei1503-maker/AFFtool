@@ -515,6 +515,130 @@ class UsageStore:
                 "mismatch": sum(1 for r in rows if r[0] not in acknowledged),
                 "acknowledged": 0}
 
+    def reservation_totals(self) -> dict:
+        """Active holds for admission. UNKNOWN cost is counted separately."""
+        try:
+            conn = self._conn_factory()
+            row = conn.execute(
+                "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
+                "COALESCE(SUM(CASE WHEN estimated_cost IS NULL THEN 0 ELSE estimated_cost END),0), "
+                "SUM(CASE WHEN estimated_cost IS NULL THEN 1 ELSE 0 END) "
+                "FROM ai_reservations WHERE settled_at IS NULL").fetchone()
+            return {"input": int(row[0] or 0), "output": int(row[1] or 0),
+                    "cost": float(row[2] or 0.0), "unknown_cost": int(row[3] or 0)}
+        except Exception:  # noqa: BLE001 - fail closed at the caller
+            raise
+
+    def admission_snapshot(self) -> dict:
+        """Usage + active holds, read on ONE connection for a consistent check."""
+        conn = self._conn_factory()
+        row = conn.execute(
+            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COUNT(*) "
+            "FROM ai_usage WHERE day=?", (_today(),)).fetchone()
+        res = conn.execute(
+            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
+            "COALESCE(SUM(CASE WHEN estimated_cost IS NULL THEN 0 ELSE estimated_cost END),0), "
+            "SUM(CASE WHEN estimated_cost IS NULL THEN 1 ELSE 0 END) "
+            "FROM ai_reservations WHERE settled_at IS NULL").fetchone()
+        mismatches = conn.execute(
+            "SELECT id FROM ai_usage WHERE usage_mismatch=1").fetchall()
+        spent = conn.execute(
+            "SELECT COALESCE(SUM(estimated_cost),0) FROM ai_usage "
+            "WHERE day=? AND estimated_cost>=0", (_today(),)).fetchone()[0]
+        acknowledged = self.acknowledged_ids()
+        return {
+            "input": int(row[0] or 0), "output": int(row[1] or 0),
+            "requests": int(row[2] or 0),
+            "spent": float(spent or 0.0),
+            "mismatch": sum(1 for r in mismatches if r[0] not in acknowledged),
+            "reserved_input": int(res[0] or 0), "reserved_output": int(res[1] or 0),
+            "reserved_cost": float(res[2] or 0.0),
+            "reserved_unknown_cost": int(res[3] or 0),
+        }
+
+    def reserve(self, reservation_id: str, *, task_id: str, request_id: str,
+                estimated_cost: float | None, input_tokens: int, output_tokens: int,
+                policy) -> str | None:
+        """Atomically check policy and insert a persistent hold. Returns error or None."""
+        conn = self._conn_factory()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            snap = self.admission_snapshot()
+            err = policy(snap)
+            if err:
+                conn.rollback()
+                return err
+            now = _now_iso()
+            conn.execute(
+                """INSERT INTO ai_reservations
+                   (reservation_id,task_id,request_id,estimated_cost,input_tokens,
+                    output_tokens,uncertain,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,0,?,?)""",
+                (reservation_id, str(task_id or "")[:64], str(request_id or "")[:64],
+                 estimated_cost, int(input_tokens), int(output_tokens), now, now))
+            conn.commit()
+            return None
+        except Exception:
+            conn.rollback()
+            raise
+
+    def settle_reservation(self, reservation_id: str, *, uncertain: bool = False) -> bool:
+        """Settle a persistent hold; uncertain holds stay active for user review."""
+        conn = self._conn_factory()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT reservation_id FROM ai_reservations WHERE reservation_id=? "
+                "AND settled_at IS NULL", (reservation_id,)).fetchone()
+            if not row:
+                conn.commit()
+                return False
+            now = _now_iso()
+            if uncertain:
+                conn.execute("UPDATE ai_reservations SET uncertain=1,updated_at=? "
+                             "WHERE reservation_id=?", (now, reservation_id))
+            else:
+                conn.execute("UPDATE ai_reservations SET settled_at=?,updated_at=? "
+                             "WHERE reservation_id=?", (now, now, reservation_id))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+    def reservations_for(self, *, task_id: str = "", request_id: str = "") -> list[dict]:
+        conn = self._conn_factory()
+        if task_id:
+            rows = conn.execute(
+                "SELECT * FROM ai_reservations WHERE settled_at IS NULL AND task_id=?",
+                (task_id,)).fetchall()
+        elif request_id:
+            rows = conn.execute(
+                "SELECT * FROM ai_reservations WHERE settled_at IS NULL AND request_id=?",
+                (request_id,)).fetchall()
+        else:
+            rows = []
+        return [dict(r) for r in rows]
+
+    def mark_reservations_uncertain(self, task_ids: list[str]) -> int:
+        """Startup recovery: keep holds, but label them unresolved, never free them."""
+        if not task_ids:
+            return 0
+        conn = self._conn_factory()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            marks = 0
+            for task_id in task_ids:
+                cur = conn.execute(
+                    "UPDATE ai_reservations SET uncertain=1,updated_at=? "
+                    "WHERE settled_at IS NULL AND task_id=?", (_now_iso(), task_id))
+                marks += cur.rowcount
+            conn.commit()
+            return marks
+        except Exception:
+            conn.rollback()
+            raise
+
     def acknowledged_ids(self) -> set[int]:
         try:
             conn = self._conn_factory()
@@ -593,7 +717,10 @@ class AIProviderManager:
     _sem: threading.Semaphore | None = None
     _last_paid_call: float = 0.0
     _rate_blocked_until: float = 0.0
-    _reserved_cost: float = 0.0   # estimated cost of in-flight requests
+    # Reservations are persisted in SQLite. The fields below are a fallback
+    # only for managers constructed without a UsageStore (unit tests); they are
+    # never used by the running application.
+    _reserved_cost: float = 0.0
     _reserved_input: int = 0
     _reserved_output: int = 0
     _reservations: dict = field(default_factory=dict)
@@ -654,78 +781,143 @@ class AIProviderManager:
         return round((in_tok / 1000.0) * (self.price_per_1k_input or 0.0)
                      + (max_tokens / 1000.0) * (self.price_per_1k_output or 0.0), 6)
 
-    def admit(self, prompt: str, max_tokens: int) -> tuple[str | None, str | None]:
-        """Atomic check+reserve. Fail-closed if usage state cannot be read."""
+    def _admission_error(self, snap: dict, est_in: int, max_tokens: int,
+                         est_cost: float | None) -> str | None:
+        """Single admission policy used by probes, checks and real reservations."""
+        if snap.get("mismatch", 0) > 0:
+            return "usage_mismatch_circuit_open"
+        if snap.get("requests", 0) >= self.daily_request_limit:
+            return "daily_request_limit"
+        if snap["input"] + est_in + snap.get("reserved_input", 0) > self.daily_input_token_limit:
+            return "daily_input_token_limit"
+        if snap["output"] + max_tokens + snap.get("reserved_output", 0) > self.daily_output_token_limit:
+            return "daily_output_token_limit"
+        if self.strict_usd_budget:
+            if est_cost is None or snap.get("reserved_unknown_cost", 0):
+                return "cost_unknown_strict"
+            if snap["spent"] + snap.get("reserved_cost", 0.0) + est_cost > self.daily_cost_budget:
+                return "daily_cost_budget"
+        return None
+
+    def _fallback_snapshot(self) -> dict:
+        return {"input": 0, "output": 0, "requests": 0, "spent": 0.0, "mismatch": 0,
+                "reserved_input": self._reserved_input,
+                "reserved_output": self._reserved_output,
+                "reserved_cost": self._reserved_cost,
+                "reserved_unknown_cost": 0}
+
+    def admission_error(self, prompt: str, max_tokens: int) -> str | None:
+        """Read-only check using the SAME policy as admit(); never reserves."""
+        est_in = self.estimate_tokens(prompt)
+        est_cost = self.estimate_cost(prompt, max_tokens)
+        with self._lock:
+            try:
+                snap = (self.usage_store.admission_snapshot() if self.usage_store
+                        else self._fallback_snapshot())
+            except Exception:  # noqa: BLE001 - never fail open on DB errors
+                return "usage_db_unavailable"
+            return self._admission_error(snap, est_in, max_tokens, est_cost)
+
+    def admit(self, prompt: str, max_tokens: int, *, task_id: str = "",
+              request_id: str = "", reservation_id: str = "") -> tuple[str | None, str | None]:
+        """Atomically check the shared policy and persist a budget hold in SQLite.
+
+        Every hold is linked to a Task ID and Request ID. With no UsageStore
+        (unit tests only) the legacy in-memory fallback is used.
+        """
         est_in = self.estimate_tokens(prompt)
         est_cost = self.estimate_cost(prompt, max_tokens)  # None = UNKNOWN, never 0
+        task_id = str(task_id or "")[:64]
+        request_id = str(request_id or "")[:64]
         with self._lock:
+            rid = reservation_id or ai_task_key(
+                f"{time.time()}|{est_in}|{max_tokens}|{task_id}|{request_id}")
+            snap = None
             if self.usage_store:
+                def policy(s):
+                    return self._admission_error(s, est_in, max_tokens, est_cost)
                 try:
-                    snap = self.usage_store.snapshot()
+                    err = self.usage_store.reserve(
+                        rid, task_id=task_id, request_id=request_id,
+                        estimated_cost=est_cost, input_tokens=est_in,
+                        output_tokens=max_tokens, policy=policy)
                 except Exception:  # noqa: BLE001 - never fail open on DB errors
                     return None, "usage_db_unavailable"
-                if snap["mismatch"] > 0:
-                    return None, "usage_mismatch_circuit_open"
-                if snap["requests"] >= self.daily_request_limit:
-                    return None, "daily_request_limit"
-                if snap["input"] + est_in + self._reserved_input > self.daily_input_token_limit:
-                    return None, "daily_input_token_limit"
-                if snap["output"] + max_tokens + self._reserved_output > self.daily_output_token_limit:
-                    return None, "daily_output_token_limit"
-            else:
-                if est_in + self._reserved_input > self.daily_input_token_limit:
-                    return None, "daily_input_token_limit"
-                if max_tokens + self._reserved_output > self.daily_output_token_limit:
-                    return None, "daily_output_token_limit"
-            if self.strict_usd_budget:
-                if est_cost is None:
-                    return None, "cost_unknown_strict"
-                spent = snap["spent"] if self.usage_store else 0.0
-                if spent + self._reserved_cost + est_cost > self.daily_cost_budget:
-                    return None, "daily_cost_budget"
-            rid = ai_task_key(f"{time.time()}|{est_in}|{max_tokens}|{len(self._reservations)}")
-            self._reservations[rid] = (est_cost or 0.0, est_in, max_tokens, False)
-            self._reserved_cost += est_cost or 0.0
+                return (rid, None) if not err else (None, err)
+            err = self._admission_error(self._fallback_snapshot(), est_in, max_tokens, est_cost)
+            if err:
+                return None, err
+            self._reservations[rid] = (est_cost, est_in, max_tokens, False)
+            if est_cost is not None:
+                self._reserved_cost += est_cost
             self._reserved_input += est_in
             self._reserved_output += max_tokens
             return rid, None
 
     def settle(self, rid: str | None, *, uncertain: bool = False) -> None:
-        """Release an admission, or keep it for an unresolved gateway outcome."""
+        """Settle a persistent hold, or keep it when the gateway outcome is UNKNOWN."""
         if not rid:
             return
         with self._lock:
-            r = self._reservations.pop(rid, None)
+            if self.usage_store:
+                try:
+                    if self.usage_store.settle_reservation(rid, uncertain=uncertain):
+                        return
+                except Exception:  # noqa: BLE001 - fail closed: keep the hold
+                    return
+            r = self._reservations.get(rid)
             if not r:
                 return
             cost, inp, out, _ = r
             if uncertain:
-                # Keep the reservation: token may still be billed later.
                 self._reservations[rid] = (cost, inp, out, True)
                 return
-            self._reserved_cost = max(0.0, self._reserved_cost - cost)
+            self._reservations.pop(rid, None)
+            if cost is not None:
+                self._reserved_cost = max(0.0, self._reserved_cost - cost)
             self._reserved_input = max(0, self._reserved_input - inp)
             self._reserved_output = max(0, self._reserved_output - out)
 
     def release_uncertain(self, rid: str | None) -> None:
         """Only an explicit user reconciliation may release an uncertain hold."""
+        if not rid:
+            return
         with self._lock:
-            if not rid:
-                return
+            if self.usage_store:
+                try:
+                    self.usage_store.settle_reservation(rid)
+                except Exception:  # noqa: BLE001 - keep the hold on DB failure
+                    return
             r = self._reservations.pop(rid, None)
             if r:
                 cost, inp, out, _ = r
-                self._reserved_cost = max(0.0, self._reserved_cost - cost)
+                if cost is not None:
+                    self._reserved_cost = max(0.0, self._reserved_cost - cost)
                 self._reserved_input = max(0, self._reserved_input - inp)
                 self._reserved_output = max(0, self._reserved_output - out)
 
+    def release_task_reservations(self, *, task_id: str = "", request_id: str = "") -> int:
+        """Explicit reconciliation release for every hold linked to one task."""
+        if not task_id and not request_id:
+            return 0
+        with self._lock:
+            if not self.usage_store:
+                return 0
+            rows = self.usage_store.reservations_for(task_id=task_id, request_id=request_id)
+            for row in rows:
+                self.usage_store.settle_reservation(row["reservation_id"])
+            return len(rows)
+
+    def mark_task_reservations_uncertain(self, task_ids: list[str]) -> int:
+        """Startup recovery keeps holds but marks them unresolved."""
+        if not task_ids or not self.usage_store:
+            return 0
+        with self._lock:
+            return self.usage_store.mark_reservations_uncertain(task_ids)
+
     def _budget_blocked(self, prompt: str = "", max_tokens: int = 0) -> str | None:
         """Compatibility wrapper — checks budget WITHOUT reserving."""
-        rid, err = self.admit(prompt, max_tokens)
-        if err:
-            return err
-        self.settle(rid)
-        return None
+        return self.admission_error(prompt, max_tokens)
 
     def _reserve(self, prompt: str, max_tokens: int) -> tuple[float, int, int]:
         """Legacy reservation tuple wrapper around admit()."""
@@ -836,7 +1028,10 @@ class AIProviderManager:
         No cache, no fallback, no retry. Tiny prompt only — never product data.
         """
         meta = meta or dict(module="activation_probe", task_id="probe")
-        rid, err = self.admit(prompt, max_tokens)
+        task_id = str(meta.get("task_id") or "probe-" + ai_task_key(str(time.time()))[:16])
+        request_id = str(meta.get("request_id") or "probe-req-" + ai_task_key(str(time.time()))[:16])
+        meta = dict(meta, task_id=task_id, request_id=request_id)
+        rid, err = self.admit(prompt, max_tokens, task_id=task_id, request_id=request_id)
         if err:
             return AIResult(ok=False, provider=provider.name, error=err, error_class="budget")
         try:
@@ -848,8 +1043,14 @@ class AIProviderManager:
                           est_input_tokens=self.estimate_tokens(prompt), max_tokens=max_tokens,
                           usage_mismatch=usage_mismatch(max_tokens, result.usage))
                 self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
-            # Uncertain transport outcome keeps the reservation held.
-            self.settle(rid, uncertain=result.error_class in ("timeout", "network") and not result.ok)
+            mismatch = usage_mismatch(max_tokens, result.usage)
+            usage_known = (isinstance(result.usage, dict)
+                           and "input_tokens" in result.usage
+                           and "output_tokens" in result.usage)
+            # Uncertain transport outcome or unknown usage keeps the hold.
+            self.settle(rid, uncertain=(
+                not result.ok and result.error_class in ("timeout", "network"))
+                or mismatch or not usage_known)
             return result
         except Exception as exc:  # noqa: BLE001
             self.settle(rid, uncertain=True)
@@ -860,7 +1061,13 @@ class AIProviderManager:
         """ONE outbound generation. No automatic retry, ever (P0 policy)."""
         rid = None
         if provider.paid:
-            rid, err = self.admit(prompt, max_tokens)
+            meta = dict(meta or {})
+            task_id = str(meta.get("task_id") or "gen-" + ai_task_key(str(time.time()))[:20])
+            request_id = str(meta.get("request_id") or "req-" + ai_task_key(task_id)[:20])
+            meta.update(task_id=task_id, request_id=request_id)
+            rid, err = self.admit(
+                prompt, max_tokens, task_id=task_id, request_id=request_id,
+                reservation_id=str(meta.get("reservation_id") or ""))
             if err:
                 return AIResult(ok=False, provider=provider.name, error=err, error_class="budget")
         try:
@@ -878,7 +1085,15 @@ class AIProviderManager:
             breaker.record(result.ok)
             if result.error_class == "rate_limit":
                 self._rate_blocked_until = time.time() + 60.0
-            uncertain = provider.paid and not result.ok and result.error_class in ("timeout", "network")
+            mismatch = usage_mismatch(max_tokens, result.usage)
+            usage_known = (isinstance(result.usage, dict)
+                           and "input_tokens" in result.usage
+                           and "output_tokens" in result.usage)
+            # Uncertain transport outcome or unmeasurable usage keeps the hold;
+            # only explicit user reconciliation may release it.
+            uncertain = provider.paid and (
+                (not result.ok and result.error_class in ("timeout", "network"))
+                or mismatch or not usage_known)
             self.settle(rid, uncertain=uncertain)
             return result
         except Exception as exc:  # noqa: BLE001

@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from app.ai.manager import ai_task_key
+from app.ai.manager import ai_task_key, _now_iso
 
 STATES = (
     "IDLE", "VALIDATING", "PREPARING", "QUEUED", "CONNECTING", "GENERATING",
@@ -82,6 +82,7 @@ class TaskRun:
                "cancellation_requested": bool(self.cancellation_requested),
                "transport_cancelled": bool(self.transport_cancelled),
                "gateway_confirmed": bool(self.gateway_confirmed),
+               "reservation_id": self.reservation_id,
                "risk_note": self.risk_note}
         if self.result:
             out["result"] = self.result
@@ -118,6 +119,52 @@ def active_run(conn: sqlite3.Connection) -> TaskRun | None:
         f"SELECT * FROM ai_task_runs WHERE state IN ({placeholders}) "
         "ORDER BY started_at DESC LIMIT 1", tuple(HELD)).fetchone()
     return _row_to_run(row)
+
+
+def recover_startup(conn: sqlite3.Connection) -> list[str]:
+    """Release system slots for tasks interrupted by a crash/restart.
+
+    The gateway outcome is UNKNOWN after a restart: never claim cancellation,
+    never retry, and never free the budget hold. Only the slot is released so
+    new work can be admitted; the user reconciles usage explicitly later.
+    """
+    with _lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            placeholders = ",".join("?" * len(HELD))
+            rows = conn.execute(
+                f"SELECT task_id FROM ai_task_runs WHERE state IN ({placeholders})",
+                tuple(HELD)).fetchall()
+            ids = [r["task_id"] for r in rows]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                now = time.time()
+                conn.execute(
+                    f"""UPDATE ai_task_runs
+                        SET state='UNKNOWN', gateway_confirmed=0, finished_at=?, updated_at=?,
+                            risk_note='Server restarted while task was active; gateway outcome UNKNOWN. No auto retry.'
+                        WHERE task_id IN ({marks})""",
+                    (now, now, *ids))
+                # Keep every hold associated with the interrupted tasks. Usage
+                # cannot be confirmed after a restart, so only label it UNKNOWN;
+                # explicit user reconciliation is the sole release path.
+                conn.execute(
+                    f"""UPDATE ai_reservations SET uncertain=1,updated_at=?
+                        WHERE settled_at IS NULL AND task_id IN ({marks})""",
+                    (_now_iso(), *ids))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return ids
+
+
+def bind_reservation(conn: sqlite3.Connection, task_id: str, reservation_id: str) -> None:
+    """Link the authoritative task to its persistent budget hold."""
+    with _lock:
+        conn.execute("UPDATE ai_task_runs SET reservation_id=?,updated_at=? WHERE task_id=?",
+                     (reservation_id, time.time(), task_id))
+        conn.commit()
 
 
 def transition(conn: sqlite3.Connection, task_id: str, target: str,

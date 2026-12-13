@@ -29,3 +29,71 @@ test('AI workspace CRUD, search and context inspector work offline', async ({ pa
   await page.click('text=Đã lưu trữ');
   await expect(page.locator('#chat-archived')).toContainText('Kịch bản kiểm thử');
 });
+
+test('AI workspace is full-screen: business nav hidden, result panel collapsed by default', async ({ page }) => {
+  await page.goto('/#ai');
+  await page.waitForSelector('#chat-input');
+  // Only the conversation sidebar + chat remain; the primary business nav is gone.
+  await expect(page.locator('#shell')).toHaveClass(/ai-focus/);
+  await expect(page.locator('.sidebar')).toBeHidden();
+  const chatWidth = await page.locator('.ai-main').evaluate(el => el.getBoundingClientRect().width);
+  expect(chatWidth).toBeGreaterThan(500);
+  // The result panel is closed until an explicit toggle (or a real report).
+  await expect(page.locator('#ai-result-panel')).toBeHidden();
+  await page.click('#ai-result-toggle');
+  await expect(page.locator('#ai-result-panel')).toBeVisible();
+  await page.click('#ai-result-toggle');
+  await expect(page.locator('#ai-result-panel')).toBeHidden();
+  // Skill buttons live inside a compact Tools popover, not the main area.
+  await expect(page.locator('#chat-tools')).toBeHidden();
+  await page.click('#chat-tools-toggle');
+  await expect(page.locator('#chat-tools')).toBeVisible();
+  await expect(page.locator('#chat-tools')).toContainText('Nghiên cứu thị trường');
+  // Technical details are behind the advanced toggle.
+  await expect(page.locator('#chat-meta')).not.toContainText('tokens');
+});
+
+test('saved result reopens in FULL text and converts to a real content draft', async ({ page }) => {
+  const fullText = 'BÁO CÁO ĐẦY ĐỦ\n' + 'Dòng phân tích có nguồn và thời điểm. '.repeat(220) + '\nKẾT THÚC-BÁO-CÁO';
+  expect(fullText.length).toBeGreaterThan(4000);
+  const saved = await page.request.post('/api/ai/saved-results', { data: {
+    result_id: 'e2e-result-full', title: 'Báo cáo E2E đầy đủ', content: fullText,
+    source: 'e2e', conversation_id: '', task_id: '', product_id: '',
+  }});
+  expect(saved.ok()).toBeTruthy();
+
+  await page.goto('/#ai');
+  await page.waitForSelector('#saved-results');
+  await page.click('#saved-results >> text=Báo cáo E2E đầy đủ');
+  await expect(page.locator('#saved-result-modal')).toBeVisible();
+  // Full text, not a 4000-char truncation.
+  await expect(page.locator('#saved-result-body')).toContainText('KẾT THÚC-BÁO-CÁO');
+  await expect(page.locator('#saved-result-body')).toContainText('Dòng phân tích có nguồn và thời điểm.');
+
+  // Save to content creates a REAL draft row and opens the Content view with it.
+  await page.click('#saved-result-modal >> text=Lưu vào nội dung');
+  await expect(page.locator('#st-versions')).toContainText('KẾT THÚC-BÁO-CÁO', { timeout: 10000 });
+  await expect(page.locator('#st-versions')).toContainText('Nội dung đầy đủ');
+});
+
+test('Hỏi AI and Nghiên cứu sâu share one chat pipeline with explicit scope confirmation', async ({ page }) => {
+  let chatCalls = 0;
+  await page.route('**/api/ai/chat', route => {
+    chatCalls += 1;
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+      ok: true, text: 'Câu trả lời dùng chung pipeline.', state: 'COMPLETED',
+      task_id: 'e2e-mode-task', request_id: 'e2e-mode-req', mode: 'ECO'}) });
+  });
+  await page.goto('/#ai');
+  await page.waitForSelector('#chat-input');
+  await expect(page.locator('#mode-chat')).toHaveClass(/active/);
+  await page.click('#mode-deep');
+  await expect(page.locator('#ai-mode-hint')).toContainText('dữ liệu AFFtool đã lưu');
+  await page.fill('#chat-input', 'Cơ hội ngành hàng?');
+  await page.click('#chat-send');
+  await expect(page.locator('#ai-mode-hint')).toContainText('Bấm Gửi lần nữa');
+  expect(chatCalls).toBe(0);
+  await page.click('#chat-send');
+  await expect(page.locator('#chat-msgs')).toContainText('Câu trả lời dùng chung pipeline.');
+  expect(chatCalls).toBe(1);
+});

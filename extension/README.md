@@ -5,17 +5,19 @@ Manifest V3 extension kết nối với ứng dụng local `http://127.0.0.1:500
 ## Tính năng
 - **Capture Product**: đọc dữ liệu công khai của trang sản phẩm (og:title, giá, URL),
   người dùng xác nhận rồi lưu vào Product Database.
-- **Quick Analysis**: gửi yêu cầu phân tích AI tới ứng dụng chính.
-- **Save to Watchlist**: thêm sản phẩm vào danh sách theo dõi.
-- **Local connection**: pairing token + origin validation, timeout 8s, error handling.
+- **So sánh tab**: người dùng chọn tab, adapter từng nền tảng trích xuất cấu trúc,
+  hiển thị bảng cạnh nhau (tên, giá, hoa hồng, đánh giá, nguồn) với số học local.
+- **Hỏi AI (AFFtool Core)**: hội thoại qua `/api/ai/chat` (conversation, task/request ID,
+  single-flight, Stop gọi cancel + transport-cancelled), lưu kết quả qua `/api/ai/saved-results`.
+- **Local connection**: tự dò API base loopback (5010 EXE · 5000 · 5177 · 5200 dev),
+  pairing token + origin validation, timeout 8s, xử lý lỗi offline/401/version mismatch.
 
 ## Cài đặt (unpacked)
-1. Chạy ứng dụng chính: `py run.py` (http://127.0.0.1:5000).
-2. Trong ứng dụng: `Settings` → `Tạo / xem token` (pairing token).
+1. Chạy ứng dụng chính: `py run.py` (http://127.0.0.1:5000) hoặc bản EXE (:5010).
+2. Trong ứng dụng: `Settings` → tạo mã ghép nối 6 số (hạn 5 phút).
 3. Mở `chrome://extensions`, bật **Developer mode**, chọn **Load unpacked** → thư mục `extension/`.
-4. Mở Options của extension (hoặc popup mục 4), nhập API Base `http://127.0.0.1:5000`
-   và dán pairing token (hoặc bấm "Lấy token từ app"), bấm **Lưu**.
-5. Mở trang sản phẩm (TikTok Shop / Shopee) → bấm extension → **Đọc trang hiện tại** → **Lưu**.
+4. Mở Options của extension, nhập mã ghép nối (API base để trống = tự dò), bấm **Ghép nối**.
+5. Mở trang sản phẩm → mở side panel → **Đọc trang hiện tại** → **Lưu vào AFFtool**.
 
 ## Quyền sử dụng (permissions)
 - `sidePanel`, `storage`, `activeTab`, `scripting` – tối thiểu cần thiết.

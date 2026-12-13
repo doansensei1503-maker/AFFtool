@@ -78,7 +78,10 @@ def test_send_button_locked_synchronously():
     first_await = re.search(r"\bawait\s+(api|renderChat)", fn).start()
     assert fn.index('chatState("VALIDATING"') < first_await
     assert fn.index('chatState("VALIDATING"') < fn.index("AbortController")
-    assert "send.disabled = BUSY_STATES.includes(s)" in src
+    locked = (re.search(r"function chatState\([^)]*\)\s*\{(.*?)\n\}", src, re.S).group(1))
+    assert "send.disabled = busy" in locked and "cSend.disabled = busy" in locked
+    assert "BUSY_STATES.includes(s)" in locked
+    assert "comp-stop" in locked
 
 
 # 3 — Enter while processing creates no new task

@@ -331,3 +331,97 @@ uncertain timeout/network → `UNKNOWN` (giữ reservation, không retry). Termi
 - Request log E2E: `chat_post=1`, `cancel_post=1`, `ai_test_post=0`, `ai_activate_post=0`
   (các test khác chặn request bằng Playwright route nên không xuất hiện trong server log).
 - EXE: rebuild → 146 files hashed; smoke 4 endpoint HTTP 200. Không paid API, không LIVE VERIFIED.
+
+## Final correction — P0 persistence, results storage and local research (2026-12-13)
+
+### Root cause đã sửa
+- Reservation là dict RAM trong `AIProviderManager`; mất khi rebuild/restart, không có Task ID/Request ID,
+  và reconcile endpoint không biết phải giải phóng hold nào. Giờ `ai_reservations` trong SQLite lưu
+  `reservation_id`, `task_id`, `request_id`, estimated cost (NULL = UNKNOWN), input/output tokens,
+  trạng thái uncertain và thời điểm settle. Mọi admission đi qua một policy chung trong
+  `AIProviderManager._admission_error()`, được thực thi nguyên tử trong `UsageStore.reserve()`.
+- Không có startup recovery: task `GENERATING` cũ chiếm slot vĩnh viễn. `task_lifecycle.recover_startup()`
+  chuyển mọi task HELD khi boot sang `UNKNOWN`, giữ reservation nhưng đánh dấu uncertain; không retry,
+  không giả vờ gateway đã dừng. `create_app()` gọi recovery trước khi phục vụ request.
+- Activation probe có pre-check riêng. Đã bỏ pre-check; `complete_probe()` dùng cùng `admit()`,
+  cùng global semaphore và cùng policy budget.
+- Khi usage không đo được (timeout/network, mismatch hoặc thiếu token telemetry), reservation không được
+  tự giải phóng. Chỉ `/api/ai/tasks/<id>/reconcile` với `confirm: true` mới release hold tương ứng.
+- Báo cáo AI từng lưu vào một key localStorage duy nhất và bị cắt 4000 ký tự. Giờ bảng
+  `ai_saved_results` lưu full content, đầy đủ result/conversation/task/request/entity refs, source,
+  data_version và created_at. `/to-draft` tạo bản ghi `content_drafts` thật với `script` là toàn bộ nội dung.
+- Research Workspace trước đây chỉ hiển thị dữ liệu local mà không có quy trình rõ ràng. Endpoint
+  `/api/research/local-report` thu thập products/reviews/product_history/ai_analyses thật, chống trùng
+  theo tên+platform, trả `data_status=PARTIAL` và limitation rõ ràng; không gọi AI, không tạo dữ liệu giả.
+
+### Files/functions chính
+- `app/schema.sql`: `ai_reservations`, `ai_saved_results` và index.
+- `app/ai/manager.py`: `UsageStore.admission_snapshot/reserve/settle_reservation/reservations_for/
+  mark_reservations_uncertain`; `AIProviderManager._admission_error/admission_error/admit/settle/
+  release_uncertain/release_task_reservations/mark_task_reservations_uncertain`;
+  `_call_with_retry()` và `complete_probe()` gắn Task ID/Request ID và giữ hold khi usage unknown.
+- `app/ai/task_lifecycle.py`: `recover_startup()`, `bind_reservation()`, `TaskRun.public()` trả reservation_id.
+- `app/__init__.py`: startup recovery; binding reservation trong chat/analyze; reconcile release;
+  saved-results GET/POST/GET-id/to-draft; research local report; bỏ pre-check activation.
+- `tests/test_p0_audit_correction.py`, `tests/test_ai_saved_results.py`: regression offline cho restart,
+  reconcile, unknown usage, two reports và draft thật.
+
+### Trạng thái kiểm thử
+- P0 + storage targeted: xác nhận offline, không gọi provider thật.
+- Full pytest và E2E/c packaging được cập nhật ở phần tổng kết cuối sau khi UI/extension hoàn tất.
+
+## Intelligence & Simplicity Upgrade — hoàn tất vòng này (2026-12-13 10:12)
+
+### Đã làm
+- **Desktop P0**: `scripts/afftool.spec` dùng `console=False`; `scripts/desktop_app.py` mở đúng `APP_URL`
+  (`/`), không mở `/api/health` dưới dạng trang và không gọi Chrome. EXE đóng gói luôn dùng cố định
+  `127.0.0.1:5010` (biến `AFFTOOL_PORT` chỉ có tác dụng khi chạy source/dev). Installer mới
+  `scripts/install_windows.ps1` chép bundle tới `%LOCALAPPDATA%\Programs\AFFtool`, tạo shortcut Desktop
+  và Start Menu trực tiếp tới `AFFtool.exe`, không chép/xóa `%LOCALAPPDATA%\AFFtool`.
+- **AI hai chế độ**: AI Workspace có "Hỏi AI" và "Nghiên cứu sâu", dùng chung `/api/ai/chat`,
+  provider, conversation store, lifecycle và budget. Chế độ sâu thêm evidence local có `data_version`,
+  sample size, coverage và missing data; scope rộng bắt xác nhận trước khi gửi. Không có AI call khi mở UI.
+- **Workflow tích hợp**: `app/ai/task_router.py` thêm 7 template local; `POST /api/research/workflow`
+  điều phối Goal → Sources → Collect → Normalize → phân tích local → Report → Business Actions,
+  lưu tiến độ vào `agent_tasks`, ghi log từng bước, thu thập nguồn song song bằng thread local,
+  lưu báo cáo đầy đủ vào `ai_saved_results` với `research_id`, không generation call. UI Research giờ
+  có một ô mục tiêu và một nút thực hiện chính.
+- **Product Intelligence**: `app/scoring.py` đổi trọng số theo directive (Nhu cầu 25%, Lợi nhuận 20%,
+  Chất lượng 20%, Nội dung 15%, Cạnh tranh 10%, Tin cậy 10%), cho phép override qua `weights=`,
+  chuẩn hóa lại và trả `weights_used`; vẫn giữ diagnostic `conversion` cho caller cũ.
+- **UI race**: stale route callback trong `go()` không còn ghi đè trạng thái route mới.
+- **Extension**: manifest xin quyền `tabs` cần thiết cho so sánh nhiều tab được cấp quyền; sidepanel
+  JS đã tách file, không inline handler; unit test extension pass.
+- **Docs**: `docs/WINDOWS_INSTALL_GUIDE.md` cập nhật quy trình EXE/installer/extension; release zip
+  đổi tên thành `afftool-companion-extension-*.zip`.
+
+### Files/functions chính
+- `scripts/desktop_app.py`, `scripts/afftool.spec`, `scripts/install_windows.ps1`,
+  `scripts/create_shortcuts.ps1`, `scripts/build_release.py`.
+- `app/__init__.py`: `/api/research/workflow`, mode `deep_research` trong `/api/ai/chat`.
+- `app/ai/task_router.py`: `WORKFLOW_TEMPLATES`, `match_workflow()`.
+- `app/scoring.py`: `quality_component()`, `resolve_weights()`, `score_product(weights=...)`.
+- `public/index.html`: mode toggle, scope confirmation, Research workflow UI, `runWorkflow()`.
+- `tests/test_ai_saved_results.py`, `tests/test_p0_audit_correction.py`, `tests/test_core.py`,
+  `tests/e2e/ai_workspace.spec.js`, `tests/e2e/product_refoundation.spec.js`.
+
+### Nghiệm thu
+- `pytest tests -q`: **245 passed**.
+- `npx playwright test --workers=1 --reporter=line`: **37 passed**.
+- `npm run test:ext`: tất cả unit test extension pass.
+- EXE build: `scripts/build_desktop.py` → 147 files hashed; bootloader `runw.exe` (không CMD).
+- Installer chạy thật; shortcut Desktop/Start Menu trỏ thẳng `AFFtool.exe`.
+- EXE chạy thật với `AFFTOOL_PORT=5011` trong env vẫn lắng nghe `127.0.0.1:5010`, health trả
+  `app=afftool`, DB writable; có cửa sổ "AFFtool · Affiliate Intelligence 1.0.0-rc1"; không có
+  tiến trình Chrome mới. Ảnh cửa sổ: `docs/acceptance/desktop_runtime_5010.png`.
+- Không gọi paid API; mọi stub đều offline.
+
+### Giới hạn còn lại
+- Chưa có marketplace API/nguồn thị trường được cấp quyền nên market/competitor luôn gắn `PARTIAL`
+  và không hiển thị search volume/doanh số giả.
+- "Nghiên cứu sâu" hiện là local-first synthesis với tối đa 1 generation call; chưa thực hiện multi-step
+  deep research có ngân sách riêng được phê duyệt.
+- Workflow chưa tự động save product/schedule content; các bước business là đề xuất và dùng hành động
+  có sẵn trong Products/Content để tránh thao tác trái phép.
+- Chưa đo được xuất browser companion trong cửa sổ WebView thật (chỉ có screenshot cửa sổ desktop).
+

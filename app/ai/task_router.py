@@ -13,6 +13,67 @@ from app.ai.manager import ai_task_key
 MAX_HISTORY_MESSAGES = 4          # recent turns only, never full history
 EST_CHARS_PER_TOKEN = 2.5         # conservative for Vietnamese/CJK text
 
+# Seven pre-built workflows. Local router only: NO AI call to plan a known
+# workflow. Each template is expanded into real service steps by the backend.
+WORKFLOW_TEMPLATES = {
+    "find_products": {
+        "name": "Tìm sản phẩm tiềm năng",
+        "match": ("tìm sản phẩm", "sản phẩm tiềm năng", "cơ hội sản phẩm", "tìm cơ hội"),
+        "steps": ("goal", "sources", "collect", "normalize", "score", "report", "actions"),
+    },
+    "product_review": {
+        "name": "Đánh giá sản phẩm toàn diện",
+        "match": ("đánh giá sản phẩm", "đánh giá toàn diện", "review sản phẩm", "phân tích sản phẩm"),
+        "steps": ("goal", "sources", "collect", "normalize", "score", "customer", "report", "actions"),
+    },
+    "niche_research": {
+        "name": "Nghiên cứu ngành hàng",
+        "match": ("ngành hàng", "thị trường", "xu hướng", "ngách"),
+        "steps": ("goal", "sources", "collect", "normalize", "market", "report", "actions"),
+    },
+    "customer_research": {
+        "name": "Nghiên cứu khách hàng",
+        "match": ("khách hàng", "review", "nỗi đau", "nhu cầu mua"),
+        "steps": ("goal", "sources", "collect", "normalize", "customer", "report", "actions"),
+    },
+    "competitor_compare": {
+        "name": "So sánh đối thủ",
+        "match": ("đối thủ", "so sánh đối thủ", "cạnh tranh"),
+        "steps": ("goal", "sources", "collect", "normalize", "competitor", "report", "actions"),
+    },
+    "content_campaign": {
+        "name": "Xây dựng chiến dịch nội dung",
+        "match": ("chiến dịch nội dung", "kế hoạch nội dung", "content plan", "ý tưởng nội dung"),
+        "steps": ("goal", "sources", "collect", "normalize", "customer", "content", "report", "actions"),
+    },
+    "performance_review": {
+        "name": "Đánh giá và tối ưu hiệu suất",
+        "match": ("hiệu suất", "tối ưu", "kpi", "roi", "doanh thu thực tế"),
+        "steps": ("goal", "sources", "collect", "normalize", "performance", "report", "actions"),
+    },
+}
+
+WORKFLOW_STEP_LABELS = {
+    "goal": "Xác định mục tiêu", "sources": "Chọn nguồn", "collect": "Thu thập dữ liệu",
+    "normalize": "Chuẩn hóa & chống trùng", "score": "Chấm điểm sản phẩm",
+    "market": "Phân tích thị trường local", "customer": "Phân tích khách hàng",
+    "competitor": "So sánh đối thủ", "content": "Đề xuất nội dung",
+    "performance": "Tính KPI verified", "report": "Tạo báo cáo", "actions": "Đề xuất hành động",
+    "ai": "Phân tích AI (tuỳ chọn)",
+}
+
+
+def match_workflow(goal: str) -> tuple[str, dict]:
+    """Deterministic intent → template. No LLM, no paid call."""
+    g = (goal or "").strip().lower()
+    best = ("find_products", WORKFLOW_TEMPLATES["find_products"])
+    score = 0
+    for key, tpl in WORKFLOW_TEMPLATES.items():
+        hits = sum(1 for k in tpl["match"] if k in g)
+        if hits > score:
+            best, score = (key, tpl), hits
+    return best[0], best[1]
+
 
 def estimate_tokens(text: str) -> int:
     return max(1, int(len(text or "") / EST_CHARS_PER_TOKEN) + 1)

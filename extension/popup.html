@@ -19,25 +19,32 @@
   .muted { color: #94a0b8; font-size: 11px; }
   .item { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid #26304a; }
   pre { white-space: pre-wrap; font-size: 11px; margin: 6px 0 0; }
+  .chat-line { border-bottom: 1px solid #26304a; padding: 4px 0; font-size: 11px; }
+  .chat-line.error { color: #ff9b9b; }
 </style>
 </head>
-<body>
+<body data-page="popup">
 <header><span>AFFtool Companion</span> · Capture nhanh</header>
 <main>
   <section>
     <h3>1. CAPTURE SẢN PHẨM</h3>
     <button id="btn-capture">Đọc trang hiện tại</button>
-    <form id="capture-data" onsubmit="return false"><div id="capture-box"></div></form>
+    <form id="capture-data"><div id="capture-box"></div></form>
     <div style="margin-top:8px"><button id="btn-save">Lưu vào ứng dụng</button></div>
     <div class="muted" id="capture-out" style="margin-top:6px"></div>
   </section>
 
   <section>
-    <h3>2. PHÂN TÍCH NHANH</h3>
-    <label>Product ID (trong ứng dụng)<input id="a-id" placeholder="để trống nếu phân tích chung"></label>
-    <label>Câu hỏi<textarea id="a-q" rows="2">Phân tích cơ hội sản phẩm này.</textarea></label>
-    <button id="btn-analyze">Phân tích AI</button>
-    <pre id="a-out" class="muted"></pre>
+    <h3>2. HỎI AI (AFFtool Core)</h3>
+    <label>Câu hỏi<textarea id="a-q" rows="3">Phân tích cơ hội sản phẩm này.</textarea></label>
+    <div style="display:flex; gap:6px; margin-top:6px">
+      <button id="btn-analyze">Gửi câu hỏi</button>
+      <button id="btn-analyze-stop" class="ghost">Dừng</button>
+    </div>
+    <div class="muted" id="chat-state" style="margin-top:6px">Sẵn sàng</div>
+    <div id="a-out" style="max-height:180px; overflow:auto"></div>
+    <div style="margin-top:6px"><button id="a-save" class="ghost">Lưu câu trả lời</button></div>
+    <div class="muted" id="a-save-out"></div>
   </section>
 
   <section>
@@ -48,12 +55,13 @@
   <section>
     <h3>4. KẾT NỐI LOCAL</h3>
     <div class="muted" id="s-status" style="margin-bottom:6px">○ Đang kiểm tra…</div>
-    <label>API Base<input id="s-api" value="http://127.0.0.1:5000"></label>
+    <label>API Base (tự dò nếu để trống)<input id="s-api" placeholder="http://127.0.0.1:5010"></label>
     <label>Pairing Token<input id="s-token" type="password"></label>
     <div style="margin-top:8px; display:flex; gap:6px">
       <button id="btn-save-settings">Lưu</button>
       <button id="btn-pair" class="ghost">Lấy token từ app</button>
     </div>
+    <label>Mã ghép nối 6 số<input id="s-pair-code" inputmode="numeric" maxlength="6"></label>
     <div class="muted" id="s-out" style="margin-top:6px"></div>
   </section>
 </main>

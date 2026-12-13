@@ -17,7 +17,7 @@ DIST = ROOT / "dist"
 # Only web-accessible runtime files. Tests, docs and manifests stay out of the zip
 # except manifest.json itself which Chrome requires.
 INCLUDE = ("manifest.json", "background.js", "common.js", "popup.html", "options.html",
-           "sidepanel.html", "PRIVACY.md", "README.md")
+           "sidepanel.html", "sidepanel.js", "PRIVACY.md", "README.md")
 
 
 def main() -> int:

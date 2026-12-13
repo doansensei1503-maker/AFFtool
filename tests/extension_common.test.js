@@ -8,12 +8,12 @@ const src = fs.readFileSync(path.join(__dirname, "..", "extension", "common.js")
 const sandbox = {
   document: { addEventListener() {}, querySelector() { return null; } },
   chrome: { runtime: { sendMessage() {} }, storage: { local: { get: async () => ({}), set: async () => {} } } },
-  URL,
+  URL, JSON, Promise, Math, Set, Number, String, Object, Array,
+  console, setTimeout, clearTimeout,
 };
 vm.createContext(sandbox);
-vm.runInContext(src + "\n;this.__parsePrice = parsePrice; this.__detectPlatform = detectPlatform;", sandbox);
-const parsePrice = sandbox.__parsePrice;
-const detectPlatform = sandbox.__detectPlatform;
+vm.runInContext(src, sandbox);
+const C = sandbox.__afftoolCommon;
 
 let failures = 0;
 function eq(actual, expected, label) {
@@ -21,24 +21,113 @@ function eq(actual, expected, label) {
   if (!ok) failures++;
   console.log(`${ok ? "ok  " : "FAIL"} ${label}: ${JSON.stringify(actual)} (expected ${JSON.stringify(expected)})`);
 }
+function check(cond, label) { if (!cond) failures++; console.log(`${cond ? "ok  " : "FAIL"} ${label}`); }
 
 // Vietnamese price formats - never a bare "strip all non-digits"
-eq(parsePrice("1.299.000₫"), 1299000, "dot thousands");
-eq(parsePrice("1,299,000"), 1299000, "comma thousands");
-eq(parsePrice("1.299.000 - 1.499.000"), 1299000, "range takes first group correctly");
-eq(parsePrice("129.9"), 129.9, "decimal dot");
-eq(parsePrice("129,9"), 129.9, "decimal comma");
-eq(parsePrice("99.000"), 99000, "three-digit group is thousands, not decimal");
-eq(parsePrice("₫ 250.000"), 250000, "currency prefix");
-eq(parsePrice(""), null, "empty -> null (unknown, not 0)");
-eq(parsePrice("abc"), null, "no digits -> null");
-eq(parsePrice("0"), null, "zero price -> null");
+eq(C.parsePrice("1.299.000₫"), 1299000, "dot thousands");
+eq(C.parsePrice("1,299,000"), 1299000, "comma thousands");
+eq(C.parsePrice("1.299.000 - 1.499.000"), 1299000, "range takes first group correctly");
+eq(C.parsePrice("129.9"), 129.9, "decimal dot");
+eq(C.parsePrice("129,9"), 129.9, "decimal comma");
+eq(C.parsePrice("99.000"), 99000, "three-digit group is thousands, not decimal");
+eq(C.parsePrice("₫ 250.000"), 250000, "currency prefix");
+eq(C.parsePrice(""), null, "empty -> null (unknown, not 0)");
+eq(C.parsePrice("abc"), null, "no digits -> null");
+eq(C.parsePrice("0"), null, "zero price -> null");
 
-eq(detectPlatform("https://www.tiktok.com/x"), "tiktok", "tiktok");
-eq(detectPlatform("https://shopee.vn/x"), "shopee", "shopee");
-eq(detectPlatform("https://www.lazada.vn/x"), "lazada", "lazada");
-eq(detectPlatform("https://example.com"), "other", "other");
-eq(detectPlatform("not a url"), "other", "invalid url");
+eq(C.detectPlatform("https://www.tiktok.com/x"), "tiktok", "tiktok");
+eq(C.detectPlatform("https://shopee.vn/x"), "shopee", "shopee");
+eq(C.detectPlatform("https://www.lazada.vn/x"), "lazada", "lazada");
+eq(C.detectPlatform("https://example.com"), "other", "other");
+eq(C.detectPlatform("not a url"), "other", "invalid url");
 
-if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
-console.log("all extension common tests passed");
+// ---- API base validation / discovery (loopback only) ----
+eq(C.normalizeApiBase("http://127.0.0.1:5010").base, "http://127.0.0.1:5010", "loopback base accepted");
+eq(C.normalizeApiBase("http://localhost:5000/").base, "http://localhost:5000", "localhost trailing slash normalised");
+eq(C.normalizeApiBase("https://evil.example.com").error, "host", "non-loopback host rejected");
+eq(C.normalizeApiBase("ftp://127.0.0.1:5000").error, "scheme", "non-http scheme rejected");
+eq(C.normalizeApiBase("http://127.0.0.1:5000/api").error, "path", "path rejected");
+eq(C.normalizeApiBase("http://user:pass@127.0.0.1:5000").error, "credentials", "credentials rejected");
+eq(C.normalizeApiBase("").error, "empty", "empty rejected");
+const disc = C.discoveryCandidateBases("http://127.0.0.1:5177");
+eq(disc[0], "http://127.0.0.1:5177", "preferred base first");
+check(disc.includes("http://127.0.0.1:5010") && disc.includes("http://127.0.0.1:5000") &&
+      disc.includes("http://127.0.0.1:5200"), "EXE + dev ports in discovery list");
+eq(new Set(disc).size, disc.length, "discovery list has no duplicates");
+
+eq(C.parseRating("4.8"), 4.8, "rating parsed");
+eq(C.parseRating("0"), null, "zero rating -> null");
+eq(C.parseRating("9"), null, "out-of-range rating -> null");
+
+// ---- structured comparison: real local arithmetic only ----
+const cmp = C.compareProducts([
+  { name: "A", platform: "shopee", price: 200000, commission_rate: 10, rating: 4.5, product_url: "https://a" },
+  { name: "B", platform: "tiktok", price: 150000, commission_rate: 20, rating: 4.8, product_url: "https://b" },
+  { name: "C", platform: "lazada", price: null, commission_rate: null, rating: null, product_url: "https://c" },
+]);
+eq(cmp.structured, 3, "all rows structured, not URL-only");
+eq(cmp.rows[0].commission_value, 20000, "commission value = price * rate / 100");
+eq(cmp.summary.min_price, 150000, "min price");
+eq(cmp.summary.max_price, 200000, "max price");
+eq(cmp.summary.price_spread, 50000, "price spread");
+eq(cmp.summary.cheapest_index, 1, "cheapest row index");
+eq(cmp.summary.priced, 2, "priced count (unknown stays unknown)");
+eq(cmp.rows[2].price, null, "missing price never invented");
+eq(cmp.rows[0].source, "Shopee", "source label from platform");
+
+// ---- chat payload ----
+const payload = C.buildChatPayload({ message: "hi", conversationId: 3, contexts: ["product", "evil"],
+  productId: 7, requestId: "req-1", taskId: "task-1" });
+eq(payload.conversation_id, 3, "payload conversation id");
+eq(JSON.stringify(payload.contexts), JSON.stringify(["product"]), "payload keeps permitted contexts only");
+eq(payload.request_id, "req-1", "payload request id");
+eq(payload.task_id, "task-1", "payload task id");
+check(C.makeRequestId(1, () => 0.5).startsWith("chat-1-"), "request id generated by extension");
+check(C.makeTaskId(1, () => 0.5).startsWith("task-1-"), "task id generated by extension");
+
+// ---- ChatSession: single-flight lock, stop lifecycle, no resend ----
+(async () => {
+  const calls = [];
+  let releaseChat;
+  const transport = (msg) => {
+    calls.push(msg);
+    if (msg.path === "/api/ai/conversations") return Promise.resolve({ ok: true, status: 201, data: { id: 11 } });
+    if (msg.path === "/api/ai/chat") return new Promise((res) => { releaseChat = () => res({ ok: true, status: 200, data: { text: "câu trả lời", model: "m", state: "COMPLETED" } }); });
+    if (msg.path.endsWith("/cancel")) return Promise.resolve({ ok: true, status: 200, data: { ok: true } });
+    if (msg.path.endsWith("/transport-cancelled")) return Promise.resolve({ ok: true, status: 200, data: { ok: true, risk_note: "Transport đã hủy; gateway có thể vẫn sinh token." } });
+    return Promise.resolve({ ok: false, status: 404, data: {} });
+  };
+  const states = [];
+  const storage = { get: async () => ({}), set: async () => {} };
+  const chat = new C.ChatSession({ send: transport, storage, onChange: (e) => states.push(e.state) });
+  const first = chat.sendMessage("xin chào");
+  const second = await chat.sendMessage("thứ hai");
+  check(second.locked === true, "second send is locked out (single-flight)");
+  await new Promise((r) => setTimeout(r, 0));
+  const chatCall = calls.find((c) => c.path === "/api/ai/chat");
+  check(!!chatCall, "chat endpoint called once");
+  check(chatCall.opts.headers["X-Request-ID"] === chatCall.opts.body.request_id, "X-Request-ID matches body request_id");
+  check(chatCall.opts.body.task_id && chatCall.opts.body.request_id, "task/request ids sent in body");
+  const stop = await chat.stop();
+  releaseChat();
+  await first;
+  check(stop.cancelled === true, "stop reports cancelled");
+  check(calls.some((c) => c.path === "/api/ai/tasks/task-1/cancel".replace("task-1", chatCall.opts.body.task_id)), "stop calls real cancel endpoint");
+  check(calls.some((c) => c.path.endsWith("/transport-cancelled")), "stop calls transport-cancelled endpoint");
+  check(!calls.some((c) => c.path === "/api/ai/chat" && calls.filter((x) => x.path === "/api/ai/chat").length > 1), "no automatic resend");
+  check(states.includes("UNKNOWN"), "stop ends in UNKNOWN (never claims gateway cancelled)");
+
+  // Conversation id is reused, not recreated.
+  const calls2 = [];
+  const chat2 = new C.ChatSession({ send: (m) => { calls2.push(m); return transport(m); }, storage,
+    onChange: () => {} });
+  chat2.conversationId = 11;
+  const p = chat2.sendMessage("lại");
+  await new Promise((r) => setTimeout(r, 0));
+  releaseChat();
+  await p;
+  check(!calls2.some((c) => c.path === "/api/ai/conversations"), "existing conversation id reused");
+
+  if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
+  console.log("all extension common tests passed");
+})();

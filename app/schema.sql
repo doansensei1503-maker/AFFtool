@@ -113,6 +113,44 @@ CREATE TABLE IF NOT EXISTS ai_task_runs (
 CREATE INDEX IF NOT EXISTS idx_ai_task_runs_request ON ai_task_runs(request_id);
 CREATE INDEX IF NOT EXISTS idx_ai_task_runs_state ON ai_task_runs(state);
 
+-- Persistent budget holds. A hold survives restart and is only released by
+-- an explicit, authoritative settlement. task_id/request_id keep each hold
+-- linked to the generation it protects.
+CREATE TABLE IF NOT EXISTS ai_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    task_id TEXT,
+    request_id TEXT,
+    estimated_cost REAL,          -- NULL = UNKNOWN, never treated as zero
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    uncertain INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reservations_task ON ai_reservations(task_id);
+CREATE INDEX IF NOT EXISTS idx_ai_reservations_request ON ai_reservations(request_id);
+CREATE INDEX IF NOT EXISTS idx_ai_reservations_active ON ai_reservations(settled_at);
+
+-- Full, non-truncated AI results saved by the user. localStorage is never a
+-- result store: this table is the canonical append-only result ledger.
+CREATE TABLE IF NOT EXISTS ai_saved_results (
+    result_id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    task_id TEXT,
+    request_id TEXT,
+    product_id TEXT,
+    research_id TEXT,
+    content_id TEXT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source TEXT,
+    data_version TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_saved_results_conversation ON ai_saved_results(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_ai_saved_results_product ON ai_saved_results(product_id);
+
 CREATE TABLE IF NOT EXISTS ai_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     day TEXT NOT NULL,

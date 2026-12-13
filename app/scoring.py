@@ -1,13 +1,12 @@
-"""Product Opportunity Score (0-100) - pure, testable functions.
+"""Product Opportunity Score (0-100) - pure, testable heuristic.
 
-Weights (initial, to be validated against real data):
-    profit potential ...... 25%
-    market demand ......... 20%
-    conversion potential .. 15%
-    content opportunity ... 15%
-    competition advantage . 10%
-    seller/product trust .. 10%
-    commission stability ... 5%
+Initial weights (adjustable per call via `weights=`; NOT a revenue forecast):
+    demand (market need) .... 25%
+    profit potential ....... 20%
+    quality (reviews/risk) . 20%
+    content opportunity .... 15%
+    competition advantage .. 10%
+    seller/product trust ... 10%
 
 Assumptions (explicit, not hidden):
 - return_risk is a 0..1 fraction of orders that come back. When it is missing
@@ -25,14 +24,15 @@ from __future__ import annotations
 import math
 
 WEIGHTS = {
-    "profit": 0.25,
-    "demand": 0.20,
-    "conversion": 0.15,
+    "demand": 0.25,
+    "profit": 0.20,
+    "quality": 0.20,
     "content": 0.15,
     "competition": 0.10,
     "trust": 0.10,
-    "stability": 0.05,
 }
+# Kept for older callers/tests that inspect the `conversion` diagnostic.
+LEGACY_COMPONENT_KEYS = ("conversion", "stability")
 
 REQUIRED = ("name",)
 
@@ -120,7 +120,31 @@ def demand_component(sales_volume, review_count, rating):
 DATA_STATUS_QUALITY = {"real": 1.0, "manual": 0.8, "mock": 0.25}
 
 
-def score_product(p: dict) -> dict:
+def quality_component(rating, return_risk) -> float | None:
+    """Observed product quality signals only: rating and verified return risk."""
+    signals = []
+    r = _num(rating)
+    if r is not None and 0 <= r <= 5:
+        signals.append(r / 5)
+    risk = _num(return_risk)
+    if risk is not None and 0 <= risk <= 1:
+        signals.append(1.0 - risk)
+    return sum(signals) / len(signals) if signals else None
+
+
+def resolve_weights(overrides: dict | None = None) -> dict:
+    """Return normalised weights; only known heuristic factors are accepted."""
+    raw = dict(WEIGHTS)
+    if overrides:
+        for k in WEIGHTS:
+            v = _num(overrides.get(k))
+            if v is not None and v > 0:
+                raw[k] = v
+    total = sum(raw.values())
+    return {k: round(v / total, 6) for k, v in raw.items()}
+
+
+def score_product(p: dict, weights: dict | None = None) -> dict:
     """Return {'score', 'confidence', 'completeness', 'reliability', 'components', 'assumptions'}."""
     assumptions: list[str] = []
     competition = _num(p.get("competition_level"))
@@ -129,21 +153,24 @@ def score_product(p: dict) -> dict:
         "profit": profit_component(p.get("price"), p.get("commission_rate"),
                                    p.get("commission_amount"), p.get("return_risk"), assumptions),
         "demand": demand_component(p.get("sales_volume"), p.get("review_count"), p.get("rating")),
-        "conversion": _norm01(p.get("purchase_intent")),
+        "quality": quality_component(p.get("rating"), p.get("return_risk")),
         "content": _norm01(p.get("content_opportunity")),
         # Lower competition = higher advantage.
         "competition": (1.0 - _clamp(competition)) if competition is not None else None,
         "trust": _norm01(p.get("seller_trust")),
+        # Diagnostics kept for older callers; not part of the 6-factor score.
+        "conversion": _norm01(p.get("purchase_intent")),
         "stability": _norm01(p.get("commission_stability")),
     }
+    active_weights = resolve_weights(weights)
 
-    available = {k: v for k, v in components.items() if v is not None}
+    available = {k: v for k, v in components.items() if v is not None and k in active_weights}
     if not available:
         return {"score": None, "confidence": 0.0, "completeness": 0.0, "reliability": 0.0,
                 "components": components, "assumptions": assumptions}
 
-    total_weight = sum(WEIGHTS[k] for k in available)
-    raw = sum(components[k] * WEIGHTS[k] for k in available) / total_weight
+    total_weight = sum(active_weights[k] for k in available)
+    raw = sum(components[k] * active_weights[k] for k in available) / total_weight
 
     # Two distinct quality factors.
     completeness = total_weight  # how much of the weight had data
@@ -161,6 +188,8 @@ def score_product(p: dict) -> dict:
         "reliability": round(_clamp(reliability), 3),
         "components": {k: (round(v, 3) if v is not None else None) for k, v in components.items()},
         "assumptions": assumptions,
+        "weights_used": active_weights,
+        "formula": "heuristic weighted sum; no revenue forecast",
     }
 
 

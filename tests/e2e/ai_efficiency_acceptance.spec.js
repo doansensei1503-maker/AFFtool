@@ -21,6 +21,10 @@ test('efficiency: no implicit AI calls when opening workspaces, chat panel or se
     await page.evaluate(x => window.go(x, true), v);
     await page.waitForTimeout(300);
   }
+  // Research renders the honest local aggregation report without any AI call.
+  await page.evaluate(() => window.go('research', true));
+  await expect(page.locator('#research-local-report')).toBeVisible({ timeout: 10000 });
+  await expect(page.locator('#research-local-report')).toContainText('PARTIAL');
   await page.click('#ai-companion-open');
   await expect(page.locator('#comp-input')).toBeVisible();
   await page.click('text=Mở toàn màn hình');
@@ -49,6 +53,12 @@ test('efficiency: one click, one task, one final response; Enter is locked while
   await page.click('#chat-send');
   await expect(page.locator('#chat-msgs .chat-msg.user')).toHaveCount(1);
   await expect(page.locator('#chat-meta')).toContainText('COMPLETED', { timeout: 10000 });
+  // Exactly ONE answer is rendered for one request (no duplicate bubble from a
+  // second DB re-render).
+  await expect(page.locator('#chat-msgs .chat-msg.assistant')).toHaveCount(1);
+  // Main area hides model/token/timing details; they live in the advanced details.
+  await expect(page.locator('#chat-meta')).not.toContainText('tokens');
+  await expect(page.locator('#chat-detail')).toContainText('tokens');
   // One final response: exactly one mocked completion and one completed state;
   // the offline mock has no conversation_id, so no DB row is persisted by design.
   expect(calls).toHaveLength(1);

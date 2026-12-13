@@ -1,30 +1,40 @@
 # CHROME EXTENSION E2E – HƯỚNG DẪN KIỂM THỬ
 
 ## Trạng thái
-**BLOCKED** – chưa kiểm thử trong Chrome thật trong phiên này.
-Không tuyên bố đã nghiệm thu. Chỉ backend/unit test đã chạy.
+**AUTOMATED E2E: PASS** – `tests/e2e/extension.spec.js` chạy extension unpacked thật
+trong Microsoft Edge (Chromium) qua Playwright, với AFFtool chạy ở `127.0.0.1:5177`.
+
+Những gì E2E đã kiểm chứng thật:
+- MV3 CSP: không có inline `<script>`, không có `on*=` trong `sidepanel.html`,
+  `popup.html`, `options.html`; manifest không thêm/nới `content_security_policy`;
+  không có CSP violation hay page error khi mở popup/options/sidepanel.
+- Pairing thật: `apiBase` lấy từ `chrome.storage.local` (không còn mặc định `:5000`).
+- Capture tab được phép → lưu sản phẩm thật qua `/api/extension/capture` → hiển thị ID thật.
+- So sánh nhiều tab: người dùng chọn tab, adapter từng tab, bảng cấu trúc + số học local.
+- Chat Core: single-flight, Stop gọi `/cancel` + `/transport-cancelled` thật, không gửi lại,
+  trạng thái UNKNOWN thay vì tuyên bố gateway đã hủy; lỗi hiển thị trong panel.
+- Layout side panel ở 320 / 360 / 400 / 480 px: không tràn ngang, tab bar vừa.
+- Dò API base: base sai `:9999` không được tin, extension tự tìm runtime thật `:5177`.
+
+Lệnh:
+```
+npx playwright test --project=extension
+```
+
+## Còn lại (kiểm thử tay, chưa tuyên bố đạt)
+Các bước dưới đây cần trang thật (TikTok Shop/Shopee/Lazada) và dữ liệu thật:
+1. Mở trang sản phẩm thật → side panel → *Đọc trang hiện tại* → kiểm tra tên/giá/ID.
+2. Trang chặn script → kỳ vọng thông báo quyền rõ ràng, không tự đọc.
+3. So sánh 2-3 tab sản phẩm thật → đối chiếu giá/hoa hồng/rating với trang.
+4. Chat với AI thật (không mock) → kiểm tra lưu kết quả trong tab AI của AFFtool.
+5. Tắt app → kỳ vọng trạng thái offline rõ ràng, không treo.
 
 ## Điều kiện
 - Chrome (hoặc Edge/Chromium) trên máy có AFFtool.
-- Chạy ứng dụng: `py run.py` → `http://127.0.0.1:5000`.
-
-## Các bước kiểm thử
-1. **Tải extension**: `chrome://extensions` → bật Developer mode → *Load unpacked* → chọn thư mục `extension/`.
-2. **Pairing**: mở app → tab "Cài đặt AI" → tạo token. Mở Options của extension → nhập API Base `http://127.0.0.1:5000` + token → Lưu.
-   - Kỳ vọng: "Đã kết nối" (không lỗi CORS/origin).
-3. **Capture sản phẩm**: mở một trang sản phẩm công khai (TikTok Shop/Shopee) → mở side panel → *Đọc trang hiện tại* → xem trước → xác nhận → **Lưu**.
-   - Kỳ vọng: sản phẩm xuất hiện trong tab "Sản phẩm" với `source = extension`.
-4. **Dedupe**: lưu lại cùng sản phẩm → kỳ vọng cập nhật (upsert) hoặc báo trùng, KHÔNG tạo bản ghi rác.
-5. **Watchlist**: bấm *Theo dõi* → xuất hiện trong tab Watchlist.
-6. **Capture review**: trên trang có review công khai → lưu review → kiểm tra tab "Reviews" (có nguồn + thời điểm).
-7. **Lỗi**: tắt app rồi bấm capture → kỳ vọng thông báo lỗi rõ ràng ("Không kết nối được tới AFFtool"), không treo.
-8. **Bảo mật**: kiểm tra không có cookie/token nền tảng nào bị đọc; extension chỉ gọi `127.0.0.1/localhost`.
-
-## Ghi nhận kết quả
-Với mỗi bước, ghi: ĐẠT / KHÔNG ĐẠT + ảnh chụp + lỗi console (nếu có).
-Chỉ khi đủ 8 bước ĐẠT mới chuyển trạng thái sang **ACCEPTED**.
+- Chạy ứng dụng: `py run.py` → `http://127.0.0.1:5000` (hoặc EXE ở `:5010`).
 
 ## Bảo mật đã đảm bảo trong thiết kế
-- Không lưu Gemini key trong extension.
+- Không lưu API key AI trong extension; chỉ pairing token ngắn hạn.
 - Không đọc cookie/mật khẩu/access token nền tảng.
 - Không vượt cơ chế chống bot; chỉ đọc dữ liệu công khai khi người dùng chủ động.
+- Proxy background chỉ cho phép endpoint loopback trong allowlist.

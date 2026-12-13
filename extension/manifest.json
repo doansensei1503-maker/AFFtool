@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "AFFtool Companion",
-  "version": "1.1.0",
-  "description": "Capture sản phẩm, phân tích có kiểm soát và kết nối an toàn với AFFtool chạy local.",
-  "permissions": ["sidePanel", "storage", "activeTab", "scripting"],
+  "version": "1.2.0",
+  "description": "Capture sản phẩm, so sánh tab và trò chuyện với AFFtool Core chạy local một cách an toàn.",
+  "permissions": ["sidePanel", "storage", "activeTab", "scripting", "tabs"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*"

@@ -9,11 +9,13 @@ const sandbox = {
   document: { addEventListener() {}, querySelector() { return null; } },
   chrome: { runtime: { sendMessage() {} }, storage: { local: { get: async () => ({}), set: async () => {} } },
             tabs: { query: async () => [] }, scripting: { executeScript: async () => [] } },
-  URL, JSON, Promise,
+  URL, JSON, Promise, Math, Set, Number, String, Object, Array,
+  console, setTimeout, clearTimeout,
 };
 vm.createContext(sandbox);
-vm.runInContext(src + "\n;this.__adapters = platformAdapters; this.__readJsonLd = readJsonLd;", sandbox);
-const A = sandbox.__adapters;
+vm.runInContext(src, sandbox);
+const C = sandbox.__afftoolCommon;
+const A = C.platformAdapters;
 
 let failures = 0;
 function eq(actual, expected, label) {
@@ -45,8 +47,10 @@ function fakeDoc({ metaSel = {}, ld = null } = {}) {
   };
 }
 const ldDoc = fakeDoc({ ld: { "@type": "Product", sku: "SKU-1", offers: { price: "1299000" } } });
-eq(sandbox.__readJsonLd(ldDoc).sku, "SKU-1", "JSON-LD product parsed");
+eq(C.readJsonLd(ldDoc).sku, "SKU-1", "JSON-LD product parsed");
+eq(C.readJsonLd(null), null, "null doc never throws");
 eq(A.lazada.price(ldDoc), "1299000", "lazada price from JSON-LD");
+eq(A.other.seller(null), "", "missing doc -> empty, no throw");
 
 if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
 console.log("all extension adapter tests passed");

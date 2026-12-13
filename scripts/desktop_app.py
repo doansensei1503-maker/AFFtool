@@ -29,10 +29,14 @@ else:
     ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("AFFTOOL_PORT", "5010"))  # desktop uses its own port
+# Packaged desktop runtime is always 5010 so the paired extension can rely on
+# one documented origin. AFFTOOL_PORT remains a developer-only override when
+# running from source; it is ignored by the frozen EXE.
+PORT = 5010 if getattr(sys, "frozen", False) else int(os.environ.get("AFFTOOL_PORT", "5010"))
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "AFFtool"
 GEOM = DATA_DIR / "window.json"
 HEALTH = f"http://{HOST}:{PORT}/api/health"
+APP_URL = f"http://{HOST}:{PORT}/"
 MUTEX_NAME = "Local\\AFFtool_Desktop_SingleInstance"
 
 
@@ -142,7 +146,7 @@ def main() -> int:
             return files[0] if files else ""
 
     owner["w"] = webview.create_window(
-        f"AFFtool · Affiliate Intelligence {__version__}", HEALTH,
+        f"AFFtool · Affiliate Intelligence {__version__}", APP_URL,
         width=int(g["width"]), height=int(g["height"]),
         min_size=(1024, 640), confirm_close=True, js_api=Api(),
     )

@@ -52,6 +52,10 @@ test("full business flow: product -> campaign -> content -> commission -> financ
   // UI: product visible; finance renders real numbers.
   await gotoView(page, "products");
   await expect(page.locator("#view")).toContainText("Nồi chiên E2E");
+  // Product Analyze carries the Product ID into the Companion context.
+  await page.locator("tr", { hasText: "Nồi chiên E2E" }).locator("button:has-text('Phân tích')").click();
+  await expect(page.locator("#ai-companion")).toBeVisible();
+  await expect(page.locator("#comp-context")).toContainText(`Sản phẩm #${p.id}`);
 
   await gotoView(page, "operations");
   await page.selectOption("#fin-prod", String(p.id));
@@ -105,6 +109,14 @@ test("content studio: checklist toggles and assets persist", async ({ page, requ
   await page.fill("#st-asset-label", "Hook ref E2E");
   await page.click("text=+ Asset");
   await expect(page.locator("#st-assets")).toContainText("Hook ref E2E", { timeout: 20000 });
+});
+
+test("product Create Content prefills Content Studio with the product", async ({ page, request }) => {
+  const p = await seedProduct(request, "P-Prefill");
+  await gotoView(page, "products");
+  await page.locator("tr", { hasText: "P-Prefill" }).locator("button:has-text('Tạo nội dung')").click();
+  await expect(page.locator("#st-prod")).toHaveValue(String(p.id), { timeout: 20000 });
+  await expect(page.locator("#st-title")).toHaveValue(/P-Prefill/);
 });
 
 test("operator decisions: done-without-measurement is flagged", async ({ page, request }) => {

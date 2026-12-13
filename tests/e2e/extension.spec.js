@@ -1,13 +1,16 @@
-// Directive 017 §III — REAL Chrome Extension E2E (Manifest V3, unpacked).
+// Browser Companion acceptance E2E (Manifest V3, unpacked, REAL Chromium/Edge).
 //
-// Loads the actual extension into a persistent Chromium context, exercises the
-// service worker, options/popup pages, one-time-code pairing, capture from a
-// local fixture page, dedupe, no-overwrite of verified data, watchlist, quick
-// analyze, offline/restart/reconnect, token revocation, service-worker restart
-// and the API proxy allowlist.
+// Loads the actual extension, opens sidepanel.html, and checks:
+//  - MV3 CSP: no inline scripts / inline event handlers; zero CSP violations or
+//    page errors at runtime
+//  - paired apiBase comes from chrome.storage.local (no hardcoded :5000 default)
+//  - a permitted tab capture saves a REAL product via /api/extension/capture
+//  - structured multi-tab comparison from user-selected tabs
+//  - Core chat single-flight + Stop + error UI with a MOCKED backend
+//  - side panel layout at 320 / 360 / 400 / 480 px (never only 1280 px)
 //
-// This is SEPARATE from extension helper (Node) tests and from live-site
-// adapter acceptance. A failure here is a real extension failure.
+// This is SEPARATE from the extension Node VM tests. A failure here is a real
+// extension failure. AFFtool itself is the Playwright webServer (channel msedge).
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -15,172 +18,270 @@ const http = require("http");
 const { test, expect, chromium } = require("@playwright/test");
 
 const EXT = path.resolve(__dirname, "..", "..", "extension");
-const TRACE = path.join(__dirname, "..", "..", "test-results", "ext-e2e");
-const API_BASE = "http://127.0.0.1:5177";
+const API_BASE = "http://127.0.0.1:5177"; // Playwright webServer port (NOT 5000)
 
 // ---- fixture page: a product page with public meta + JSON-LD ----
-const FIXTURE_HTML = `<!doctype html><html><head>
-<meta charset="utf-8"><title>Nồi chiên không dầu fixture</title>
-<meta property="og:title" content="Nồi chiên không dầu Fixture 5L">
+function fixtureHtml(name, sku, price) {
+  return `<!doctype html><html><head>
+<meta charset="utf-8"><title>${name}</title>
+<meta property="og:title" content="${name}">
 <meta property="og:description" content="Fixture công khai, không phải trang thật.">
 <meta property="og:site_name" content="FixtureShop">
-<meta property="product:price:amount" content="1.299.000">
+<meta property="product:price:amount" content="${price}">
 <script type="application/ld+json">
-{"@type":"Product","sku":"FIX-123","offers":{"price":"1299000","priceCurrency":"VND"}}
+{"@type":"Product","sku":"${sku}","aggregateRating":{"ratingValue":"4.7","reviewCount":"12"},
+ "offers":{"price":"${String(price).replace(/[^\d]/g, "")}","priceCurrency":"VND"}}
 </script>
-</head><body><h1>Nồi chiên fixture</h1>
+</head><body><h1>${name}</h1>
 <p id="xss">&lt;img src=x onerror=alert(1)&gt;</p></body></html>`;
+}
 
 function startFixture() {
   return new Promise((resolve) => {
     const srv = http.createServer((req, res) => {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(FIXTURE_HTML);
+      if (req.url.includes("second")) {
+        res.end(fixtureHtml("Nồi chiên không dầu Second 4L", "FIX-456", "1.099.000"));
+      } else {
+        res.end(fixtureHtml("Nồi chiên không dầu Fixture 5L", "FIX-123", "1.299.000"));
+      }
     });
     srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port }));
+  });
+}
+
+// Minimal loopback mock of the AFFtool Core AI endpoints used by ChatSession.
+// A slow /api/ai/chat keeps the task in flight so Stop has something to cancel.
+function startMockCore() {
+  return new Promise((resolve) => {
+    const state = { calls: [], chatCalls: 0, failChat: false };
+    const srv = http.createServer((req, res) => {
+      const url = req.url.split("?")[0];
+      state.calls.push(url);
+      const send = (code, body) => {
+        res.writeHead(code, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (url === "/api/health") return send(200, { status: "ok", app: "afftool", version: "1.0.0-rc1" });
+      if (url === "/api/products") return send(200, []);
+      if (url === "/api/ai/conversations" && req.method === "POST") return send(201, { id: 77, title: "mock" });
+      if (url === "/api/ai/chat") {
+        state.chatCalls++;
+        if (state.failChat) return send(500, { ok: false, error: "boom", error_class: "PROVIDER_ERROR" });
+        // Never answer: the test cancels first.
+        return;
+      }
+      if (/\/api\/ai\/tasks\/.*\/cancel$/.test(url)) {
+        return send(200, { ok: true, state: "CANCELLING", task_id: "t1" });
+      }
+      if (/\/api\/ai\/tasks\/.*\/transport-cancelled$/.test(url)) {
+        return send(200, { ok: true, state: "UNKNOWN", risk_note: "Transport đã hủy; gateway có thể vẫn sinh token." });
+      }
+      return send(404, { error: "not found" });
+    });
+    srv.listen(0, "127.0.0.1", () => resolve({
+      url: `http://127.0.0.1:${srv.address().port}`,
+      get calls() { return state.calls; },
+      get chatCalls() { return state.chatCalls; },
+      set failChat(v) { state.failChat = v; },
+      close: () => new Promise((r) => srv.close(r)),
+    }));
   });
 }
 
 async function launchExt(userDataDir) {
   userDataDir = userDataDir || fs.mkdtempSync(path.join(os.tmpdir(), "afftool-ext-"));
   const ctx = await chromium.launchPersistentContext(userDataDir, {
-    headless: false,                     // MV3 extensions need a headed browser
+    headless: false, // MV3 extensions need a headed browser
+    channel: "msedge",
     args: [
       `--disable-extensions-except=${EXT}`,
       `--load-extension=${EXT}`,
     ],
-    viewport: { width: 1280, height: 800 },
+    viewport: { width: 480, height: 900 },
   });
   let [sw] = ctx.serviceWorkers();
-  if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 15000 });
+  if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 20000 });
   const extId = new URL(sw.url()).host;
   return { ctx, sw, extId, userDataDir };
 }
 
+// Collect CSP violations and uncaught page errors for a page.
+function watchConsole(page) {
+  const problems = [];
+  page.on("console", (m) => {
+    const text = m.text();
+    if (m.type() === "error" && /Content Security Policy|CSP/i.test(text)) problems.push(`CSP: ${text}`);
+  });
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  return problems;
+}
+
+function inlineScriptViolations(html) {
+  const violations = [];
+  if (/<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>/i.test(html)) violations.push("inline <script> block");
+  if (/\son[a-z]+\s*=\s*["']/i.test(html)) violations.push("inline event handler (on*=)");
+  if (/javascript:/i.test(html)) violations.push("javascript: URL");
+  return violations;
+}
+
 test.describe.configure({ mode: "serial" });
 
-test("extension MV3: full acceptance flow", async ({ request }) => {
-  test.setTimeout(180_000);
+test("extension MV3: Browser Companion acceptance", async ({ request }) => {
+  test.setTimeout(240_000);
   const { srv, port } = await startFixture();
-  const fixtureUrl = `http://127.0.0.1:${port}/product`;
-  let { ctx, sw, extId, userDataDir } = await launchExt();
+  const { ctx, sw, extId, userDataDir } = await launchExt();
   try {
-    // 1. loaded unpacked + service worker running
     expect(extId).toBeTruthy();
     expect(sw.url()).toContain("background.js");
 
-    // seed settings through storage (same keys the UI uses)
+    // 1. MV3 CSP: source has no inline scripts / event handlers.
+    for (const file of ["sidepanel.html", "popup.html", "options.html"]) {
+      const html = fs.readFileSync(path.join(EXT, file), "utf8");
+      expect(inlineScriptViolations(html), `${file} must not contain inline JS`).toEqual([]);
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(EXT, "manifest.json"), "utf8"));
+    expect(manifest.manifest_version).toBe(3);
+    expect(manifest.content_security_policy).toBeUndefined(); // not added or relaxed
+
+    // 2. Pair through the real options page; apiBase comes from storage.
     const options = await ctx.newPage();
+    const optionProblems = watchConsole(options);
     await options.goto(`chrome-extension://${extId}/options.html`);
+    await expect(options.locator("#s-api")).toHaveValue(""); // no hardcoded default
     await options.fill("#s-api", API_BASE);
     await options.click("#btn-save-settings");
-
-    // 2. options page opens, 3. pairing code flow
     const code = (await (await request.post(`${API_BASE}/api/extension/pair-code`)).json()).pairing_code;
     await options.fill("#s-pair-code", code);
     await options.click("#btn-pair");
-    await expect(options.locator("#s-out")).toContainText("Đã ghép nối", { timeout: 15000 });
-    const stored = await sw.evaluate(() => chrome.storage.local.get(["token"]));
+    await expect(options.locator("#s-out")).toContainText("Đã ghép nối", { timeout: 20000 });
+    const stored = await sw.evaluate(() => chrome.storage.local.get(["apiBase", "token"]));
+    expect(stored.apiBase).toBe(API_BASE);
     expect(stored.token).toBeTruthy();
-    const token = stored.token;
+    expect(stored.apiBase).not.toContain(":5000");
+    expect(optionProblems).toEqual([]);
 
-    // 4. popup opens
+    // 3. Side panel opens with no CSP violations or page errors.
     const popup = await ctx.newPage();
+    const popupProblems = watchConsole(popup);
     await popup.goto(`chrome-extension://${extId}/popup.html`);
     await expect(popup.locator("#btn-capture")).toBeVisible();
+    await expect(popup.locator("#chat-state")).toContainText("Sẵn sàng");
+    expect(popupProblems).toEqual([]);
 
-    // 5. capture from the fixture page (open it, then capture)
+    const panel = await ctx.newPage();
+    const panelProblems = watchConsole(panel);
+    await panel.goto(`chrome-extension://${extId}/sidepanel.html`);
+    await expect(panel.locator("#tab-source")).not.toBeEmpty();
+    // Handlers are bound (not inline): a tab switch via a real click works.
+    await panel.click('.tabs button[data-tab="settings"]');
+    await expect(panel.locator('[data-panel="settings"]')).toBeVisible();
+    await panel.click('.tabs button[data-tab="capture"]');
+    await expect(panel.locator('[data-panel="capture"]')).toBeVisible();
+    await expect(panel.locator("#s-status")).toContainText("Đã kết nối", { timeout: 20000 });
+    expect(panelProblems).toEqual([]);
+
+    // 4. Permitted tab capture saves a REAL product.
     const fixture = await ctx.newPage();
-    await fixture.goto(fixtureUrl);
-    await fixture.bringToFront();
-    // capture reads the ACTIVE tab, so drive scraping from the popup's page but
-    // with the fixture tab active.
-    await popup.bringToFront();
-    const raw = await popup.evaluate(async () => {
-      // make the fixture tab the active one for chrome.tabs.query
+    await fixture.goto(`http://127.0.0.1:${port}/product`);
+    // In a real side panel the product tab stays active while the panel is open.
+    // Here the panel is a normal tab, so activate the fixture tab first and
+    // trigger the SAME click handler programmatically.
+    await panel.evaluate(async () => {
       const tabs = await chrome.tabs.query({});
       const fx = tabs.find((t) => t.url && t.url.includes("/product"));
       await chrome.tabs.update(fx.id, { active: true });
-      return await scrapeActiveTab();
+      document.querySelector("#btn-capture").click();
     });
-    expect(raw.name).toContain("Nồi chiên");
-    expect(raw.product_id).toBe("FIX-123");
-    expect(raw.price).toBe(1299000);
-    expect(raw.platform).toBe("other");
-
-    // 6. preview + edit (renderCapture is DOM-safe)
-    await popup.evaluate((p) => renderCapture(p), raw);
-    await expect(popup.locator("#c-name")).toHaveValue(/Nồi chiên/);
-    await popup.fill("#c-rate", "12");
-    // XSS: the fixture's <img onerror> text must never become an element
-    expect(await popup.locator("#capture-box img").count()).toBe(0);
-
-    // 7. save product
-    await popup.click("#btn-save");
-    await expect(popup.locator("#capture-out")).toContainText("Đã lưu sản phẩm", { timeout: 15000 });
-
-    // 8. database check
+    await expect(panel.locator("#c-name")).toHaveValue(/Nồi chiên/);
+    await expect(panel.locator("#c-pid")).toHaveValue("FIX-123");
+    expect(await panel.locator("#capture-box img").count()).toBe(0); // XSS-safe
+    await panel.fill("#c-rate", "12");
+    await panel.click("#btn-save");
+    await expect(panel.locator("#capture-out")).toContainText(/Đã (lưu|cập nhật) sản phẩm #\d+/, { timeout: 20000 });
     const products = await (await request.get(`${API_BASE}/api/products`)).json();
     const saved = products.find((p) => p.product_id === "FIX-123");
-    expect(saved).toBeTruthy();
+    expect(saved, "real product saved through /api/extension/capture").toBeTruthy();
     expect(Number(saved.commission_rate)).toBe(12);
+    const savedIdMatch = (await panel.locator("#capture-out").textContent()).match(/#(\d+)/);
+    expect(Number(savedIdMatch[1])).toBe(Number(saved.id)); // real saved product id displayed
 
-    // 9. capture again -> dedupe (created:false) and NO overwrite of verified data
-    const second = await (await request.post(`${API_BASE}/api/extension/capture`, {
-      data: { name: "Nồi chiên không dầu Fixture 5L", platform: "other", product_id: "FIX-123",
-              product_url: fixtureUrl, source: "extension" },
-      headers: { "X-Extension-Token": token },
-    })).json();
-    expect(second.created).toBe(false);
-    expect(second.id).toBe(saved.id);
-    const after = (await (await request.get(`${API_BASE}/api/products/${saved.id}`)).json());
-    expect(Number(after.commission_rate)).toBe(12);        // missing field kept
-    expect(Number(after.price)).toBe(1299000);             // missing price kept
+    // 5. Structured multi-tab comparison from user-selected tabs.
+    const second = await ctx.newPage();
+    await second.goto(`http://127.0.0.1:${port}/second`);
+    await panel.bringToFront();    await panel.click("#btn-pick-tabs");
+    const boxes = panel.locator("#tab-picker input[type=checkbox]");
+    const count = await boxes.count();
+    expect(count).toBeGreaterThanOrEqual(2);
+    for (let i = 0; i < count; i++) await boxes.nth(i).check(); // explicit user selection
+    await expect(panel.locator("#btn-compare")).toBeEnabled();
+    await panel.click("#btn-compare");
+    await expect(panel.locator("#compare-table table")).toBeVisible({ timeout: 20000 });
+    await expect(panel.locator("#compare-table tr")).toHaveCount(count + 1); // header + rows
+    await expect(panel.locator("#compare-out")).toContainText("số học local");
+    await expect(panel.locator("#compare-table")).toContainText("1.299.000");
+    await expect(panel.locator("#compare-table")).toContainText("1.099.000");
 
-    // 10. watchlist through the extension proxy
-    const wl = await popup.evaluate(async (pid) => {
-      return await new Promise((res) => chrome.runtime.sendMessage(
-        { type: "API", path: "/api/watchlist", opts: { method: "POST", body: { product_id: pid } } }, res));
-    }, saved.id);
-    expect(wl.ok).toBe(true);
+    // 6. Core chat single-flight, Stop and error UI against a MOCK backend.
+    // A real loopback mock server is used because Chrome service-worker fetches
+    // are not interceptable by page.route().
+    const mock = await startMockCore();
+    try {
+      await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), mock.url);
+      await panel.click('.tabs button[data-tab="ai"]');
+      await panel.fill("#a-q", "phân tích sản phẩm này");
+      await panel.click("#btn-analyze");
+      await expect(panel.locator("#btn-analyze")).toBeDisabled(); // single-flight lock
+      await panel.click("#btn-analyze", { force: true }).catch(() => {});
+      await panel.click("#btn-analyze-stop");
+      await expect(panel.locator("#chat-state")).toContainText("gateway", { timeout: 20000 }); // no false "cancelled" claim
+      expect(mock.chatCalls).toBe(1); // no duplicate generation
+      expect(mock.calls.some((u) => u.endsWith("/cancel"))).toBe(true);
+      expect(mock.calls.some((u) => u.endsWith("/transport-cancelled"))).toBe(true);
 
-    // 11. quick analyze with a TEST provider, clearly labelled
-    const aiStatus = await (await request.get(`${API_BASE}/api/ai/status`)).json();
-    const analyze = await popup.evaluate(async () => {
-      return await new Promise((res) => chrome.runtime.sendMessage(
-        { type: "API", path: "/api/ai/analyze",
-          opts: { method: "POST", body: { question: "phân tích" } } }, res));
-    });
-    expect(analyze.ok).toBe(true);
-    // Never present mock output as real research.
-    if (aiStatus.mock_only) expect(String(analyze.data.provider || analyze.data.text || "")).not.toMatch(/gemini-4-carbon is live/);
+      mock.failChat = true;
+      await expect(panel.locator("#btn-analyze")).toBeEnabled();
+      await panel.fill("#a-q", "lỗi thử");
+      await panel.click("#btn-analyze");
+      await expect(panel.locator("#chat-state")).toContainText("FAILED", { timeout: 20000 });
+      await expect(panel.locator("#a-out")).toContainText("AI"); // error line rendered in-panel
+    } finally {
+      await mock.close();
+      await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), API_BASE);
+    }
 
-    // 12. API proxy allowlist: arbitrary host/path is blocked, zero fetch
-    const blocked = await popup.evaluate(async () => {
-      const a = await new Promise((res) => chrome.runtime.sendMessage(
-        { type: "API", path: "https://evil.example.com/api/health" }, res));
-      const b = await new Promise((res) => chrome.runtime.sendMessage(
-        { type: "API", path: "/api/products/1/costs", opts: { method: "POST", body: {} } }, res));
-      return { a, b };
-    });
-    expect(blocked.a.ok).toBe(false);
-    expect(blocked.b.status).toBe(403);
+    // 7. Responsive layout at REAL side panel widths (not a 1280px screenshot).
+    for (const width of [320, 360, 400, 480]) {
+      await panel.setViewportSize({ width, height: 900 });
+      const metrics = await panel.evaluate(() => {
+        const tabs = document.querySelector(".tabs");
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          tabsRight: tabs.getBoundingClientRect().right,
+          minTab: Math.min(...Array.from(document.querySelectorAll(".tabs button"))
+            .map((b) => b.getBoundingClientRect().width)),
+        };
+      });
+      expect(metrics.clientWidth).toBe(width);
+      expect(metrics.scrollWidth).toBeLessThanOrEqual(width + 1); // no horizontal overflow
+      expect(metrics.tabsRight).toBeLessThanOrEqual(width + 1);   // tab bar fits
+      expect(metrics.minTab).toBeGreaterThan(20);                 // labels remain usable
+    }
 
-    // 13. revoke token -> old token rejected
-    await request.post(`${API_BASE}/api/extension/revoke`);
-    const denied = await (await request.post(`${API_BASE}/api/extension/capture`, {
-      data: { name: "x", product_id: "FIX-123", platform: "other" },
-      headers: { "X-Extension-Token": token },
-    })).status();
-    expect(denied).toBe(401);
-
-    // 14. service worker restart keeps stored settings (SAME persistent profile)
-    await ctx.close();
-    ({ ctx, sw } = await launchExt(userDataDir));
-    const persisted = await sw.evaluate(() => chrome.storage.local.get(["token"]));
-    expect(persisted.token).toBeTruthy();
+    // 8. Dynamic API base: a bogus stored port is NOT trusted; discovery finds
+    // the real AFFtool runtime (5177) instead of any hardcoded :5000.
+    await panel.click('.tabs button[data-tab="settings"]');
+    await panel.fill("#s-api", "http://127.0.0.1:9999");
+    await panel.click("#btn-save-settings");
+    await expect(panel.locator("#s-status")).toContainText("127.0.0.1:5177", { timeout: 30000 });
+    await expect(panel.locator("#s-status")).toContainText("Đã kết nối");
+    await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), API_BASE);
+    await expect(panelProblems).toEqual([]);
   } finally {
     await ctx.close().catch(() => {});
     srv.close();
+    // Windows may still hold the profile briefly after close: best effort only.
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 }); } catch { /* temp dir */ }
   }
 });

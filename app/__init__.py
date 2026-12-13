@@ -93,6 +93,17 @@ def create_app(config: dict | None = None) -> Flask:
     app.config["EXTENSION_TOKEN"] = config.get("EXTENSION_TOKEN") or os.environ.get("EXTENSION_TOKEN", "")
     db.init_db(db_path)
 
+    # Startup recovery: any task left in a HELD state when the process died is
+    # UNKNOWN, not still running. Its slot is freed, its reservation is kept
+    # and marked uncertain for explicit reconciliation. No retry, no false claim
+    # that the gateway stopped.
+    from app.ai import task_lifecycle as _life_startup
+    _boot = db.connect(db_path)
+    try:
+        _recovered_tasks = _life_startup.recover_startup(_boot)
+    finally:
+        _boot.close()
+
     def conn():
         # Request-scoped connection when inside an app context; a plain
         # connection otherwise (startup/config helpers, background usage store).
@@ -160,6 +171,11 @@ def create_app(config: dict | None = None) -> Flask:
         rebuild_ai()
     else:
         app.config["AI_MANAGER"] = config["AI_MANAGER"]
+    if _recovered_tasks:
+        try:
+            app.config["AI_MANAGER"].mark_task_reservations_uncertain(_recovered_tasks)
+        except Exception:  # noqa: BLE001 - recovered task state is already authoritative
+            pass
 
     from app.ai.actions import ToolRegistry
     reg = ToolRegistry()
@@ -533,13 +549,22 @@ def create_app(config: dict | None = None) -> Flask:
         max_tokens = min(int(data.get("max_tokens") or s["max_tokens"]), 800)
         life.transition(conn(), tid, "QUEUED")
         life.transition(conn(), tid, "CONNECTING")
+        reservation_id = "res-" + ai_task_key(f"{tid}|{req_id}")
+        life.bind_reservation(conn(), tid, reservation_id)
         # Only mark generation once we are about to call the single gateway.
         if manager.will_generate(prompt, max_tokens, "genzshop"):
             life.mark_generation(conn(), tid)
         life.transition(conn(), tid, "GENERATING")
-        result = manager.complete(prompt, prefer="genzshop", max_tokens=max_tokens,
-                                  allow_fallback=False, max_input_tokens=3000,
-                                  meta=dict(module="ai_analyze", task_id=tid, request_id=req_id))
+        try:
+            result = manager.complete(prompt, prefer="genzshop", max_tokens=max_tokens,
+                                      allow_fallback=False, max_input_tokens=3000,
+                                      meta=dict(module="ai_analyze", task_id=tid, request_id=req_id,
+                                                reservation_id=reservation_id))
+        except Exception as exc:  # noqa: BLE001 - gateway outcome unknown
+            out = {"ok": False, "error": str(exc)[:200], "error_class": "NETWORK_ERROR",
+                   "state": "UNKNOWN", "task_id": tid, "request_id": req_id}
+            life.reconcile_unknown(conn(), tid, error_class="NETWORK_ERROR", error=out["error"])
+            return jsonify(out), 400
         payload = {"ok": result.ok, "text": result.text, "provider": result.provider,
                    "model": result.model, "cached": result.cached, "mock": result.mock,
                    "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
@@ -548,8 +573,15 @@ def create_app(config: dict | None = None) -> Flask:
         if not result.ok:
             payload["error"] = result.error
             payload["error_class"] = life.ERROR_MAP.get(result.error_class, "PROVIDER_ERROR")
-            life.finish(conn(), tid, result=payload, error_class=payload["error_class"],
-                        error=result.error, state="FAILED")
+            if payload["error_class"] in ("TIMEOUT", "NETWORK_ERROR"):
+                payload["state"] = "UNKNOWN"
+                payload["risk_note"] = "Gateway outcome unknown; token có thể đã phát sinh. Không tự retry."
+                life.reconcile_unknown(conn(), tid, error_class=payload["error_class"],
+                                       error=result.error or payload["error_class"])
+            else:
+                life.finish(conn(), tid, result=payload, error_class=payload["error_class"],
+                            error=result.error, state="FAILED")
+            return jsonify(payload), 400
         else:
             try:
                 conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
@@ -726,6 +758,9 @@ def create_app(config: dict | None = None) -> Flask:
         if not message or len(message) > 4000:
             return jsonify(ok=False, error="Tin nhắn không hợp lệ"), 400
         cid = data.get("conversation_id")
+        request_mode = str(data.get("mode") or "chat")
+        if request_mode not in ("chat", "deep_research"):
+            request_mode = "chat"
         contexts = data.get("contexts") or []
         if not isinstance(contexts, list):
             contexts = []
@@ -738,7 +773,7 @@ def create_app(config: dict | None = None) -> Flask:
         from app.ai.manager import ai_task_key
         fp = life.fingerprint_payload(
             message=message, cid=str(cid or ""), contexts=sorted(contexts),
-            product_id=str(product_id or ""), mode=str(ai_settings().get("ai_mode", "ECO")),
+            product_id=str(product_id or ""), request_mode=request_mode,
             max_tokens=str(data.get("max_tokens") or ""))
         task_id = str(data.get("task_id") or "")
         req_id = str(data.get("request_id") or request.headers.get("X-Request-ID") or
@@ -786,6 +821,37 @@ def create_app(config: dict | None = None) -> Flask:
         for ctx in ("customer", "campaign", "content", "performance", "experiment"):
             if ctx in contexts:
                 parts.append(f"[Ngữ cảnh {ctx}: người dùng đã chọn nhưng chưa có bộ lọc dữ liệu cụ thể — không suy diện.]")
+        research_version = ""
+        if request_mode == "deep_research":
+            # Local-first deep research: compact evidence from REAL saved sources.
+            # No market-size/search-volume invention; missing sources stay explicit.
+            from app.ai.manager import ai_task_key as _key
+            if product_id:
+                rp = db.query(conn(), "SELECT id,name,platform,price,commission_rate,rating,review_count,"
+                                      "collected_at,last_updated FROM products WHERE id=? LIMIT 1", (product_id,))
+            else:
+                rp = db.query(conn(), "SELECT id,name,platform,price,commission_rate,rating,review_count,"
+                                      "collected_at,last_updated FROM products ORDER BY last_updated DESC LIMIT 10")
+            rc = db.query(conn(), "SELECT COUNT(*) AS n,MAX(collected_at) AS ts FROM reviews")[0]
+            hc = db.query(conn(), "SELECT COUNT(*) AS n,MAX(recorded_at) AS ts FROM product_history")[0]
+            ac = db.query(conn(), "SELECT kind,data_status,created_at FROM ai_analyses "
+                                  "ORDER BY created_at DESC LIMIT 8")
+            research_version = _key(json.dumps({
+                "products": [r["id"] for r in rp], "reviews": rc["n"],
+                "history": hc["n"], "analyses": [a["created_at"] for a in ac]}, default=str))
+            parts.append("CHẾ ĐỘ NGHIÊN CỨU SÂU (local-first): chỉ dùng dữ liệu AFFtool đã lưu/capture/import; "
+                         "không suy ra quy mô thị trường, search volume hay conversion khi không có nguồn.")
+            parts.append("Nguồn: " + json.dumps({
+                "products": [{"id": r["id"], "name": str(r["name"])[:80], "platform": r["platform"],
+                              "price": r["price"], "commission_rate": r["commission_rate"],
+                              "rating": r["rating"], "review_count": r["review_count"],
+                              "updated": r["last_updated"] or r["collected_at"]} for r in rp],
+                "reviews": {"count": rc["n"], "latest": rc["ts"]},
+                "product_history": {"count": hc["n"], "latest": hc["ts"]},
+                "saved_analyses": [{"kind": a["kind"], "status": a["data_status"],
+                                    "at": a["created_at"]} for a in ac]}, ensure_ascii=False))
+            parts.append(f"DATA_VERSION={research_version}; sample_size={len(rp)}; coverage="
+                         "local_only; missing=market_api/search_volume/competitor_live")
 
         life.transition(conn(), task_id, "PREPARING")
         from app.ai.task_router import recent_history, trim_context, estimate_tokens
@@ -825,7 +891,8 @@ def create_app(config: dict | None = None) -> Flask:
                 payload = {"ok": True, "text": local, "provider": "local",
                            "model": "local-rule-engine", "local_only": True,
                            "input_tokens": 0, "output_tokens": 0, "latency_ms": 0,
-                           "state": "COMPLETED", "task_id": task_id, "request_id": req_id}
+                           "state": "COMPLETED", "task_id": task_id, "request_id": req_id,
+                           "request_mode": request_mode, "data_version": research_version}
                 try:
                     conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
                                    (idem_key, json.dumps(payload, ensure_ascii=False), _now()))
@@ -864,6 +931,8 @@ def create_app(config: dict | None = None) -> Flask:
         manager = app.config["AI_MANAGER"]
         life.transition(conn(), task_id, "QUEUED")
         life.transition(conn(), task_id, "CONNECTING")
+        reservation_id = "res-" + ai_task_key(f"{task_id}|{req_id}")
+        life.bind_reservation(conn(), task_id, reservation_id)
         # Mark the single generation ONLY when the real outbound call is about to start.
         should_call = manager.will_generate(prompt, max_out, "genzshop")
         if should_call:
@@ -874,6 +943,7 @@ def create_app(config: dict | None = None) -> Flask:
                                       allow_fallback=False, use_cache=True,
                                       max_input_tokens=min(mode["input"], cap_in),
                                       meta=dict(task_id=task_id, request_id=req_id,
+                                                reservation_id=reservation_id,
                                                 conversation_id=str(cid or ""), module="ai_chat"))
         except Exception as exc:  # noqa: BLE001 - never leave the task stuck
             out = {"ok": False, "error": str(exc)[:200], "error_class": "NETWORK_ERROR",
@@ -885,6 +955,8 @@ def create_app(config: dict | None = None) -> Flask:
                    "model": result.model, "provider": result.provider,
                    "cached": result.cached, "mock": result.mock,
                    "max_tokens": max_out, "mode": s.get("ai_mode", "ECO"),
+                   "request_mode": request_mode, "data_version": research_version,
+                   "source": "deep_research" if request_mode == "deep_research" else "ai_chat",
                    "context_truncated": truncated, "task_id": task_id, "request_id": req_id,
                    "state": "COMPLETED" if result.ok and not result.mock else "FAILED",
                    "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
@@ -956,6 +1028,296 @@ def create_app(config: dict | None = None) -> Flask:
                        snapshot_counts={r["product_id"]: r["n"] for r in snapshots},
                        generated_at=_now())
 
+    @app.get("/api/ai/saved-results")
+    def ai_saved_results_list():
+        """Full AI results persisted in SQLite. Rendering this never calls AI."""
+        rows = db.query(conn(), """SELECT result_id,conversation_id,task_id,request_id,
+                                   product_id,research_id,content_id,title,content,source,
+                                   data_version,created_at
+                                   FROM ai_saved_results ORDER BY created_at DESC LIMIT 100""")
+        return jsonify(ok=True, results=rows)
+
+    @app.get("/api/ai/saved-results/<result_id>")
+    def ai_saved_result_get(result_id):
+        rows = db.query(conn(), "SELECT * FROM ai_saved_results WHERE result_id=?", (result_id,))
+        if not rows:
+            return jsonify(ok=False, error="not found"), 404
+        return jsonify(ok=True, result=rows[0])
+
+    @app.post("/api/ai/saved-results")
+    def ai_saved_result_save():
+        """Save the exact full report text. Zero generation calls on this path."""
+        from app.ai.manager import ai_task_key, PROMPT_VERSION
+        d = request.get_json(silent=True) or {}
+        content = str(d.get("content") or "")
+        if not content.strip() or len(content) > 200_000:
+            return jsonify(ok=False, error="Nội dung báo cáo không hợp lệ"), 400
+        result_id = str(d.get("result_id") or "").strip() or \
+            "result-" + ai_task_key(f"{time.time()}|{content[:200]}")
+        exists = db.query(conn(), "SELECT result_id FROM ai_saved_results WHERE result_id=?",
+                          (result_id,))
+        data_version = str(d.get("data_version") or
+                           f"{PROMPT_VERSION}|{ai_settings().get('model', '')}")
+        record = dict(
+            result_id=result_id,
+            conversation_id=str(d.get("conversation_id") or "")[:64],
+            task_id=str(d.get("task_id") or "")[:64],
+            request_id=str(d.get("request_id") or "")[:64],
+            product_id=str(d.get("product_id") or "")[:64],
+            research_id=str(d.get("research_id") or "")[:64],
+            content_id=str(d.get("content_id") or "")[:64],
+            title=str(d.get("title") or "Báo cáo AFFtool AI")[:300],
+            content=content,
+            source=str(d.get("source") or "ai_chat")[:120],
+            data_version=data_version[:120],
+            created_at=_now(),
+        )
+        if exists:
+            conn().execute("""UPDATE ai_saved_results SET conversation_id=:conversation_id,
+                task_id=:task_id,request_id=:request_id,product_id=:product_id,
+                research_id=:research_id,content_id=:content_id,title=:title,content=:content,
+                source=:source,data_version=:data_version,created_at=:created_at
+                WHERE result_id=:result_id""", record)
+        else:
+            conn().execute("""INSERT INTO ai_saved_results
+                (result_id,conversation_id,task_id,request_id,product_id,research_id,content_id,
+                 title,content,source,data_version,created_at)
+                VALUES (:result_id,:conversation_id,:task_id,:request_id,:product_id,
+                        :research_id,:content_id,:title,:content,:source,:data_version,:created_at)""",
+                           record)
+        conn().commit()
+        return jsonify(ok=True, result=record, updated=bool(exists))
+
+    @app.post("/api/ai/saved-results/<result_id>/to-draft")
+    def ai_saved_result_to_draft(result_id):
+        """Create a REAL content draft from a saved result. No AI call."""
+        d = request.get_json(silent=True) or {}
+        rows = db.query(conn(), "SELECT * FROM ai_saved_results WHERE result_id=?", (result_id,))
+        if not rows:
+            return jsonify(ok=False, error="not found"), 404
+        row = rows[0]
+        content = str(d.get("content") or row["content"])
+        if not content.strip():
+            return jsonify(ok=False, error="Nội dung bản nháp trống"), 400
+        product_ref = str(d.get("product_id") or row["product_id"] or "")
+        product_id = None
+        if product_ref.isdigit():
+            found = db.query(conn(), "SELECT id FROM products WHERE id=?", (int(product_ref),))
+            product_id = int(product_ref) if found else None
+        draft_id = db.execute(conn(), """INSERT INTO content_drafts
+            (product_id,platform,angle,hook,script,caption,cta,title,keywords,hashtags,status,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,'draft',?)""",
+            (product_id, str(d.get("platform") or "ai_result"), "ai_result", "",
+             content, content[:1000], "", str(d.get("title") or row["title"])[:300],
+             "", "", _now()))
+        return jsonify(ok=True, draft_id=draft_id, product_id=product_id)
+
+    @app.route("/api/research/local-report", methods=["GET", "POST"])
+    def research_local_report():
+        """Local-only aggregation from real captured data. Never calls AI."""
+        products = db.query(conn(), """SELECT id,name,platform,price,commission_rate,rating,
+                                       review_count,collected_at FROM products ORDER BY collected_at DESC""")
+        reviews = db.query(conn(), "SELECT product_id,rating,review_text,source_url,collected_at FROM reviews")
+        snapshots = db.query(conn(), "SELECT product_id,price,sales_volume,rating,review_count,source,recorded_at "
+                                     "FROM product_history ORDER BY recorded_at DESC")
+        analyses = db.query(conn(), "SELECT product_id,kind,data_status,created_at FROM ai_analyses "
+                                    "ORDER BY created_at DESC")
+        ids = {p["id"] for p in products}
+        deduped = []
+        seen = set()
+        for p in products:
+            key = (str(p.get("name") or "").lower().strip(), str(p.get("platform") or ""))
+            if key not in seen:
+                seen.add(key)
+                deduped.append(p)
+        return jsonify(ok=True, data_status="PARTIAL", generated_at=_now(),
+                       sources=["browser_capture", "products", "reviews", "product_history",
+                                "ai_analyses", "file_import_if_available"],
+                       counts={"products": len(products), "unique_products": len(deduped),
+                               "reviews": len(reviews), "snapshots": len(snapshots),
+                               "analyses": len(analyses),
+                               "products_with_reviews": len({r["product_id"] for r in reviews if r["product_id"] in ids})},
+                       products=deduped[:50],
+                       limitation="Chưa có nguồn dữ liệu thị trường tự động được cấp quyền; "
+                                  "báo cáo chỉ dùng dữ liệu local thực đã thu thập/import.")
+
+    @app.post("/api/research/workflow")
+    def research_workflow():
+        """Goal → local steps → saved report. No AI call, no second engine.
+
+        The seven templates use the existing agent_tasks queue for progress and
+        reuse products/reviews/history/analyses/finance services. AI analysis is
+        explicitly skipped here; users can escalate once via AFFtool AI.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from app.ai.manager import ai_task_key
+        from app.ai.task_router import match_workflow, WORKFLOW_STEP_LABELS
+        from app.finance import portfolio_finance
+
+        d = request.get_json(silent=True) or {}
+        goal = str(d.get("goal") or d.get("message") or "").strip()
+        if len(goal) < 3:
+            return jsonify(ok=False, error_class="INVALID_REQUEST",
+                           error="Mô tả mục tiêu quá ngắn."), 400
+        key, tpl = match_workflow(goal)
+        broad = len(goal.split()) < 4 and "http" not in goal.lower() and not str(d.get("product_id") or "")
+        if broad and not d.get("scope_confirmed"):
+            return jsonify(ok=False, error_class="SCOPE_SUGGESTION", template=tpl["name"],
+                           scope="Phạm vi đề xuất: sản phẩm đã lưu, review và lịch sử giá trong AFFtool. "
+                                 "Không dùng dữ liệu thị trường bên ngoài khi chưa có nguồn hợp lệ.",
+                           error="Yêu cầu còn rộng. Xác nhận phạm vi đề xuất để tiếp tục."), 409
+        research_id = str(d.get("research_id") or f"research-{time.time_ns()}")
+        db_path = app.config["DB_PATH"]
+        now = _now()
+        task_row_id = db.execute(conn(), """INSERT INTO agent_tasks
+            (title,kind,status,priority,progress,payload,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (tpl["name"], "local", "running", 1, 0,
+             json.dumps({"goal": goal, "research_id": research_id, "steps": []}, ensure_ascii=False),
+             now, now))
+
+        def mark(step: str, pct: int, state: str = "done", detail: str = ""):
+            payload = {"goal": goal, "research_id": research_id, "template": tpl["name"],
+                       "step": step, "steps_done": [], "detail": detail}
+            db.execute(conn(), "UPDATE agent_tasks SET status=?,progress=?,payload=?,updated_at=? WHERE id=?",
+                       (state, pct, json.dumps(payload, ensure_ascii=False), _now(), task_row_id))
+            db.execute(conn(), "INSERT INTO agent_task_log (task_id,ts,level,message) VALUES (?,?,?,?)",
+                       (task_row_id, _now(), "info" if state == "done" else "warn",
+                        f"{WORKFLOW_STEP_LABELS.get(step, step)}: {detail or state}"))
+
+        def read(sql: str) -> list[dict]:
+            c = db.connect(db_path)
+            try:
+                return [dict(r) for r in db.query(c, sql)]
+            finally:
+                c.close()
+
+        mark("goal", 6, detail=goal[:160])
+        queries = {
+            "products": "SELECT id,name,platform,price,commission_rate,rating,review_count,sales_volume,"
+                        "return_risk,competition_level,seller_trust,purchase_intent,content_opportunity,"
+                        "commission_stability,data_status,confidence,collected_at,last_updated FROM products",
+            "reviews": "SELECT product_id,rating,review_text,source_url,collected_at FROM reviews",
+            "history": "SELECT product_id,price,sales_volume,rating,review_count,source,recorded_at "
+                       "FROM product_history ORDER BY recorded_at DESC",
+            "analyses": "SELECT product_id,kind,data_status,created_at FROM ai_analyses "
+                        "ORDER BY created_at DESC LIMIT 50",
+        }
+        mark("sources", 16, detail="products, reviews, product_history, ai_analyses (local)")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {name: pool.submit(read, sql) for name, sql in queries.items()}
+            sources = {name: f.result() for name, f in futures.items()}
+        mark("collect", 32, detail=", ".join(f"{k}={len(v)}" for k, v in sources.items()))
+
+        products = sources["products"]
+        seen, unique = set(), []
+        for p in products:
+            k = (str(p.get("name") or "").lower().strip(), str(p.get("platform") or ""))
+            if k not in seen:
+                seen.add(k)
+                unique.append(p)
+        mark("normalize", 42, detail=f"{len(products)} bản ghi → {len(unique)} sản phẩm duy nhất")
+
+        scored = [(p, score_product(p)) for p in unique]
+        scored.sort(key=lambda x: (x[1]["score"] is None, -(x[1]["score"] or 0)))
+        reviews, history, analyses = sources["reviews"], sources["history"], sources["analyses"]
+        pos = sum(1 for r in reviews if (r.get("rating") or 0) >= 4)
+        neg = sum(1 for r in reviews if 0 < (r.get("rating") or 0) <= 2)
+        pain_keys = {"giao hàng": 0, "chất lượng": 0, "giá": 0, "hỗ trợ": 0, "độ bền": 0}
+        for r in reviews:
+            text = str(r.get("review_text") or "").lower()
+            for k in pain_keys:
+                if k in text:
+                    pain_keys[k] += 1
+        mark("score", 58, detail=f"top={scored[0][0]['name'] if scored else 'không có dữ liệu'}")
+
+        lines = [f"# {tpl['name']}", "", f"- Mục tiêu: {goal}", f"- Phạm vi: local AFFtool (PARTIAL)",
+                 f"- Template: {key} · tạo lúc {now}", "- Phương pháp: local-first heuristic; KHÔNG có generation call trong workflow này.",
+                 "", "## Nguồn & coverage",
+                 f"- Sản phẩm: {len(products)} bản ghi / {len(unique)} duy nhất",
+                 f"- Review: {len(reviews)} · tích cực >=4★: {pos} · tiêu cực <=2★: {neg}",
+                 f"- Snapshot giá: {len(history)} · phân tích đã lưu: {len(analyses)}",
+                 "- Thiếu: market API/search volume/competitor live (không suy diện).", ""]
+
+        if "score" in tpl["steps"]:
+            lines += ["## Sản phẩm đề xuất (heuristic)"]
+            for p, s in scored[:15]:
+                lines.append(f"- {p['name']} · điểm {s['score'] if s['score'] is not None else '—'} · "
+                             f"đầy đủ {s['completeness']} · tin cậy {s['confidence']} · "
+                             f"giá {p.get('price')} · hoa hồng {p.get('commission_rate')}%")
+            lines.append("- Công thức: Nhu cầu 25% · Lợi nhuận 20% · Chất lượng 20% · Nội dung 15% · "
+                         "Cạnh tranh 10% · Tin cậy người bán 10%; thiếu dữ liệu thì bỏ qua và chuẩn hóa lại trọng số.")
+            lines.append("")
+        if "market" in tpl["steps"]:
+            prices = sorted(float(p["price"]) for p in unique if p.get("price") is not None)
+            lines += ["## Thị trường (quan sát từ mẫu local, KHÔNG phải xu hướng đại diện)",
+                      f"- Mẫu giá: {len(prices)} · thấp {prices[0] if prices else '—'} · cao {prices[-1] if prices else '—'}",
+                      "- Không suy ra quy mô thị trường, search volume hay conversion từ vài sản phẩm.", ""]
+        if "customer" in tpl["steps"]:
+            lines += ["## Khách hàng (từ review thực)",
+                      f"- Tín hiệu tích cực: {pos} · tiêu cực: {neg}",
+                      "- Từ khóa nỗi đau: " + (", ".join(f"{k}:{v}" for k, v in pain_keys.items() if v) or "không có bằng chứng"),
+                      "- Không suy diễn nhân khẩu học khi không có nguồn.", ""]
+        if "competitor" in tpl["steps"]:
+            by_platform = {}
+            for p in unique:
+                by_platform.setdefault(str(p.get("platform") or "unknown"), []).append(p)
+            lines += ["## Đối thủ (snapshot được phép)"]
+            for plat, rows in by_platform.items():
+                ps = [float(r["price"]) for r in rows if r.get("price") is not None]
+                lines.append(f"- {plat}: {len(rows)} sản phẩm · khoảng giá "
+                             f"{min(ps) if ps else '—'}–{max(ps) if ps else '—'}")
+            lines += ["- Không ước lượng conversion/doanh thu đối thủ; chỉ so sánh điểm mạnh/yếu quan sát được.", ""]
+        if "content" in tpl["steps"]:
+            angles = [p["name"] for p, _ in scored[:5] if p.get("content_opportunity")]
+            lines += ["## Nội dung đề xuất", "- Góc tiếp cận từ sản phẩm/customer insight đã lưu: "
+                      + (", ".join(angles) or "chưa có dữ liệu nội dung") + ".",
+                      "- Chưa tự đăng; tạo bản nháp và lịch sau khi người dùng xác nhận.", ""]
+        if "performance" in tpl["steps"]:
+            f = portfolio_finance(conn())
+            keep = {k: f.get(k) for k in ("revenue", "verified_revenue", "profit", "orders", "spend", "roi") if f.get(k) is not None}
+            lines += ["## Hiệu suất verified", "- " + json.dumps(keep, ensure_ascii=False),
+                      "- Pending/forecast/adjusted chưa xác minh không tính vào verified revenue.", ""]
+
+        lines += ["## AI analysis", "- KHÔNG gọi AI trong workflow local. Mở AFFtool AI → Nghiên cứu sâu để tổng hợp có ngữ cảnh (tối đa 1 generation).", ""]
+        report = "\n".join(lines)
+        mark("report", 84, detail=f"{len(report)} ký tự")
+
+        data_version = ai_task_key(json.dumps({
+            "products": [p["id"] for p in unique], "reviews": len(reviews),
+            "history": len(history), "analyses": len(analyses), "template": key}, default=str))
+        exists = db.query(conn(), "SELECT 1 FROM ai_saved_results WHERE result_id=?", (research_id,))
+        record = {"result_id": research_id, "conversation_id": "", "task_id": str(task_row_id),
+                  "request_id": str(d.get("request_id") or ""), "product_id": str(d.get("product_id") or ""),
+                  "research_id": research_id, "content_id": "", "title": f"{tpl['name']} · {goal[:60]}",
+                  "content": report, "source": f"workflow:{key}", "data_version": data_version,
+                  "created_at": now}
+        if exists:
+            conn().execute("""UPDATE ai_saved_results SET conversation_id=:conversation_id,
+                task_id=:task_id,request_id=:request_id,product_id=:product_id,research_id=:research_id,
+                content_id=:content_id,title=:title,content=:content,source=:source,
+                data_version=:data_version,created_at=:created_at WHERE result_id=:result_id""", record)
+        else:
+            conn().execute("""INSERT INTO ai_saved_results
+                (result_id,conversation_id,task_id,request_id,product_id,research_id,content_id,
+                 title,content,source,data_version,created_at)
+                VALUES (:result_id,:conversation_id,:task_id,:request_id,:product_id,:research_id,
+                        :content_id,:title,:content,:source,:data_version,:created_at)""", record)
+        conn().commit()
+        actions = ["Lưu sản phẩm đề xuất vào danh sách theo dõi (thao tác riêng).",
+                   "Mở báo cáo → Lưu vào nội dung để tạo bản nháp thật.",
+                   "Lập lịch nội dung trong Content Studio sau khi bản nháp sẵn sàng.",
+                   "Liên kết hiệu suất khi có click/order thực tế."]
+        mark("actions", 100, detail="; ".join(actions))
+        db.execute(conn(), "UPDATE agent_tasks SET status='done',progress=100,updated_at=? WHERE id=?",
+                   (_now(), task_row_id))
+        return jsonify(ok=True, research_id=research_id, result_id=research_id, task_id=task_row_id,
+                       template=tpl["name"], template_key=key, data_status="PARTIAL",
+                       data_version=data_version, generated_at=now,
+                       steps=[WORKFLOW_STEP_LABELS[s] for s in tpl["steps"]],
+                       counts={k: len(v) for k, v in sources.items()},
+                       business_actions=actions, content=report)
+
     @app.get("/api/ai/tasks/active")
     def ai_task_active():
         from app.ai import task_lifecycle as life
@@ -1013,11 +1375,17 @@ def create_app(config: dict | None = None) -> Flask:
         run = life.get_run(conn(), task_id)
         if not run:
             return jsonify(error="not found"), 404
+        manager = app.config["AI_MANAGER"]
+        released = 0
+        if run.reservation_id:
+            manager.release_uncertain(run.reservation_id)
+            released = 1
+        released += manager.release_task_reservations(task_id=task_id, request_id=run.request_id)
         run = life.finish(conn(), task_id, state="UNKNOWN",
                           error_class=d.get("error_class") or "UNKNOWN",
                           error="Người dùng đã đối soát; kết quả gateway không xác minh được.",
                           risk_note="Token có thể đã phát sinh. Không tự retry.")
-        out = run.public(); out.update(ok=False)
+        out = run.public(); out.update(ok=False, reservations_released=released)
         return jsonify(out)
 
     @app.post("/api/ai/anomaly/acknowledge")
@@ -1171,13 +1539,8 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify(ok=False, error="Vui lòng nhập API Key", error_class="config"), 400
         if not key:
             key = existing_key
-        # Budget check BEFORE the (billable) probe request.
-        usage_store = app.config["AI_MANAGER"].usage_store
-        if usage_store and usage_store.requests_today() >= int(ai_settings()["daily_request_limit"]):
-            return jsonify(ok=False, error="Đã đạt giới hạn request hôm nay",
-                           error_class="budget"), 429
-
-        # Minimal real request with the candidate config (never mock).
+        # Admission is enforced by complete_probe through the SAME policy as
+        # every generation path. No separate pre-check, no second reservation.
         from app.ai.manager import GenzShopProvider
         probe = GenzShopProvider(base_url=base_url, model=model, api_key=key,
                                  protocol=protocol, auth_mode=auth_mode,

@@ -29,6 +29,11 @@ def test_score_full_product():
     r = score_product(p)
     assert 0 <= r["score"] <= 100
     assert r["confidence"] == 1.0
+    assert r["weights_used"] == {"demand": 0.25, "profit": 0.2, "quality": 0.2,
+                                 "content": 0.15, "competition": 0.1, "trust": 0.1}
+    custom = score_product(p, weights={"demand": 60, "profit": 40})
+    assert custom["weights_used"]["demand"] > custom["weights_used"]["profit"]
+    assert custom["score"] != r["score"]
 
 
 def test_mock_data_lowers_confidence():

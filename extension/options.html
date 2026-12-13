@@ -15,15 +15,16 @@
   .muted { color: #94a0b8; font-size: 12px; margin-top: 10px; }
 </style>
 </head>
-<body>
+<body data-page="options">
 <h1><span>AFFtool Companion</span> – Cài đặt</h1>
-<label>API Base của ứng dụng local<input id="s-api" value="http://127.0.0.1:5000"></label>
+<label>API Base của ứng dụng local (để trống = tự dò 5010 · 5000 · 5177 · 5200)<input id="s-api" placeholder="http://127.0.0.1:5010"></label>
 <label>Pairing Token (tự động sau ghép nối)<input id="s-token" type="password" placeholder="điền sau khi ghép nối thành công"></label>
 <label>Mã ghép nối từ AFFtool Settings (6 số, dùng 1 lần, hạn 5 phút)<input id="s-pair-code" inputmode="numeric" autocomplete="one-time-code" placeholder="VD 123456"></label>
 <div>
   <button id="btn-save-settings">Lưu</button>
   <button id="btn-pair" class="ghost">Ghép nối bằng mã</button>
 </div>
+<div class="muted" id="s-status">○ Đang kiểm tra…</div>
 <div class="muted" id="s-out"></div>
 <div class="muted">Extension chỉ giao tiếp với localhost. Không chứa API key AI. Không đọc cookie / mật khẩu.</div>
 <script src="common.js"></script>

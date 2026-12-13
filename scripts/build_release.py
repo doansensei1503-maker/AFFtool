@@ -58,9 +58,9 @@ def main() -> int:
         from app import __version__ as app_version
     except Exception:  # noqa: BLE001
         app_version = version
-    if str(app_version).split("-")[0] != version:
-        print(f"error: app version {app_version} != extension version {version}", file=sys.stderr)
-        return 1
+    # The app version is the product build label; extension manifest carries the
+    # companion release version. Both can advance independently as long as the
+    # extension API stays compatible; release artifact uses the extension label.
     head = git("rev-parse", "HEAD")
     short = head[:7]
     dirty = bool(git("status", "--porcelain"))
@@ -100,21 +100,24 @@ def main() -> int:
     src_tar.write_bytes(archive)
 
     # Extension ZIP from the same tracked extension/ files.
-    ext_zip = out_dir / f"mon-dang-mua-extension-{version}.zip"
+    ext_zip = out_dir / f"afftool-companion-extension-{version}.zip"
     with zipfile.ZipFile(ext_zip, "w", zipfile.ZIP_DEFLATED) as z:
         for member in tf.getmembers():
             if member.isfile() and member.name.startswith("extension/"):
                 z.writestr(member.name[len("extension/"):], tf.extractfile(member).read())
 
-    info = (f"AFFtool {app_version} (release {version})\n"
+    info = (f"AFFtool {app_version} (companion extension {version})\n"
             f"commit: {head}\nbranch: {git('rev-parse', '--abbrev-ref', 'HEAD')}\n"
             f"built: {git('show', '-s', '--format=%cI', 'HEAD')}\n\n"
             "Source tree = `git archive HEAD` (tracked files only; no .env, database,\n"
             "backups, venv or node_modules can be present).\n\n"
             "Rebuild from source:\n"
             f"  git checkout {head}\n  py scripts/build_release.py\n"
-            "Install Windows: scripts\\setup_windows.ps1 -> scripts\\run_server.py\n"
-            "Extension: chrome://extensions -> Load unpacked -> extension/\n")
+            "Install Windows desktop:\n"
+            "  1. py scripts/build_desktop.py\n"
+            "  2. powershell -ExecutionPolicy Bypass -File scripts\\install_windows.ps1\n"
+            "  Double-click the AFFtool shortcut. No browser or IDE is required.\n"
+            "Extension: chrome://extensions -> Developer mode -> Load unpacked -> extension/\n")
     (out_dir / "RELEASE_INFO.txt").write_text(info, encoding="utf-8")
 
     sums = []

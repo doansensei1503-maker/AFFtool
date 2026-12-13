@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from app import create_app
+from app import db as app_db
 from app.ai import manager as m
 from app.ai import task_lifecycle as life
 from app.ai import secrets as ai_secrets
@@ -138,16 +139,101 @@ def test_late_response_after_cancel_no_final(app, monkeypatch):
     assert client.get("/api/ai/tasks/" + tid).get_json()["state"] == "UNKNOWN"
 
 
-# 5 — stale task recovery never claims gateway stopped
+# 5 — startup recovery frees the slot but keeps the unresolved budget hold
 def test_stale_task_recovery(app):
     conn = app.config["AI_MANAGER"].usage_store._conn_factory()
     old = time.time() - 1000
     conn.execute("INSERT INTO ai_task_runs (task_id,request_id,state,fingerprint,started_at,updated_at) "
                  "VALUES ('stale','stale-r','GENERATING','f',?,?)", (old, old))
+    conn.execute("""INSERT INTO ai_reservations
+        (reservation_id,task_id,request_id,estimated_cost,input_tokens,output_tokens,
+         uncertain,created_at,updated_at) VALUES ('res-stale','stale','stale-r',0.01,10,5,0,'x','x')""")
     conn.commit()
-    active = life.active_run(conn)
-    assert active.task_id == "stale"  # still held, no false gateway-stop claim
-    assert life.request_cancel(conn, "stale").state == "CANCELLING"
+    assert life.active_run(conn).task_id == "stale"
+    recovered = life.recover_startup(conn)
+    assert recovered == ["stale"]
+    run = life.get_run(conn, "stale")
+    assert run.state == "UNKNOWN" and run.gateway_confirmed == 0
+    assert "restart" in run.risk_note.lower()
+    assert life.active_run(conn) is None
+    hold = conn.execute("SELECT settled_at,uncertain FROM ai_reservations WHERE reservation_id='res-stale'").fetchone()
+    assert hold["settled_at"] is None and hold["uncertain"] == 1  # never auto-release
+    # UNKNOWN remains terminal: no retry and no late-write resurrection.
+    life.finish(conn, "stale", state="FAILED", error="late")
+    assert life.get_run(conn, "stale").state == "UNKNOWN"
+
+
+# 5b — reservations survive manager restart and can be settled by the new manager
+def test_reservation_survives_restart(app):
+    store = app.config["AI_MANAGER"].usage_store
+    mgr = app.config["AI_MANAGER"]
+    mgr.daily_input_token_limit = mgr.estimate_tokens("x" * 100)
+    rid, err = mgr.admit("x" * 100, 10, task_id="restart-task", request_id="restart-req")
+    assert rid and not err
+    fresh = m.AIProviderManager(usage_store=store,
+                                daily_input_token_limit=mgr.estimate_tokens("x" * 100))
+    _, blocked = fresh.admit("x" * 100, 10)
+    assert blocked == "daily_input_token_limit"
+    fresh.settle(rid)
+    _, allowed = fresh.admit("x" * 100, 10, task_id="after", request_id="after-req")
+    assert allowed is None
+
+
+# 5c — explicit reconciliation releases the matching persistent reservation
+def test_reconcile_releases_matching_reservation(app):
+    conn = app.config["AI_MANAGER"].usage_store._conn_factory()
+    now = time.time()
+    conn.execute("INSERT INTO ai_task_runs (task_id,request_id,state,fingerprint,reservation_id,started_at,updated_at) "
+                 "VALUES ('rec','rec-r','RECONCILING','f','res-rec',?,?)", (now, now))
+    conn.execute("""INSERT INTO ai_reservations
+        (reservation_id,task_id,request_id,estimated_cost,input_tokens,output_tokens,
+         uncertain,created_at,updated_at) VALUES ('res-rec','rec','rec-r',0.01,10,5,1,'x','x')""")
+    conn.commit()
+    client = app.test_client()
+    out = client.post("/api/ai/tasks/rec/reconcile", json={"confirm": True, "error_class": "UNKNOWN"}).get_json()
+    assert out["state"] == "UNKNOWN" and out["reservations_released"] >= 1
+    hold = conn.execute("SELECT settled_at FROM ai_reservations WHERE reservation_id='res-rec'").fetchone()
+    assert hold["settled_at"] is not None
+    assert life.active_run(conn) is None
+
+
+# 5d — usage without token telemetry is UNKNOWN: never auto-release the hold
+def test_unknown_usage_keeps_reservation(app, monkeypatch):
+    body = {"content": [{"type": "text", "text": "Trả lời offline."}],
+            "model": "gemini-4-carbon", "stop_reason": "end_turn"}
+    monkeypatch.setattr(m, "_opener", Opener(body))
+    out = post_chat(app.test_client(), "unknown-usage").get_json()
+    assert out["ok"] and out["state"] == "COMPLETED"
+    conn = app.config["AI_MANAGER"].usage_store._conn_factory()
+    hold = conn.execute("SELECT settled_at,uncertain,task_id,request_id FROM ai_reservations "
+                        "WHERE task_id=?", (out["task_id"],)).fetchone()
+    assert hold and hold["settled_at"] is None and hold["uncertain"] == 1
+    assert hold["request_id"] == out["request_id"]
+
+
+# 5e — actual create_app boot reconciles interrupted work before serving requests
+def test_create_app_recovers_stale_task_on_boot(tmp_path):
+    path = str(tmp_path / "boot.db")
+    app_db.init_db(path)
+    conn = app_db.connect(path)
+    old = time.time() - 5000
+    conn.execute("INSERT INTO ai_task_runs (task_id,request_id,state,fingerprint,started_at,updated_at) "
+                 "VALUES ('boot-stale','boot-r','GENERATING','f',?,?)", (old, old))
+    conn.execute("""INSERT INTO ai_reservations
+        (reservation_id,task_id,request_id,estimated_cost,input_tokens,output_tokens,
+         uncertain,created_at,updated_at) VALUES ('res-boot','boot-stale','boot-r',0.01,10,5,0,'x','x')""")
+    conn.commit()
+    conn.close()
+
+    a = create_app({"DB_PATH": path})
+    store = a.config["AI_MANAGER"].usage_store
+    boot_conn = store._conn_factory()
+    run = life.get_run(boot_conn, "boot-stale")
+    assert run.state == "UNKNOWN" and run.gateway_confirmed == 0
+    assert life.active_run(boot_conn) is None
+    hold = boot_conn.execute(
+        "SELECT settled_at,uncertain FROM ai_reservations WHERE reservation_id='res-boot'").fetchone()
+    assert hold["settled_at"] is None and hold["uncertain"] == 1
 
 
 # 6 — UNKNOWN polling terminates via explicit user reconciliation
@@ -274,3 +360,16 @@ def test_api_key_preservation_migration(tmp_path):
     for _ in range(3):  # repeated app init, as in version upgrades
         create_app({"DB_PATH": str(tmp_path / "db.sqlite")})
     assert ai_secrets.load_api_key(path) == "sk-upgrade-preserved"
+
+
+# 14 — deep research uses ONE shared generation with local, versioned evidence
+def test_deep_research_mode_uses_one_generation_with_data_version(app, monkeypatch):
+    op = Opener(); monkeypatch.setattr(m, "_opener", op)
+    out = post_chat(app.test_client(), "deep-mode-1", "Cơ hội ngành hàng?",
+                    extra={"mode": "deep_research"}).get_json()
+    assert out["ok"] and out["request_mode"] == "deep_research"
+    assert out["source"] == "deep_research" and out["data_version"]
+    assert len(op.calls) == 1
+    sent = json.loads(op.calls[0].data.decode("utf-8", "ignore"))["messages"][0]["content"]
+    assert "CHẾ ĐỘ NGHIÊN CỨU SÂU" in sent and "DATA_VERSION=" in sent
+    assert "search_volume" in sent and "không suy ra quy mô thị trường" in sent
