@@ -1,4 +1,4 @@
-# Món Đáng Mua – Affiliate Companion (Chrome Extension)
+# AFFtool Companion – Chrome Extension
 
 Manifest V3 extension kết nối với ứng dụng local `http://127.0.0.1:5000`.
 

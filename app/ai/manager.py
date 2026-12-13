@@ -139,7 +139,7 @@ def classify_error(status: int | None, message: str = "") -> str:
 RETRYABLE = {"server", "network"}  # timeout deliberately excluded (unknown gateway state)
 # How long a provider health probe result is reused (network probes are slow).
 HEALTH_TTL = 30.0
-PROMPT_VERSION = "afftool-prompt-v2"  # bump when system prompt/context shape changes
+PROMPT_VERSION = "afftool-prompt-v3"  # bump when system prompt/context shape changes
 _OLLAMA_PROBE: dict = {}
 
 

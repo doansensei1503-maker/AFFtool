@@ -4,7 +4,7 @@
 
 ## 1. Tổng quan
 **AFFILIATE INTELLIGENCE & PROFIT SYSTEM** – sản phẩm local-first cho người làm affiliate,
-thương hiệu **Món Đáng Mua**. Giúp chọn sản phẩm đáng bán, hiểu khách hàng, tính lợi nhuận,
+Sản phẩm: **AFFtool**. Giúp chọn sản phẩm đáng bán, hiểu khách hàng, tính lợi nhuận,
 theo dõi thử nghiệm và phân tích bằng AI.
 Repo: https://github.com/doansensei1503-maker/AFFtool · Version 1.0.0-rc1
 

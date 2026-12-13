@@ -137,7 +137,7 @@ def _lessons(fin: dict, best: list, worst: list) -> list:
 
 def operator_prompt(facts: dict) -> str:
     return (
-        "Bạn là AI Business Operator của AFFtool (thương hiệu Món Đáng Mua).\n"
+        "Bạn là AFFtool AI cho tác vụ vận hành affiliate.\n"
         "Dưới đây là SỐ LIỆU ĐÃ TÍNH BẰNG CODE. Không được tạo số mới, không được bịa dữ liệu.\n"
         f"{json.dumps(facts, ensure_ascii=False)}\n\n"
         "Chỉ giữ vai trò giải thích & ưu tiên. Trả lời CHỈ bằng JSON hợp lệ:\n"

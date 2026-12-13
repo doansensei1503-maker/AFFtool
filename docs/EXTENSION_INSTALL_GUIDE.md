@@ -5,7 +5,7 @@
 2. Mở `chrome://extensions` → bật **Developer mode**.
 3. **Load unpacked** → chọn thư mục `extension\` của repo.
    (Hoặc giải nén `extension.zip` rồi chọn thư mục đó.)
-4. Ghim icon "Món Đáng Mua – Affiliate Companion".
+4. Ghim icon "AFFtool Companion".
 
 ## Ghép nối (pairing)
 1. Mở popup extension.

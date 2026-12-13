@@ -5,7 +5,7 @@ Trạng thái: **IMPLEMENTED (incremental)** — chưa phải thiết kế lại
 
 ## Nguyên tắc
 - Modern Commercial Desktop + Professional Business Intelligence.
-- Minimal, readable, information-dense, consistent; accent cam Món Đáng Mua dùng có chừng mực.
+- Minimal, readable, information-dense, consistent; một màu accent trung tính dùng có chừng mực.
 - Không tải font/icon/JS từ CDN; mọi tài nguyên offline, dùng Segoe UI/system font (hỗ trợ tiếng Việt).
 
 ## Tokens (CSS variables trong `public/index.html`)

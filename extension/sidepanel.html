@@ -2,56 +2,131 @@
 <html lang="vi">
 <head>
 <meta charset="utf-8">
-<title>Side Panel – Affiliate Companion</title>
+<title>AFFtool Companion · Side Panel</title>
 <style>
-  body { margin: 0; width: 100%; min-width: 320px; font: 13px "Segoe UI", system-ui, sans-serif;
-         background: #0f1420; color: #e8ecf5; }
-  header { padding: 12px 14px; background: #171e2e; border-bottom: 1px solid #26304a; font-weight: 600; }
-  header span { color: #ff7a45; }
-  main { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-  section { border: 1px solid #26304a; border-radius: 8px; padding: 12px; background: #171e2e; }
-  h3 { margin: 0 0 8px; font-size: 12px; color: #94a0b8; }
-  button { background: #ff7a45; color: #141414; border: none; border-radius: 6px; padding: 6px 10px;
-           font-weight: 600; cursor: pointer; font-size: 12px; }
-  input, textarea { width: 100%; box-sizing: border-box; background: #0f1420; color: #e8ecf5;
-                    border: 1px solid #26304a; border-radius: 6px; padding: 6px 8px; font-size: 12px; margin-top: 4px; }
-  label { display: block; font-size: 11px; color: #94a0b8; margin-top: 6px; }
-  .muted { color: #94a0b8; font-size: 11px; }
-  pre { white-space: pre-wrap; font-size: 11px; margin: 6px 0 0; }
+  :root { --bg:#f6f7fb; --panel:#fff; --line:#e3e7ef; --text:#171b26; --muted:#64708a;
+          --accent:#ff7a45; --accent-soft:#fff0e9; --ok:#12855c; --bad:#c22f2f; }
+  html[data-theme="dark"] { --bg:#0f1420; --panel:#171e2e; --line:#26304a; --text:#e8ecf5;
+          --muted:#94a0b8; --accent-soft:#3a2418; }
+  * { box-sizing:border-box; }
+  body { margin:0; width:100%; min-width:320px; font:13px "Segoe UI", system-ui, sans-serif;
+         background:var(--bg); color:var(--text); }
+  header { padding:12px 14px; background:var(--panel); border-bottom:1px solid var(--line);
+           display:flex; align-items:center; gap:8px; }
+  header b { color:var(--accent); }
+  header .muted { margin-left:auto; }
+  .tabs { display:flex; gap:4px; padding:8px 10px 0; }
+  .tabs button { flex:1; border:1px solid transparent; background:transparent; color:var(--muted);
+                 padding:7px 6px; border-radius:6px; cursor:pointer; font-size:12px; }
+  .tabs button.active { background:var(--accent-soft); border-color:var(--accent); color:var(--text); font-weight:650; }
+  main { padding:12px 14px 20px; display:flex; flex-direction:column; gap:12px; }
+  section { border:1px solid var(--line); border-radius:8px; padding:12px; background:var(--panel); }
+  section[hidden] { display:none; }
+  h3 { margin:0 0 8px; font-size:12px; color:var(--muted); letter-spacing:.04em; }
+  button.primary { background:var(--accent); color:#1a1206; border:none; border-radius:6px;
+                   padding:7px 11px; font-weight:650; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line);
+                 border-radius:6px; padding:7px 11px; cursor:pointer; }
+  input, textarea { width:100%; box-sizing:border-box; background:var(--bg); color:var(--text);
+                    border:1px solid var(--line); border-radius:6px; padding:7px 8px; font-size:12px; margin-top:4px; }
+  label { display:block; font-size:11px; color:var(--muted); margin-top:6px; }
+  .muted { color:var(--muted); font-size:11px; }
+  .status { display:inline-flex; align-items:center; gap:6px; padding:4px 8px; border-radius:99px;
+            background:var(--accent-soft); font-size:11px; }
+  pre { white-space:pre-wrap; font-size:11px; margin:6px 0 0; }
+  .item { display:flex; justify-content:space-between; gap:8px; padding:7px 0; border-bottom:1px solid var(--line); }
+  .item:last-child { border-bottom:none; }
+  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
 </style>
 </head>
 <body>
-<header><span>Món Đáng Mua</span> · Side Panel</header>
+<header>
+  <b>AFFtool Companion</b><span class="muted" id="s-status">○ Kiểm tra kết nối…</span>
+</header>
+<div class="tabs" role="tablist">
+  <button class="active" data-tab="capture" role="tab">Trang</button>
+  <button data-tab="products" role="tab">Sản phẩm</button>
+  <button data-tab="ai" role="tab">Hỏi AI</button>
+  <button data-tab="settings" role="tab">Kết nối</button>
+</div>
 <main>
-  <section>
-    <h3>CAPTURE SẢN PHẨM</h3>
-    <button id="btn-capture">Đọc trang hiện tại</button>
+  <section data-panel="capture">
+    <h3>CHẾ ĐỘ CHỈ ĐỌC</h3>
+    <div class="status">● Chỉ đọc trang bạn đang xem. Không gửi form, không đăng bài.</div>
+    <div class="muted" id="tab-source" style="margin-top:8px">Chưa nhận diện tab.</div>
+    <div class="actions">
+      <button class="primary" id="btn-capture">Đọc trang hiện tại</button>
+      <button class="primary" id="btn-capture-save">Đọc và lưu</button>
+      <button class="ghost" id="btn-open-full">Mở AFFtool AI</button>
+    </div>
     <form id="capture-data" onsubmit="return false"><div id="capture-box"></div></form>
-    <div style="margin-top:8px"><button id="btn-save">Lưu vào ứng dụng</button></div>
+    <div class="actions"><button class="primary" id="btn-save">Lưu vào AFFtool</button>
+      <button class="ghost" id="btn-compare">So sánh tab đã chọn</button></div>
     <div class="muted" id="capture-out" style="margin-top:6px"></div>
   </section>
-  <section>
-    <h3>PHÂN TÍCH NHANH</h3>
-    <label>Product ID<input id="a-id"></label>
-    <label>Câu hỏi<textarea id="a-q" rows="2">Phân tích cơ hội sản phẩm này.</textarea></label>
-    <button id="btn-analyze">Phân tích AI</button>
-    <pre id="a-out" class="muted"></pre>
-  </section>
-  <section>
-    <h3>SẢN PHẨM</h3>
+
+  <section data-panel="products" hidden>
+    <h3>SẢN PHẨM ĐÃ LƯU</h3>
     <div id="product-list"><span class="muted">Đang tải…</span></div>
   </section>
-  <section>
-    <h3>KẾT NỐI LOCAL</h3>
-    <label>API Base<input id="s-api" value="http://127.0.0.1:5000"></label>
-    <label>Pairing Token<input id="s-token" type="password"></label>
-    <div style="margin-top:8px; display:flex; gap:6px">
-      <button id="btn-save-settings">Lưu</button>
-      <button id="btn-pair" class="ghost">Lấy token</button>
-    </div>
+
+  <section data-panel="ai" hidden>
+    <h3>HỎI AI THEO NGỮ CẢNH</h3>
+    <label>Product ID (để trống = hỏi tự do)<input id="a-id"></label>
+    <label>Câu hỏi<textarea id="a-q" rows="3">Phân tích cơ hội sản phẩm này.</textarea></label>
+    <div class="actions"><button class="primary" id="btn-analyze">Gửi câu hỏi</button></div>
+    <pre id="a-out" class="muted"></pre>
+    <p class="muted">Mỗi câu hỏi dùng chung một AI pipeline của AFFtool và tối đa một lần sinh. Không tự gửi lại khi kết quả chưa xác định.</p>
+  </section>
+
+  <section data-panel="settings" hidden>
+    <h3>KẾT NỐI AFFTOOL LOCAL</h3>
+    <label>Địa chỉ API<input id="s-api" value="http://127.0.0.1:5000"></label>
+    <label>Mã ghép nối 6 số<input id="s-pair-code" inputmode="numeric" maxlength="6"></label>
+    <label>Token đã lưu<input id="s-token" type="password" readonly></label>
+    <div class="actions"><button class="primary" id="btn-save-settings">Lưu địa chỉ</button>
+      <button class="ghost" id="btn-pair">Ghép nối</button></div>
     <div class="muted" id="s-out" style="margin-top:6px"></div>
+    <p class="muted">Extension không lưu API Key nhà cung cấp. Mọi orchestration, budget và lịch sử hội thoại nằm ở AFFtool Core.</p>
   </section>
 </main>
 <script src="common.js"></script>
+<script>
+document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== b.dataset.tab);
+}));
+(async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const src = document.getElementById('tab-source');
+  if (src && tab) {
+    let host = '';
+    try { host = new URL(tab.url).hostname; } catch { host = '—'; }
+    src.textContent = `Nguồn: ${host} · tiêu đề: ${(tab.title || '').slice(0, 90)}`;
+  }
+  document.getElementById('btn-capture-save')?.addEventListener('click', async () => {
+    const out = document.getElementById('capture-out');
+    out.textContent = 'Đang đọc và lưu…';
+    const raw = await scrapeActiveTab();
+    renderCapture(raw);
+    if (!raw || !raw.name) { out.textContent = 'Không nhận diện được sản phẩm. Nhập tên để lưu.'; return; }
+    if (!confirm(`Lưu "${raw.name}" vào AFFtool? Chỉ ghi dữ liệu bạn đang xem.`)) { out.textContent = 'Đã hủy.'; return; }
+    await capture();
+  });
+  document.getElementById('btn-open-full')?.addEventListener('click', async () => {
+    const win = await chrome.windows.getCurrent();
+    await chrome.sidePanel.open({ windowId: win.id });
+    await chrome.tabs.create({ url: 'http://127.0.0.1:5000/#ai' });
+  });
+  document.getElementById('btn-compare')?.addEventListener('click', async () => {
+    const tabs = await chrome.tabs.query({ currentWindow: true, highlighted: true });
+    const urls = tabs.filter(t => t.url && !t.url.startsWith('chrome')).map(t => t.url).slice(0, 5);
+    const out = document.getElementById('capture-out');
+    if (!urls.length) { out.textContent = 'Chọn ít nhất một tab sản phẩm (Ctrl/Shift + click).'; return; }
+    out.textContent = `Đã chọn ${urls.length} tab. Mở từng tab để capture, sau đó dùng So sánh trong AFFtool.`;
+    await chrome.storage.local.set({ compareUrls: urls });
+  });
+})();
+</script>
 </body>
 </html>

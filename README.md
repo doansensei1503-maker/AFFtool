@@ -1,5 +1,5 @@
 # AFFILIATE INTELLIGENCE & PROFIT SYSTEM
-Thương hiệu kênh affiliate: **Món Đáng Mua** · v1.0.0-rc1 (Release Candidate, local-first)
+AFFtool · Affiliate Intelligence · v1.0.0-rc1 (local-first)
 
 Hệ thống local giúp người làm affiliate: quản lý sản phẩm, chấm điểm cơ hội, tính lợi nhuận,
 theo dõi thử nghiệm, phân tích bằng AI (Gemini gateway / Ollama local / mock) và capture sản phẩm

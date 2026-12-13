@@ -26,11 +26,14 @@ test("diagnostics never show a full API key", async ({ page }) => {
   expect(text).toMatch(/DIAGNOSTICS/);
 });
 
-test("AI assistant chat view renders context checkboxes", async ({ page }) => {
+test("AI assistant chat view uses automatic chips with optional context palette", async ({ page }) => {
   await page.goto("/#ai");
   await page.waitForSelector("#chat-input", { timeout: 20000 });
-  await expect(page.locator(".chat-ctx")).toHaveCount(7);
+  // Context is inferred, never required: the palette exists but no checkbox is
+  // checked by default on a standalone chat with no selected entity.
+  await expect(page.locator(".ctx-pick")).toHaveCount(7);
   await expect(page.getByRole("button", { name: "Gửi" })).toBeVisible();
+  await expect(page.locator("#ai-result-panel")).toBeVisible();
 });
 
 test("ten rapid clicks create a single outbound chat request", async ({ page }) => {

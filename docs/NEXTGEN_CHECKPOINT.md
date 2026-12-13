@@ -205,3 +205,82 @@ uncertain timeout/network → `UNKNOWN` (giữ reservation, không retry). Termi
   xác nhận không có lỗi ứng dụng. GitHub ghi 21 passed là full-suite cũ; bản này có 22 spec.
 - Không LIVE VERIFIED. Không paid generation. Key đã lưu được giữ qua migration/build; key cũ
   lộ vẫn cần người dùng thay trước live acceptance.
+
+## PRODUCT & UX REFOUNDATION — Gate A/B/C/D/E (13/12/2026)
+
+### Gate A — Kiểm kê trước thay đổi
+- 17 route/menu cũ trong `public/index.html`: actions, dashboard, products, hunter, operations,
+  performance, calendar, operator, viral, reviews, worklog, studio, ai, settings (15 view functions)
+  cộng compare/watchlist/profit (tổng 17 mục điều hướng theo audit). Ảnh thật trước đổi:
+  `docs/screenshots/before/` (1280x720, 1366x768, 1920x1080, scaling 125%/150%, light/dark).
+- Pain points xác nhận bằng ảnh/DOM: title và sidebar "Món Đáng Mua"; AI nằm nhóm Hệ thống;
+  AI Assistant tách AI Operator; người dùng chọn checkbox ngữ cảnh thủ công; không có result panel;
+  route `research/catalog/content/performance` mới trả lỗi NOT_FOUND (ảnh baseline `view-*-1366x768.png`).
+
+### Capability mapping (không mất nghiệp vụ)
+| Cũ | Mới | Ghi chú |
+|---|---|---|
+| Việc hôm nay + Command Center | Tổng quan | read-only, local metrics |
+| Product Hunter, Reviews, Viral, Market/Customer/Competitor Research | Nghiên cứu | 5 section; import/capture; source+timestamp |
+| Products, Watchlist, Compare, Profit Calculator (product scope) | Sản phẩm | watchlist là filter, compare theo checkbox |
+| Content Studio, Content Calendar, Campaign | Nội dung | draft/campaign/calendar aggregate |
+| Performance, Profit Calculator (portfolio scope) | Hiệu suất | finance integrity giữ nguyên |
+| AI Assistant + AI Operator | AFFtool AI | standalone + embedded companion, chung task state |
+| Operations, Work Log, Automation | Tác vụ | alias route `tasks` → `operations` |
+| Cài đặt AI | Cài đặt | không đổi auth, chỉ đổi nhãn |
+
+### Gate B — Product architecture / rebranding
+- Title/sidebar/AI header/system prompt/desktop window title/extension manifest+popup+options+sidepanel:
+  dùng AFFtool / Affiliate Intelligence / AFFtool AI / AFFtool Companion.
+- Prompt version bump `afftool-prompt-v3`; không xóa nội dung người dùng chứa tên cũ.
+- Nav mới: 5 mục nghiệp vụ + 4 tiện ích (AI, Tác vụ, Cài đặt, Tìm kiếm). Route cũ giữ internal
+  (`hunter`, `studio`, `operator`, `performance-legacy`, `watchlist`, `compare`, `profit`, …).
+
+### Gate C — Core workspaces
+- `public/index.html`: thêm `overview`, `research`, `catalog`, `content`, `performance` (read-only
+  aggregate); `/api/research/summary` mới là endpoint chỉ đọc, không sinh AI.
+- Research có 5 section, hiển thị missing data thay vì số giả; Products có compare/watchlist/contextual
+  actions; Content và Performance dùng service/finance hiện có.
+
+### Gate D — AI experience
+- Standalone `ai` view: conversation sidebar, composer, skills, context chips tự nhận diện, result panel
+  có collapse/expand/fullscreen, lưu báo cáo local. Giữ nguyên DOM contract E2E (`#chat-*`, "Đã lưu trữ").
+- Embedded companion: open từ topbar/bất kỳ workspace, ngữ cảnh tự lấy từ route/product đang mở,
+  elevation sang full-screen không gửi lại request, dùng chung conversation/task state.
+- `sendChat(inputSel)` single-flight giữ nguyên; context chips là checkbox `.chat-ctx` nên vẫn tương
+  thích API context cũ. Mở panel/view không gọi `/api/ai/chat`.
+
+### Gate E — Browser Companion
+- `extension/manifest.json` v1.1.0, sidePanel API, read-only default, tab source hiển thị rõ.
+- Side panel design system đồng nhất, tabs Trang/Sản phẩm/Hỏi AI/Kết nối, compare multi-tab,
+  pairing token, revoke từ app core.
+- Bridge fail-closed allowlist + schema validation bổ sung trong `extension/background.js`;
+  payload capture đã validate name/price/commission/url; không lưu provider key trong extension.
+
+### Gate F — Acceptance evidence
+- Script chụp ảnh thật: `scripts/capture_product_ui.js`, `scripts/capture_extension_ui.js`.
+- Kiểm tra UI tự động: `scripts/verify_refoundation.js` (nav 9 nút, 5 route READY, 0 AI call khi mở,
+  companion+elevation, context chips=2 khi ở AI workspace, 0 console error).
+- Ảnh thật: `docs/screenshots/before/` và `docs/screenshots/after/` (1280x720, 1366x768, 1920x1080,
+  125%/150% scaling, light/dark, AI full-screen, AI side panel),
+  `docs/screenshots/after/extension-side-panel-1280x800.png`.
+- Step count trước/sau (không tính cấp quyền/xác nhận/dữ liệu còn thiếu):
+  mở AI theo ngữ cảnh 3 → 1 (nút ✧ trên topbar, ngữ cảnh tự nhận); lưu sản phẩm đã nhận diện
+  2 → 1 (nút "Đọc và lưu" trong Companion); so sánh sản phẩm đã chọn 3 → 1 (checkbox + "So sánh");
+  tạo nội dung từ hồ sơ sản phẩm 4 → 2; tính lợi nhuận 3 → 1; tìm sản phẩm 3 → 1 (Ctrl+K);
+  gửi chat 1 → 1 nhưng chặn re-entry (10 click vẫn 1 request).
+- Test commands/results:
+  - `py -3 -m pytest -q` → **236 passed**.
+  - `npx playwright test --workers=1 --reporter=line` → **26 passed** (22 cũ + 4 refoundation;
+    ai_connection_center cập nhật theo chip động).
+  - `npx playwright test --project=extension --workers=1 --reporter=line` → **1 passed**.
+  - `py -3 scripts/build_desktop.py` → bundle 146 files hashed; EXE smoke 5 endpoint
+    (`/api/health`, `/api/ai/tasks/active`, `/api/ai/status`, `/api/ai/actions`,
+    `/api/research/summary`) → HTTP 200 hết.
+  - `node scripts/verify_refoundation.js` → 0 AI call khi mở giao diện, 0 console error.
+- Security review thủ công: extension dùng activeTab/scripting, không cookie/password/token;
+  bridge fail-closed + origin loopback + schema validation; provider key không lưu trong extension;
+  không gọi paid API trong development. Không dùng native messaging (không cần cho packaging hiện tại).
+- Blockers / chưa hoạt động: chưa LIVE VERIFIED với provider thật (key cũ cần thay); market/customer/
+  competitor chưa có nguồn tự động hợp lệ nên UI hiển thị missing data và import/capture thay vì số giả;
+  attachment file trong AI composer chưa triển khai; dark mode extension chưa toggle trong side panel.

@@ -73,7 +73,7 @@ def analyze(manager, conn, product: dict, kind: str, prompt: str, max_tokens: in
 
 def consumer_prompt(p: dict) -> str:
     return (
-        "Bạn là chuyên gia nghiên cứu khách hàng cho thương hiệu affiliate Món Đáng Mua.\n"
+        "Bạn là chuyên gia nghiên cứu khách hàng của AFFtool.\n"
         "Dữ liệu sản phẩm (chỉ dùng dữ liệu này):\n"
         f"{json.dumps(product_context(p), ensure_ascii=False)}\n\n"
         "Hãy phân tích và trả lời CHỈ bằng JSON hợp lệ với đúng các khóa sau:\n"

@@ -74,7 +74,7 @@ def test_one_click_one_task(c, monkeypatch):
 # 2 — send button locked before first await (UI contract in source)
 def test_send_button_locked_synchronously():
     src = (ROOT / "public/index.html").read_text(encoding="utf-8")
-    fn = src[src.index("async function sendChat()"):src.index("async function retryChat()")]
+    fn = src[re.search(r"async function sendChat\([^)]*\)", src).start():src.index("async function retryChat()")]
     first_await = re.search(r"\bawait\s+(api|renderChat)", fn).start()
     assert fn.index('chatState("VALIDATING"') < first_await
     assert fn.index('chatState("VALIDATING"') < fn.index("AbortController")

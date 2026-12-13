@@ -33,6 +33,22 @@ function patternAllowed(pathname, method) {
   return table.some((re) => re.test(pathname));
 }
 
+// Minimal schema validation: never forward unknown fields to the desktop app.
+function validateBody(pathname, body) {
+  if (body == null) return null;
+  if (typeof body !== "object" || Array.isArray(body)) return "body must be an object";
+  if (pathname === "/api/extension/capture") {
+    if (typeof body.name !== "string" || body.name.length > 300) return "invalid product name";
+    if (body.price != null && (typeof body.price !== "number" || !Number.isFinite(body.price))) return "invalid price";
+    if (body.commission_rate != null && typeof body.commission_rate !== "number" &&
+        !(typeof body.commission_rate === "string" && /^\d+(\.\d+)?$/.test(body.commission_rate))) return "invalid commission rate";
+    if (body.product_url && !/^https?:\/\//i.test(body.product_url)) return "invalid product URL";
+  }
+  if (pathname === "/api/extension/pair" && !/^\d{6}$/.test(String(body.pairing_code || ""))) return "invalid pairing code";
+  if (pathname === "/api/ai/analyze" && typeof (body.question ?? "") !== "string") return "invalid question";
+  return null;
+}
+
 async function settings() {
   const s = await chrome.storage.local.get(["apiBase", "token"]);
   return { apiBase: s.apiBase || DEFAULT_API, token: s.token || "" };
@@ -45,6 +61,8 @@ async function callApi(path, { method = "GET", body = null, auth } = {}) {
   if (!patternAllowed(url.pathname, method)) {
     return { ok: false, status: 403, data: { error: `blocked: ${method} ${url.pathname} not in extension allowlist` } };
   }
+  const schemaError = validateBody(url.pathname, body);
+  if (schemaError) return { ok: false, status: 400, data: { error: schemaError } };
   // Writes always carry the pairing token (single place, never per-feature).
   if (auth === undefined) auth = method !== "GET" && url.pathname !== "/api/extension/pair";
 

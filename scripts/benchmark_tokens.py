@@ -26,7 +26,7 @@ p = products[0] if products else {"name": "Nồi chiên không dầu", "price": 
     "commission_rate": 12, "rating": 4.7, "review_count": 800, "return_risk": 0.1,
     "seller_trust": 0.8, "category": "nhà bếp", "platform": "tiktok"}
 
-SYS = "Bạn là trợ lý AI của AFFtool cho thương hiệu Món Đáng Mua. Trả lời tiếng Việt, ngắn gọn."
+SYS = "Bạn là AFFtool AI. Trả lời tiếng Việt, ngắn gọn."
 SCENARIOS = [
     ("chat short", "Chào bạn", "AI_REQUIRED", ["name"]),
     ("chat multi-turn", "Như mình đã hỏi trước đó, hoa hồng là bao nhiêu?", "AI_REQUIRED", ["name", "commission_rate"]),

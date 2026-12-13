@@ -142,7 +142,7 @@ def main() -> int:
             return files[0] if files else ""
 
     owner["w"] = webview.create_window(
-        f"Món Đáng Mua · AFFtool {__version__}", HEALTH,
+        f"AFFtool · Affiliate Intelligence {__version__}", HEALTH,
         width=int(g["width"]), height=int(g["height"]),
         min_size=(1024, 640), confirm_close=True, js_api=Api(),
     )

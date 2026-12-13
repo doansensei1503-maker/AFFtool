@@ -1,6 +1,6 @@
 # AFFTOOL MASTER ARCHITECTURE
 
-**Brand:** Món Đáng Mua · **Stack:** Flask + SQLite + vanilla JS (local-first, Windows-friendly)
+**Brand:** AFFtool · **Stack:** Flask + SQLite + vanilla JS (local-first, Windows-friendly)
 **Business goal:** maximize verified net profit per working hour.
 
 ## Layers

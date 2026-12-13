@@ -526,7 +526,7 @@ def create_app(config: dict | None = None) -> Flask:
         life.transition(conn(), tid, "PREPARING")
         s = ai_settings()
         prompt = (
-            "Bạn là chuyên gia nghiên cứu affiliate Món Đáng Mua. "
+            "Bạn là chuyên gia nghiên cứu affiliate của AFFtool. "
             f"Câu hỏi: {question}\nDữ liệu: {json.dumps(slim, ensure_ascii=False, default=str)}\n"
             "Chỉ kết luận từ dữ liệu này. Tiếng Việt, ngắn gọn.")
         manager = app.config["AI_MANAGER"]
@@ -843,7 +843,7 @@ def create_app(config: dict | None = None) -> Flask:
                 life.finish(conn(), task_id, result=payload)
                 return jsonify(payload)
 
-        system = ("Bạn là trợ lý AI của AFFtool cho thương hiệu Món Đáng Mua. "
+        system = ("Bạn là AFFtool AI, trợ lý affiliate của AFFtool. "
                   "Trả lời tiếng Việt, ngắn gọn, chỉ dựa trên dữ liệu được cung cấp. "
                   "Không tự sửa số liệu tài chính; nếu thiếu dữ liệu, hãy nói rõ.")
         user_text = message
@@ -942,6 +942,18 @@ def create_app(config: dict | None = None) -> Flask:
             pass
         life.finish(conn(), task_id, result=payload, gateway_confirmed=True)
         return jsonify(payload)
+
+    @app.get("/api/research/summary")
+    def research_summary():
+        """Read-only research index. NEVER triggers generation on view open."""
+        products = db.query(conn(), "SELECT id,name,platform,price,commission_rate,collected_at AS updated_at FROM products ORDER BY collected_at DESC LIMIT 50")
+        analyses = db.query(conn(), "SELECT id,product_id,kind,data_status,created_at FROM ai_analyses ORDER BY id DESC LIMIT 50")
+        reviews = db.query(conn(), "SELECT product_id,COUNT(*) AS n FROM reviews GROUP BY product_id ORDER BY n DESC LIMIT 20")
+        snapshots = db.query(conn(), "SELECT product_id,COUNT(*) AS n FROM product_history GROUP BY product_id ORDER BY n DESC LIMIT 20")
+        return jsonify(ok=True, products=products, analyses=analyses,
+                       review_counts={r["product_id"]: r["n"] for r in reviews},
+                       snapshot_counts={r["product_id"]: r["n"] for r in snapshots},
+                       generated_at=_now())
 
     @app.get("/api/ai/tasks/active")
     def ai_task_active():
