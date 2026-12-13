@@ -1191,7 +1191,11 @@ async function go(name, skipHistory){
   // AI Workspace is full-screen: the business sidebar is hidden so only the
   // conversation sidebar and the chat remain.
   $("#shell")?.classList.toggle("ai-focus", name === "ai");
-  if (name !== "ai") window._chatContextHints = inferContextHints();
+  // A research handoff is an explicit user action: it carries Research ID,
+  // goal and evidence snapshot into the AI Workspace without sending a request.
+  // Without a handoff, preserve the hints inferred in the previous workspace.
+  if (name === "ai" && window._aiResearchHandoff) window._chatContextHints = ["product"];
+  else if (name !== "ai") window._chatContextHints = inferContextHints();
   if (!skipHistory && location.hash.slice(1) !== name) {
     // Setting the hash fires hashchange, which navigates with skipHistory=true.
     location.hash = name;
@@ -1915,6 +1919,7 @@ async function sendChat(inputSel = "#chat-input"){
   CHAT.lastMessage = message; CHAT.lastContexts = contexts; CHAT.lastProductId = productId;
   CHAT.lastConversationId = conversationId;
   CHAT.restoring = false;
+  const handoff = window._aiResearchHandoff || null;
   clearErrorMessages();
   const box = $("#chat-msgs");
   if (box && box.querySelector(".muted")) box.innerHTML = "";
@@ -1940,7 +1945,9 @@ async function sendChat(inputSel = "#chat-input"){
   const r = await api("/api/ai/chat", {method:"POST", signal: ctrl.signal, timeoutMs: 180000,
     headers: {"X-Request-ID": requestId},
     body:JSON.stringify({message, conversation_id: conversationId, contexts,
-      product_id: productId, request_id: requestId, task_id: taskId, mode: CHAT.mode})}).catch(e => ({
+      product_id: productId, request_id: requestId, task_id: taskId, mode: CHAT.mode,
+      research_id: handoff?.research_id || null, scope: handoff?.scope || null,
+      snapshot: handoff?.snapshot || null})}).catch(e => ({
         ok:false, error: e.message || String(e), error_class: (e.kind || "NETWORK_ERROR").toUpperCase(),
         state: e.body?.state || (e.kind === "CANCELLED" ? "CANCELLED" : "UNKNOWN"),
         task_id: e.body?.task_id || taskId, request_id: e.body?.request_id || requestId,
@@ -2668,15 +2675,42 @@ async function runWorkflow(confirmed = false){
   if (!r.ok) { box.innerHTML = `<div class="surface" role="alert">${esc(r.error || "Workflow thất bại")}</div>`; return; }
   const steps = (r.steps || []).map(s => `<span class="pill">${esc(s)}</span>`).join(" ");
   const counts = Object.entries(r.counts || {}).map(([k,v]) => `${esc(k)}: ${esc(v)}`).join(" · ");
+  const handoff = {research_id:r.research_id, goal, scope:r.scope || {},
+                   snapshot:r.snapshot || r.evidence || {}, data_version:r.data_version,
+                   template:r.template_key || r.template || ""};
+  window._aiResearchHandoff = handoff;
+  const summary = (handoff.snapshot.products || []).slice(0,3)
+    .map(p => `#${p.id} ${p.name || ""} (${p.platform || "local"})`).join("; ");
   box.innerHTML = `<div class="surface"><div class="section-head"><h3>${esc(r.template)}</h3>
-      <span class="muted">${pill("test", "PARTIAL")} · ${esc(r.generated_at || "")}</span></div>
+      <span class="muted">${pill("test", r.data_status === "BLOCKED" ? "BLOCKED" : "PARTIAL")} · ${esc(r.generated_at || "")}</span></div>
     <p class="muted">${steps}</p><p class="muted">${esc(counts)}</p>
     <p>Mục tiêu "${esc(goal)}" đã đi qua ${(r.steps || []).length} bước local, không generation call.</p>
+    ${r.data_status === "BLOCKED" ? `<p role="alert">Thiếu dữ liệu đúng phạm vi: ${esc((r.missing || []).join(", "))}. Không phân tích ngành hàng khác.</p>` : ""}
     <div class="actions"><button class="btn primary" onclick="openSavedResult('${esc(r.result_id)}')">Mở báo cáo đầy đủ</button>
-      <button class="btn ghost" onclick="go('ai',true)">Phân tích sâu bằng AI</button></div>
+      <button class="btn ghost" id="handoff-ai" onclick="handoffResearchToAI()">Phân tích sâu bằng AI</button></div>
+    <p class="muted">Research ID: ${esc(r.research_id)} · evidence: ${esc(summary || "không có sản phẩm trong scope")}</p>
     <p class="muted">Hành động tiếp theo: ${esc((r.business_actions || []).join(" · "))}</p></div>`;
 }
 window.runWorkflow = runWorkflow;
+async function handoffResearchToAI(){
+  const h = window._aiResearchHandoff;
+  if (!h) return;
+  setAiMode("deep_research");
+  window._chatFocusProductId = (h.snapshot?.products || [])[0]?.id || null;
+  window._chatAddedContexts = ["product"];
+  // Navigation only: no api('/api/ai/chat') call here.
+  await go("ai", true);
+  const input = $("#chat-input");
+  if (input) {
+    input.value = `Tiếp tục nghiên cứu "${h.goal}" · Research ID ${h.research_id}. `
+      + `Chỉ dùng evidence snapshot đã chuyển giao (${(h.snapshot?.products || []).length} sản phẩm, `
+      + `${(h.snapshot?.reviews || []).length} review). Không nhập lại câu hỏi.`;
+    input.focus();
+  }
+  const hint = $("#ai-mode-hint");
+  if (hint) hint.textContent = `Đã chuyển Research ID ${h.research_id} kèm evidence snapshot. Bấm Gửi để tạo tối đa 1 generation call.`;
+}
+window.handoffResearchToAI = handoffResearchToAI;
 
 async function toggleWatch(id, active){
   const r = active ? await api(`/api/watchlist/${id}`, {method:"DELETE"})

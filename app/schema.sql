@@ -145,6 +145,8 @@ CREATE TABLE IF NOT EXISTS ai_saved_results (
     title TEXT NOT NULL,
     content TEXT NOT NULL,
     source TEXT,
+    evidence_json TEXT,
+    scope_json TEXT,
     data_version TEXT NOT NULL,
     created_at TEXT NOT NULL
 );

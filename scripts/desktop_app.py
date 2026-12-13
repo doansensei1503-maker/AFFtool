@@ -47,6 +47,16 @@ def log(*a):
         pass
 
 
+def native_error(title: str, message: str) -> None:
+    """Show a native Windows dialog. No CMD window, no browser fallback."""
+    log(f"{title}: {message}")
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, str(message)[:800], str(title)[:120], 0x10)
+        except Exception:
+            pass
+
+
 def acquire_mutex() -> bool:
     """Atomic single-instance guard on Windows. Returns False if already running."""
     if sys.platform != "win32":
@@ -99,10 +109,11 @@ def save_geometry(window) -> None:
 
 def main() -> int:
     if not acquire_mutex():
-        log("AFFtool đang chạy trong cửa sổ khác. Không mở thêm bản thứ hai.")
+        native_error("AFFtool", "AFFtool đang chạy trong cửa sổ khác. Không mở thêm bản thứ hai.")
         return 2
     if not port_free():
-        log(f"Cổng {PORT} bị chiếm bởi tiến trình khác – không sử dụng nhầm. Đổi AFFTOOL_PORT nếu cần.")
+        native_error("AFFtool", f"Cổng {PORT} bị chiếm bởi tiến trình khác. "
+                                "Đóng ứng dụng đó hoặc liên hệ quản trị; AFFtool không dùng cổng của tiến trình lạ.")
         return 3
 
     from app import create_app, __version__
@@ -112,7 +123,8 @@ def main() -> int:
                                           clear_untrusted_proxy_headers=True),
                      daemon=True).start()
     if not health_ok():
-        log("Backend không sẵn sàng hoặc sai định danh – không mở cửa sổ.")
+        native_error("AFFtool", "Backend không khởi động hoặc sai định danh. "
+                                "Không mở cửa sổ và không mở trình duyệt thay thế. Vui lòng cài đặt lại AFFtool.")
         return 4
     log(f"AFFtool Desktop v{__version__} ready at {HEALTH}")
 
@@ -153,6 +165,10 @@ def main() -> int:
     try:
         # Edge Chromium (WebView2) is the preferred hardened backend on Win10/11.
         webview.start(gui="edgechromium", private_mode=True, debug=False)
+    except Exception as e:
+        native_error("AFFtool", f"Không khởi động được cửa sổ desktop: {type(e).__name__}. "
+                                "Không chuyển sang Chrome. Vui lòng cài đặt lại WebView2/AFFtool.")
+        return 5
     finally:
         save_geometry(owner["w"])
     return 0

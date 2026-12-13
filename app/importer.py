@@ -96,21 +96,39 @@ def parse_row(raw: dict, default_source: str = "csv") -> tuple[dict | None, str 
 
 
 def _find_duplicate(conn, row: dict):
-    """Duplicate = same (platform, product_id) when product_id exists,
-    otherwise same name + platform + price."""
-    if row.get("product_id"):
+    """Canonical duplicate check: listing ID first, then shop+listing, then URL.
+
+    Same product NAME from two sellers is NOT a duplicate. Name alone is never
+    used as canonical identity.
+    """
+    platform = row.get("platform") or ""
+    pid = str(row.get("product_id") or "").strip()
+    shop = str(row.get("shop_id") or "").strip()
+    if pid and shop:
         found = conn.execute(
-            "SELECT id FROM products WHERE product_id=? AND COALESCE(platform,'')=COALESCE(?,'')",
-            (row["product_id"], row.get("platform"))).fetchone()
-        if found:
-            return found[0]
-    if row.get("name"):
+            "SELECT id FROM products WHERE product_id=? AND COALESCE(shop_id,'')=? "
+            "AND COALESCE(platform,'')=?", (pid, shop, platform)).fetchone()
+        return found[0] if found else None
+    if pid:
+        found = conn.execute(
+            "SELECT id FROM products WHERE product_id=? AND COALESCE(platform,'')=?",
+            (pid, platform)).fetchone()
+        return found[0] if found else None
+    url = str(row.get("source_url") or row.get("product_url") or "").strip()
+    if url:
+        found = conn.execute(
+            "SELECT id FROM products WHERE COALESCE(source_url,'')=? OR COALESCE(product_url,'')=?",
+            (url, url)).fetchone()
+        return found[0] if found else None
+    # Legacy CSV without ANY identity columns: name+platform+price is the only
+    # available signal. Rows with listing/shop/URL never reach this fallback,
+    # so two sellers offering the same title are never merged.
+    if row.get("name") and not (row.get("product_id") or row.get("shop_id") or url):
         found = conn.execute(
             """SELECT id FROM products WHERE name=? AND COALESCE(platform,'')=COALESCE(?,'')
                AND COALESCE(price,-1)=COALESCE(?,-1)""",
-            (row["name"], row.get("platform"), row.get("price"))).fetchone()
-        if found:
-            return found[0]
+            (row["name"], platform, row.get("price"))).fetchone()
+        return found[0] if found else None
     return None
 
 

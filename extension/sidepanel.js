@@ -37,6 +37,11 @@
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab) { if (src) src.textContent = "Không có tab đang hoạt động."; return; }
+      if (lastCapture && lastCapture.tabId != null && tab.id !== lastCapture.tabId) {
+        lastCapture = null;
+        C.renderCapture(null);
+        updateAiContext();
+      }
       const platform = C.detectPlatform(tab.url);
       const label = (C.PLATFORM_LABELS && C.PLATFORM_LABELS[platform]) || platform;
       if (src) src.textContent = `Nguồn: ${label} · ${(tab.title || "").slice(0, 90)}`;
@@ -63,6 +68,8 @@
       return null;
     }
     lastCapture = r;
+    lastCapture.capturedAt = new Date().toISOString();
+    if (!lastCapture.tabId && tab) lastCapture.tabId = tab.id;
     C.renderCapture(r);
     const notes = (r.limitations || []).join(" ");
     if (out) out.textContent = notes;
@@ -80,9 +87,57 @@
     return r;
   }
 
-  // Minimal confirm wrapper (window.confirm is blocked inside some side panels).
+  // Fail-closed in-panel confirmation. window.confirm is unavailable/blocked
+  // in many side panels; a failed dialog must NEVER be treated as approval.
   function confirmAction(message) {
-    try { return Promise.resolve(window.confirm(message)); } catch { return Promise.resolve(true); }
+    return new Promise((resolve) => {
+      try {
+        let box = $("#afftool-confirm");
+        if (!box) {
+          box = document.createElement("div");
+          box.id = "afftool-confirm";
+          box.setAttribute("role", "dialog");
+          box.setAttribute("aria-modal", "true");
+          box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;"
+            + "align-items:center;justify-content:center;z-index:99999;padding:16px";
+          const card = document.createElement("div");
+          card.className = "surface";
+          card.style.cssText = "background:#fff;color:#111;padding:16px;border-radius:10px;max-width:320px";
+          const text = document.createElement("p");
+          text.id = "afftool-confirm-text";
+          const actions = document.createElement("div");
+          actions.className = "actions";
+          const yes = document.createElement("button");
+          yes.id = "afftool-confirm-yes";
+          yes.className = "btn primary";
+          yes.textContent = "Xác nhận";
+          const no = document.createElement("button");
+          no.id = "afftool-confirm-no";
+          no.className = "btn ghost";
+          no.textContent = "Hủy";
+          actions.append(yes, no);
+          card.append(text, actions);
+          box.appendChild(card);
+          document.body.appendChild(box);
+        }
+        $("#afftool-confirm-text").textContent = String(message || "");
+        box.hidden = false;
+        box.style.display = "flex";
+        const yes = $("#afftool-confirm-yes");
+        const no = $("#afftool-confirm-no");
+        const finish = (ok) => {
+          box.hidden = true;
+          box.style.display = "none";
+          yes.onclick = null; no.onclick = null;
+          resolve(Boolean(ok));
+        };
+        yes.onclick = () => finish(true);
+        no.onclick = () => finish(false);
+        yes.focus();
+      } catch {
+        resolve(false); // never auto-approve on dialog failure
+      }
+    });
   }
 
   function updateAiContext() {
@@ -209,15 +264,29 @@
       },
     });
     globalThis.__afftoolChat = chat;
+    void chat.restore().then((restored) => {
+      if (!restored || !out || chat.state === "IDLE") return;
+      if (chat.answer) appendLine(out, "assistant", chat.answer);
+      appendLine(out, "error", "Đã khôi phục trạng thái trước đó. Không gửi lại request chưa xác định kết quả.");
+    });
 
     sendBtn?.addEventListener("click", async () => {
       const message = ($("#a-q") && $("#a-q").value.trim()) || "";
       if (!message) return;
+      let p = lastCapture && lastCapture.product;
+      if (p) {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab || (lastCapture.tabId != null && tab.id !== lastCapture.tabId)) {
+          lastCapture = null; p = null; C.renderCapture(null); updateAiContext();
+        }
+      }
       if (out) appendLine(out, "user", message);
-      const p = lastCapture && lastCapture.product;
       await chat.sendMessage(message, {
+        // Saved products use their Product ID; unsaved page snapshots are sent
+        // explicitly as evidence, with no manual ID required.
         contexts: p && p.id ? ["product"] : [],
         productId: p && p.id ? p.id : null,
+        pageSnapshot: p && !p.id ? { ...p, captured_at: lastCapture?.capturedAt || "" } : null,
       });
     });
     stopBtn?.addEventListener("click", () => chat.stop());

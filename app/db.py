@@ -54,6 +54,9 @@ MIGRATIONS = (
     ("ai_task_runs", "gateway_confirmed", "INTEGER DEFAULT 0"),
     ("ai_task_runs", "risk_note", "TEXT"),
     ("ai_task_runs", "reservation_id", "TEXT"),
+    # D84ED49: compact evidence snapshot carried from Research to AI Workspace.
+    ("ai_saved_results", "evidence_json", "TEXT"),
+    ("ai_saved_results", "scope_json", "TEXT"),
 )
 
 # One-time DATA migrations (idempotent, run after the schema exists, always

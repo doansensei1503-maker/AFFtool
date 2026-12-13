@@ -84,6 +84,13 @@ function validateBody(pathname, body) {
         !/^\d+$/.test(String(body.product_id))) return "invalid product_id";
     if (body.task_id != null && (typeof body.task_id !== "string" || body.task_id.length > 120)) return "invalid task_id";
     if (body.request_id != null && (typeof body.request_id !== "string" || body.request_id.length > 120)) return "invalid request_id";
+    if (body.page_snapshot != null) {
+      if (typeof body.page_snapshot !== "object" || Array.isArray(body.page_snapshot)) return "invalid page_snapshot";
+      const s = body.page_snapshot;
+      if (s.name != null && (typeof s.name !== "string" || s.name.length > 200)) return "invalid page_snapshot name";
+      if (s.price != null && (typeof s.price !== "number" || !Number.isFinite(s.price))) return "invalid page_snapshot price";
+      if (s.source_url != null && !/^https?:\/\//i.test(String(s.source_url))) return "invalid page_snapshot URL";
+    }
   }
   if (pathname === "/api/ai/saved-results" && !String(body.content || "").trim()) return "invalid saved result content";
   if (pathname === "/api/ai/conversations" && body.title != null &&

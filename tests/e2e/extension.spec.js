@@ -54,7 +54,7 @@ function startFixture() {
 // A slow /api/ai/chat keeps the task in flight so Stop has something to cancel.
 function startMockCore() {
   return new Promise((resolve) => {
-    const state = { calls: [], chatCalls: 0, failChat: false };
+    const state = { calls: [], chatCalls: 0, failChat: false, lastChatBody: null };
     const srv = http.createServer((req, res) => {
       const url = req.url.split("?")[0];
       state.calls.push(url);
@@ -67,6 +67,9 @@ function startMockCore() {
       if (url === "/api/ai/conversations" && req.method === "POST") return send(201, { id: 77, title: "mock" });
       if (url === "/api/ai/chat") {
         state.chatCalls++;
+        let raw = "";
+        req.on("data", (c) => { raw += c; });
+        req.on("end", () => { try { state.lastChatBody = JSON.parse(raw); } catch { /* ignore */ } });
         if (state.failChat) return send(500, { ok: false, error: "boom", error_class: "PROVIDER_ERROR" });
         // Never answer: the test cancels first.
         return;
@@ -83,6 +86,7 @@ function startMockCore() {
       url: `http://127.0.0.1:${srv.address().port}`,
       get calls() { return state.calls; },
       get chatCalls() { return state.chatCalls; },
+      get lastChatBody() { return state.lastChatBody; },
       set failChat(v) { state.failChat = v; },
       close: () => new Promise((r) => srv.close(r)),
     }));
@@ -228,9 +232,32 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
     const mock = await startMockCore();
     try {
       await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), mock.url);
+      // Unsaved snapshot analysis: activate another fixture tab, capture WITHOUT
+      // saving, and confirm no Product ID is required and no AI call is made
+      // by capture/tab identification alone.
+      await panel.evaluate(async () => {
+        const tabs = await chrome.tabs.query({});
+        const fx = tabs.find((t) => t.url && t.url.includes("/second"));
+        await chrome.tabs.update(fx.id, { active: true });
+        document.querySelector("#btn-capture").click();
+      });
+      await expect(panel.locator("#c-name")).toHaveValue(/Second/);
+      await expect(panel.locator("#ai-context")).toContainText("chưa có ID");
+      expect(mock.chatCalls).toBe(0);
+
+      // Fail-closed in-panel confirmation: cancel must not approve saving.
+      await panel.click("#btn-capture-save");
+      await expect(panel.locator("#afftool-confirm")).toBeVisible();
+      await panel.click("#afftool-confirm-no");
+      await expect(panel.locator("#afftool-confirm")).toBeHidden();
+      await expect(panel.locator("#ai-context")).toContainText("chưa có ID");
+
       await panel.click('.tabs button[data-tab="ai"]');
-      await panel.fill("#a-q", "phân tích sản phẩm này");
+      await panel.fill("#a-q", "phân tích snapshot chưa lưu");
       await panel.click("#btn-analyze");
+      await expect.poll(() => mock.lastChatBody).toBeTruthy();
+      expect(mock.lastChatBody.product_id).toBe(null);
+      expect(mock.lastChatBody.page_snapshot.name).toContain("Second");
       await expect(panel.locator("#btn-analyze")).toBeDisabled(); // single-flight lock
       await panel.click("#btn-analyze", { force: true }).catch(() => {});
       await panel.click("#btn-analyze-stop");

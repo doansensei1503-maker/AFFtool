@@ -408,10 +408,15 @@ class UsageStore:
     def __init__(self, conn_factory):
         self._conn_factory = conn_factory
 
-    def _insert(self, result_or_fields: dict) -> None:
-        """Single write path — keeps all request fields consistent."""
+    def _insert(self, result_or_fields: dict, conn=None) -> None:
+        """Single write path — persistence failures are NEVER swallowed.
+
+        With no explicit connection the caller owns the transaction; callers
+        that need atomic usage+reservation settlement pass one `conn`.
+        """
+        own = conn is None
+        conn = conn or self._conn_factory()
         try:
-            conn = self._conn_factory()
             conn.execute(
                 """INSERT INTO ai_usage (day, ts_utc, ts_local, task_id, conversation_id,
                    module, provider, model, protocol, request_id,
@@ -425,21 +430,28 @@ class UsageStore:
                    :cache_write_tokens,:stop_reason,:status_code,:retry_count,:latency_ms,
                    :estimated_cost,:provider_cost,:ok,:error,:error_class,:usage_mismatch)""",
                 result_or_fields)
-            conn.commit()
-        except Exception:  # noqa: BLE001 - usage logging must never break the app
-            pass
+            if own:
+                conn.commit()
+        except Exception:
+            if own:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
 
-    def record(self, result: AIResult, cost: float | None, meta: dict | None = None) -> None:
+    @staticmethod
+    def _fields(result: AIResult, cost: float | None, meta: dict | None) -> dict:
         meta = meta or {}
         usage = meta.get("usage") or {}
-        fields = dict(
+        return dict(
             day=_today(), ts_utc=_now_iso(), ts_local=_now_local(),
             task_id=str(meta.get("task_id") or "")[:64],
             conversation_id=str(meta.get("conversation_id") or "")[:64],
             module=str(meta.get("module") or "")[:64],
             provider=result.provider or "none", model=result.model,
             protocol=meta.get("protocol") or "anthropic",
-            request_id=result.request_id or "",
+            request_id=str(result.request_id or meta.get("request_id") or "")[:64],
             payload_bytes=int(meta.get("payload_bytes") or 0),
             max_tokens=int(meta.get("max_tokens") or 0),
             est_input_tokens=int(meta.get("est_input_tokens") or 0),
@@ -457,7 +469,45 @@ class UsageStore:
             error_class=result.error_class or "",
             usage_mismatch=1 if meta.get("usage_mismatch") else 0,
         )
-        self._insert(fields)
+
+    def record(self, result: AIResult, cost: float | None, meta: dict | None = None) -> None:
+        """Persist usage. Raises on failure; the caller must retain the hold."""
+        self._insert(self._fields(result, cost, meta))
+
+    def record_and_settle(self, result: AIResult, cost: float | None, meta: dict | None,
+                          reservation_id: str | None) -> None:
+        """Atomically persist usage AND settle the matching reservation.
+
+        On any failure the entire transaction is rolled back and the hold is
+        explicitly marked uncertain in a separate committed transaction. The
+        error is re-raised so callers never report a safe budget.
+        """
+        conn = self._conn_factory()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._insert(self._fields(result, cost, meta), conn=conn)
+            if reservation_id:
+                cur = conn.execute(
+                    "UPDATE ai_reservations SET settled_at=?,updated_at=? "
+                    "WHERE reservation_id=? AND settled_at IS NULL",
+                    (_now_iso(), _now_iso(), reservation_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError("reservation_missing_or_already_settled")
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if reservation_id:
+                try:
+                    conn.execute("UPDATE ai_reservations SET uncertain=1,updated_at=? "
+                                 "WHERE reservation_id=? AND settled_at IS NULL",
+                                 (_now_iso(), reservation_id))
+                    conn.commit()
+                except Exception:
+                    pass
+            raise
 
     def record_external(self, provider: str, model: str, input_tokens: int, output_tokens: int,
                         cost: float | None, ok: bool, error: str = "", **meta) -> None:
@@ -535,11 +585,15 @@ class UsageStore:
         row = conn.execute(
             "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COUNT(*) "
             "FROM ai_usage WHERE day=?", (_today(),)).fetchone()
+        # A hold whose request already produced an ai_usage row is NOT a second
+        # request: it is the same request awaiting settlement.
         res = conn.execute(
-            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
-            "COALESCE(SUM(CASE WHEN estimated_cost IS NULL THEN 0 ELSE estimated_cost END),0), "
-            "SUM(CASE WHEN estimated_cost IS NULL THEN 1 ELSE 0 END) "
-            "FROM ai_reservations WHERE settled_at IS NULL").fetchone()
+            "SELECT COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.output_tokens),0), "
+            "COALESCE(SUM(CASE WHEN r.estimated_cost IS NULL THEN 0 ELSE r.estimated_cost END),0), "
+            "SUM(CASE WHEN r.estimated_cost IS NULL THEN 1 ELSE 0 END), COUNT(*) "
+            "FROM ai_reservations r WHERE r.settled_at IS NULL AND NOT EXISTS "
+            "(SELECT 1 FROM ai_usage u WHERE u.day=? AND u.request_id=r.request_id)",
+            (_today(),)).fetchone()
         mismatches = conn.execute(
             "SELECT id FROM ai_usage WHERE usage_mismatch=1").fetchall()
         spent = conn.execute(
@@ -548,7 +602,9 @@ class UsageStore:
         acknowledged = self.acknowledged_ids()
         return {
             "input": int(row[0] or 0), "output": int(row[1] or 0),
-            "requests": int(row[2] or 0),
+            "requests": int(row[2] or 0) + int(res[4] or 0),
+            "requests_recorded": int(row[2] or 0),
+            "requests_reserved": int(res[4] or 0),
             "spent": float(spent or 0.0),
             "mismatch": sum(1 for r in mismatches if r[0] not in acknowledged),
             "reserved_input": int(res[0] or 0), "reserved_output": int(res[1] or 0),
@@ -605,6 +661,48 @@ class UsageStore:
         except Exception:
             conn.rollback()
             raise
+
+    def reconcile_reservation(self, reservation_id: str, *, task_id: str, request_id: str,
+                              input_tokens: int = 0, output_tokens: int = 0,
+                              cost: float | None = None, note: str = "") -> bool:
+        """Explicit user reconciliation. Never touches HELD/generation state.
+
+        Records ACTUAL usage when supplied and releases the hold in ONE
+        transaction. Returns True only when the database confirmed the update.
+        """
+        conn = self._conn_factory()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM ai_reservations WHERE reservation_id=? AND settled_at IS NULL",
+                (reservation_id,)).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            if input_tokens or output_tokens or cost is not None:
+                conn.execute(
+                    """INSERT INTO ai_usage
+                       (day,ts_utc,ts_local,task_id,conversation_id,module,provider,model,protocol,
+                        request_id,payload_bytes,max_tokens,est_input_tokens,input_tokens,output_tokens,
+                        cache_read_tokens,cache_write_tokens,stop_reason,status_code,retry_count,
+                        latency_ms,estimated_cost,provider_cost,ok,error,error_class,usage_mismatch)
+                       VALUES (?,?,?,?,'','reconcile','unknown','unknown','anthropic',?,0,0,0,?,?,
+                               0,0,'',NULL,0,0,?, -1,0,?, 'reconcile',0)""",
+                    (_today(), _now_iso(), _now_local(), task_id[:64], request_id[:64],
+                     int(input_tokens or 0), int(output_tokens or 0),
+                     cost if cost is not None else -1.0, note[:300]))
+            cur = conn.execute("UPDATE ai_reservations SET settled_at=?,updated_at=? "
+                               "WHERE reservation_id=? AND settled_at IS NULL",
+                               (_now_iso(), _now_iso(), reservation_id))
+            confirmed = cur.rowcount == 1
+            conn.commit() if confirmed else conn.rollback()
+            return confirmed
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
 
     def reservations_for(self, *, task_id: str = "", request_id: str = "") -> list[dict]:
         conn = self._conn_factory()
@@ -1042,15 +1140,21 @@ class AIProviderManager:
                 em = dict(meta, payload_bytes=len(prompt.encode("utf-8")),
                           est_input_tokens=self.estimate_tokens(prompt), max_tokens=max_tokens,
                           usage_mismatch=usage_mismatch(max_tokens, result.usage))
-                self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
             mismatch = usage_mismatch(max_tokens, result.usage)
             usage_known = (isinstance(result.usage, dict)
                            and "input_tokens" in result.usage
                            and "output_tokens" in result.usage)
-            # Uncertain transport outcome or unknown usage keeps the hold.
-            self.settle(rid, uncertain=(
-                not result.ok and result.error_class in ("timeout", "network"))
-                or mismatch or not usage_known)
+            uncertain = ((not result.ok and result.error_class in ("timeout", "network"))
+                         or mismatch or not usage_known)
+            if uncertain:
+                self.settle(rid, uncertain=True)
+            elif self.usage_store:
+                # Usage and settlement are one transaction. A persist error
+                # propagates and leaves the hold uncertain.
+                self.usage_store.record_and_settle(
+                    result, self.known_cost(result) if result.ok else None, em, rid)
+            else:
+                self.settle(rid)
             return result
         except Exception as exc:  # noqa: BLE001
             self.settle(rid, uncertain=True)
@@ -1081,7 +1185,6 @@ class AIProviderManager:
                           est_input_tokens=self.estimate_tokens(prompt),
                           max_tokens=max_tokens,
                           usage_mismatch=usage_mismatch(max_tokens, result.usage))
-                self.usage_store.record(result, self.known_cost(result) if result.ok else None, em)
             breaker.record(result.ok)
             if result.error_class == "rate_limit":
                 self._rate_blocked_until = time.time() + 60.0
@@ -1094,7 +1197,15 @@ class AIProviderManager:
             uncertain = provider.paid and (
                 (not result.ok and result.error_class in ("timeout", "network"))
                 or mismatch or not usage_known)
-            self.settle(rid, uncertain=uncertain)
+            if uncertain:
+                self.settle(rid, uncertain=True)
+            elif provider.paid and self.usage_store:
+                # Persist usage + release reservation atomically. Any DB error
+                # re-raises to the outer handler which keeps the hold uncertain.
+                self.usage_store.record_and_settle(
+                    result, self.known_cost(result) if result.ok else None, em, rid)
+            elif provider.paid:
+                self.settle(rid)
             return result
         except Exception as exc:  # noqa: BLE001
             breaker.record(False)

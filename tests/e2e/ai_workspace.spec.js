@@ -97,3 +97,22 @@ test('Hỏi AI and Nghiên cứu sâu share one chat pipeline with explicit scop
   await expect(page.locator('#chat-msgs')).toContainText('Câu trả lời dùng chung pipeline.');
   expect(chatCalls).toBe(1);
 });
+
+test('research handoff carries research ID and evidence with zero generation on navigation', async ({ page }) => {
+  let chatCalls = 0;
+  await page.route('**/api/ai/chat', route => { chatCalls += 1; route.abort(); });
+  await page.goto('/#research');
+  await page.waitForFunction(() => typeof window.handoffResearchToAI === 'function');
+  await page.evaluate(() => {
+    window._aiResearchHandoff = {
+      research_id: 'research-e2e', goal: 'nghiên cứu đồ gia dụng', scope: { category: 'đồ gia dụng' },
+      snapshot: { products: [{ id: 1, name: 'Nồi chiên', platform: 'shopee' }], reviews: [] },
+      data_version: 'v1'
+    };
+    window.handoffResearchToAI();
+  });
+  await expect(page.locator('#chat-input')).toHaveValue(/research-e2e/);
+  await expect(page.locator('#mode-deep')).toHaveClass(/active/);
+  await expect(page.locator('#ai-mode-hint')).toContainText('evidence snapshot');
+  expect(chatCalls).toBe(0); // only UI navigation, no generation
+});

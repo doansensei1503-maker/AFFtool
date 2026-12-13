@@ -193,6 +193,36 @@ def score_product(p: dict, weights: dict | None = None) -> dict:
     }
 
 
+def rank_products(products: list[dict]) -> dict:
+    """Evidence-gated ranking. A score alone never makes a recommendation.
+
+    Returns two explicit tiers plus invalid/out-of-range values. Scores are
+    heuristic relative ranks, never revenue forecasts.
+    """
+    def in_range(p, field, lo, hi):
+        v = p.get(field)
+        return isinstance(v, (int, float)) and lo <= v <= hi
+
+    sufficient, insufficient, invalid = [], [], []
+    for p in products:
+        s = score_product(p)
+        bad = (not in_range(p, "price", 0, 10**12)
+               or not in_range(p, "commission_rate", 0, 100)
+               or (p.get("rating") is not None and not in_range(p, "rating", 0, 5))
+               or (p.get("confidence") is not None and not in_range(p, "confidence", 0, 1)))
+        if bad:
+            invalid.append(p)
+            continue
+        comps = s.get("components") or {}
+        evidence_ok = (s.get("completeness", 0) >= 0.7 and s.get("confidence", 0) >= 0.5
+                       and all(comps.get(k) is not None for k in ESSENTIAL_FOR_HIGH))
+        (sufficient if evidence_ok else insufficient).append((p, s))
+    key = lambda x: (x[1]["score"] is None, -(x[1]["score"] or 0))
+    return {"sufficient": sorted(sufficient, key=key),
+            "insufficient": sorted(insufficient, key=key),
+            "invalid": invalid}
+
+
 LABELS = (
     (75.0, "high_opportunity"),
     (55.0, "test_required"),

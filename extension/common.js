@@ -253,7 +253,7 @@ async function extractTabProduct(tab) {
   limitations.push("Hoa hồng không công khai trên trang sản phẩm – nhập từ dữ liệu affiliate của bạn.");
   return {
     ok: true, platform, source: PLATFORM_LABELS[platform] || platform,
-    url: tab.url, title: tab.title || product.name, product, limitations,
+    url: tab.url, title: tab.title || product.name, tabId: tab ? tab.id : null, product, limitations,
   };
 }
 
@@ -342,7 +342,8 @@ function makeTaskId(now = Date.now(), rand = Math.random) {
   return `task-${now}-${rand().toString(36).slice(2, 6)}`;
 }
 
-function buildChatPayload({ message, conversationId = null, contexts = [], productId = null, requestId, taskId }) {
+function buildChatPayload({ message, conversationId = null, contexts = [], productId = null, requestId, taskId, pageSnapshot = null }) {
+  const snapshot = pageSnapshot && typeof pageSnapshot === "object" ? pageSnapshot : null;
   return {
     message,
     conversation_id: conversationId || null,
@@ -350,6 +351,18 @@ function buildChatPayload({ message, conversationId = null, contexts = [], produ
     product_id: productId == null ? null : productId,
     request_id: requestId,
     task_id: taskId,
+    // Unsaved page snapshot: explicit, user-initiated context. Never generated
+    // automatically by capture or tab identification.
+    ...(snapshot ? { page_snapshot: {
+      name: String(snapshot.name || "").slice(0, 200),
+      price: snapshot.price == null ? null : Number(snapshot.price),
+      currency: String(snapshot.currency || "").slice(0, 12),
+      rating: snapshot.rating == null ? null : Number(snapshot.rating),
+      platform: String(snapshot.platform || "").slice(0, 40),
+      source_url: String(snapshot.source_url || snapshot.product_url || "").slice(0, 500),
+      captured_at: String(snapshot.captured_at || "").slice(0, 40),
+      saved_product_id: snapshot.id == null ? null : snapshot.id
+    } } : {})
   };
 }
 
@@ -390,6 +403,40 @@ class ChatSession {
   emit(state, text, extra = {}) {
     this.state = state;
     this.onChange({ state, text: text || CHAT_STATE_TEXT[state] || "", ...extra });
+    if (this.storage && state !== "PREPARING") { void this.remember(); }
+  }
+
+  async restore() {
+    if (!this.storage) return null;
+    try {
+      const s = await this.storage.get(["chatConversationId", "afftoolChatTaskId",
+                                        "afftoolChatRequestId", "afftoolChatAnswer",
+                                        "afftoolChatState", "afftoolChatMessage"]);
+      if (!s) return null;
+      this.conversationId = s.chatConversationId || null;
+      this.taskId = s.afftoolChatTaskId || null;
+      this.requestId = s.afftoolChatRequestId || null;
+      this.answer = s.afftoolChatAnswer || "";
+      this.message = s.afftoolChatMessage || "";
+      const state = s.afftoolChatState;
+      // A task that was in-flight when the panel closed is UNKNOWN, never
+      // resent automatically.
+      this.emit(isBusyState(state) ? "UNKNOWN" : (state || "IDLE"),
+                "Đã khôi phục hội thoại/tác vụ. Không gửi lại request chưa xác định kết quả.");
+      return { conversationId: this.conversationId, taskId: this.taskId, state };
+    } catch {
+      return null;
+    }
+  }
+
+  async remember() {
+    if (!this.storage) return;
+    try {
+      await this.storage.set({ chatConversationId: this.conversationId,
+        afftoolChatTaskId: this.taskId, afftoolChatRequestId: this.requestId,
+        afftoolChatAnswer: this.answer, afftoolChatState: this.state,
+        afftoolChatMessage: this.message });
+    } catch { /* storage may be unavailable */ }
   }
 
   async ensureConversation() {
@@ -413,7 +460,7 @@ class ChatSession {
     return this.conversationId;
   }
 
-  async sendMessage(message, { contexts = [], productId = null } = {}) {
+  async sendMessage(message, { contexts = [], productId = null, pageSnapshot = null } = {}) {
     // Single-flight: set the lock BEFORE the first await.
     if (this.lock || isBusyState(this.state)) return { ok: false, locked: true };
     this.lock = true;
@@ -428,7 +475,7 @@ class ChatSession {
     try {
       const conversationId = await this.ensureConversation();
       if (this.cancelled || this.requestId !== requestId) return { ok: false, cancelled: true };
-      const payload = buildChatPayload({ message, conversationId, contexts, productId, requestId, taskId });
+      const payload = buildChatPayload({ message, conversationId, contexts, productId, requestId, taskId, pageSnapshot });
       this.emit("GENERATING", CHAT_STATE_TEXT.GENERATING, { requestId, taskId });
       const res = await this.send({ type: "API", path: "/api/ai/chat",
         opts: { method: "POST", headers: { "X-Request-ID": requestId }, body: payload } });
@@ -472,11 +519,14 @@ class ChatSession {
     // Tell the backend only after the transport is genuinely aborted.
     const done = await this.send({ type: "API", path: `/api/ai/tasks/${taskId}/transport-cancelled`,
       opts: { method: "POST", body: {} } });
-    const risk = (done && done.data && done.data.risk_note) ||
-      "Transport đã hủy; gateway có thể vẫn sinh token. Không tự gửi lại.";
+    const confirmed = Boolean(done && done.ok && done.data && (done.data.state === "RECONCILING" ||
+      done.data.transport_cancelled === true || done.data.ok === true));
+    const risk = confirmed
+      ? ((done.data && done.data.risk_note) || "Transport đã hủy; gateway có thể vẫn sinh token. Không tự gửi lại.")
+      : "Backend chưa xác nhận hủy transport. Không tự gửi lại; kiểm tra trạng thái tác vụ.";
     this.emit("UNKNOWN", risk);
-    this.error = { eclass: "UNKNOWN", text: risk };
-    return { ok: true, cancelled: true, taskId };
+    this.error = { eclass: "UNKNOWN", text: risk, backend_confirmed: confirmed };
+    return { ok: confirmed, cancelled: confirmed, taskId, backend_confirmed: confirmed };
   }
 
   async saveAnswer({ title, productId = null, source = "extension_chat" } = {}) {
@@ -712,8 +762,9 @@ async function initCommonPage() {
     if (!message) return;
     const captured = $("#capture-box") && $("#capture-box")._product;
     appendChatLine(chatOut, "user", message);
-    await chat.sendMessage(message, { contexts: captured ? ["product"] : [],
-      productId: captured && captured.id ? captured.id : null });
+    await chat.sendMessage(message, { contexts: captured && captured.id ? ["product"] : [],
+      productId: captured && captured.id ? captured.id : null,
+      pageSnapshot: captured && !captured.id ? captured : null });
   });
   $("#btn-analyze-stop")?.addEventListener("click", () => chat.stop());
   $("#a-save")?.addEventListener("click", async () => {
