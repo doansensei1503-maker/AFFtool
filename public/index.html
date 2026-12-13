@@ -3488,9 +3488,14 @@ function icon(name){
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
   const groups = [
-    ["Không gian làm việc", {overview:"Tổng quan", research:"Nghiên cứu", catalog:"Sản phẩm",
-      content:"Nội dung", performance:"Hiệu suất"}],
-    ["Tiện ích", {ai:"AFFtool AI", tasks:"Tác vụ", settings:"Cài đặt"}],
+    ["Tổng quan", {overview:"Tổng quan"}],
+    ["Sản phẩm", {catalog:"Sản phẩm", watchlist:"Danh sách theo dõi", compare:"So sánh"}],
+    ["Nghiên cứu thị trường", {research:"Nghiên cứu", hunter:"Marketplace"}],
+    ["Nội dung", {content:"Nội dung", studio:"Studio nội dung", calendar:"Lịch nội dung"}],
+    ["Chiến dịch", {operations:"Chiến dịch & tác vụ", performance:"Hiệu suất"}],
+    ["Tài chính", {profit:"Tài chính", worklog:"Nhật ký công việc"}],
+    ["AFFtool AI", {ai:"AFFtool AI"}],
+    ["Cài đặt", {settings:"Cài đặt"}],
   ];
   const allNames = Object.assign({}, ...groups.map(g => g[1]));
   nav.innerHTML = groups.map(([label, items]) =>
