@@ -400,7 +400,7 @@ const views = {
       <div class="surface">
         <div class="eyebrow">Mục tiêu nghiên cứu</div>
         <div class="actions" style="margin-top:9px">
-          <input id="research-input" placeholder="Từ khóa, ngành hàng hoặc URL" style="flex:1 1 280px" aria-label="Mục tiêu nghiên cứu">
+          <input id="research-input" placeholder="VD: nồi chiên shopee và tiktok dưới 500k" style="flex:1 1 280px" aria-label="Mục tiêu nghiên cứu" oninput="refreshScopeChips()">
           <select id="research-scope" aria-label="Phạm vi nghiên cứu" style="flex:0 0 auto">
             <option value="stored">Dữ liệu đã lưu</option>
             <option value="reviews">Kèm review</option>
@@ -413,6 +413,7 @@ const views = {
           <button class="btn ghost" onclick="openCompanion()">Capture từ web</button>
           <span class="tag">Không gọi AI khi mở trang</span>
         </div>
+        <div id="research-scope-chips" class="actions" aria-live="polite" style="margin-top:10px"></div>
         <p class="muted">Nguồn: sản phẩm đã lưu · review được phép · dữ liệu nhập · tab đã cấp quyền. Workflow dùng dữ liệu local; AI chỉ là bước tuỳ chọn do bạn bấm.</p>
         <div id="research-results" class="muted" role="status" aria-live="polite"></div>
       </div>
@@ -2981,6 +2982,39 @@ async function runLocalResearch(){
     : "Không có bản ghi local phù hợp. Không suy diện dữ liệu thị trường khi chưa có nguồn.";
 }
 
+async function refreshScopeChips(){
+  const host = $("#research-scope-chips");
+  const input = $("#research-input");
+  if (!host || !input) return;
+  const q = (input.value || "").trim();
+  if (!q) { host.innerHTML = ""; window._researchScope = {}; return; }
+  const r = await api(`/api/research/intent?q=${encodeURIComponent(q)}`).catch(() => null);
+  if (!r || !r.ok || (input.value || "").trim() !== q) return;
+  window._researchScope = r.scope || {};
+  host.innerHTML = (r.chips || []).map((c, i) => `<button type="button" class="pill" title="Nhấn để xóa chip"
+    onclick="removeScopeChip(${i})">${esc(c.label)}: ${esc(c.value)} ×</button>`).join("")
+    || `<span class="muted">Chưa nhận diện tiêu chí nào; nhập tự nhiên không cần điền form.</span>`;
+}
+window.refreshScopeChips = refreshScopeChips;
+window.removeScopeChip = function(i){
+  const host = $("#research-scope-chips");
+  const chip = host?.querySelectorAll("button")[i];
+  if (!chip) return;
+  const parts = chip.textContent.split(": ");
+  const value = (parts[1] || "").replace(/\s*×$/, "").trim();
+  const s = window._researchScope || {};
+  const key = parts[0] || "";
+  if (key.startsWith("Marketplace")) s.platforms = (s.platforms || []).filter(p => p !== value);
+  else if (key.startsWith("Tên sản phẩm")) s.keywords = (s.keywords || []).filter(k => k !== value);
+  else if (key.startsWith("Ngành hàng")) s.category = "";
+  else if (key.startsWith("Khoảng giá")) { s.price_min = null; s.price_max = null; }
+  else if (key.startsWith("Khoảng thời gian")) s.days = null;
+  else if (key.startsWith("Hoa hồng")) s.high_commission = false;
+  else if (key.startsWith("Cạnh tranh")) s.competition = "";
+  else if (key.startsWith("Nguồn")) s.saved_products = false;
+  else if (key.startsWith("URL")) s.url = "";
+  chip.remove();
+};
 async function runWorkflow(confirmed = false){
   const box = $("#research-results");
   if (!box) return;
@@ -2989,9 +3023,12 @@ async function runWorkflow(confirmed = false){
   if (!goal) { box.textContent = "Nhập mục tiêu nghiên cứu."; return; }
   window._pendingWorkflowGoal = goal;
   const scope = ($("#research-scope") && $("#research-scope").value) || "stored";
+  const detected = window._researchScope || {};
   box.innerHTML = `<p class="muted">Đang chạy template local…</p>`;
   const r = await api("/api/research/workflow", {method:"POST", timeoutMs:120000,
-    body: JSON.stringify({goal, scope: scope === "stored" ? undefined : scope, scope_confirmed: Boolean(confirmed)})}).
+    body: JSON.stringify({goal, scope: scope === "stored" ? undefined : scope,
+      scope_confirmed: Boolean(confirmed), parsed_scope: detected,
+      ai_calls: 0})}).
     catch(e => e.body || {ok:false, error: e.message || "Không chạy được workflow"});
   if (r.error_class === "SCOPE_SUGGESTION") {
     box.innerHTML = `<div class="surface"><b>${esc(r.template || "Phạm vi đề xuất")}</b>

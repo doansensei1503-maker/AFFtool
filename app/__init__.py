@@ -1234,6 +1234,14 @@ def create_app(config: dict | None = None) -> Flask:
             FROM ai_messages WHERE conversation_id=? ORDER BY id""", (cid,))
         return jsonify(rows)
 
+    @app.get("/api/research/intent")
+    def research_intent_preview():
+        """Zero-AI scope preview for editable chips."""
+        message = str(request.args.get("q") or request.args.get("goal") or "").strip()[:2000]
+        scope = rs.parse_research_scope({"goal": message})
+        return jsonify(ok=True, scope=scope, chips=rs.scope_chips(scope),
+                       ai_calls=0, generated_at=_now())
+
     @app.post("/api/ai/chat")
     def ai_chat():
         """Context-scoped assistant chat. Only user-selected data is attached."""
@@ -1317,7 +1325,8 @@ def create_app(config: dict | None = None) -> Flask:
             # Local-first deep research: compact evidence from REAL saved sources.
             # No market-size/search-volume invention; missing sources stay explicit.
             from app import research_scope as rs
-            scope_input = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+            scope_input = {**(data.get("parsed_scope") if isinstance(data.get("parsed_scope"), dict) else {}),
+                           **(data.get("scope") if isinstance(data.get("scope"), dict) else {})}
             research_id = str(data.get("research_id") or scope_input.get("research_id") or "")
             if not product_id and research_id:
                 saved = db.query(conn(), "SELECT scope_json,source FROM ai_saved_results WHERE research_id=? "
@@ -1714,6 +1723,8 @@ def create_app(config: dict | None = None) -> Flask:
         goal = str(d.get("goal") or d.get("message") or "").strip()
         from app import research_scope as rs
         scope = rs.parse_research_scope(d)
+        if scope.get("platforms") and not scope.get("platform"):
+            scope["platform"] = scope["platforms"][0]
         if d.get("scope") and isinstance(d["scope"], dict):
             goal = goal or str((d["scope"].get("goal") or "")).strip()
         if len(goal) < 3:

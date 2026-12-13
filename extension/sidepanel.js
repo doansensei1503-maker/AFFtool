@@ -217,7 +217,9 @@
     table.appendChild(t);
     if (out) {
       const s = cmp.summary;
-      out.textContent = `Đã so sánh ${s.count} tab · có giá: ${s.priced}` +
+      out.textContent = `${cmp.report.complete ? "So sánh đầy đủ" : "So sánh một phần"}: ` +
+        `đã chọn ${cmp.report.selected} · đọc ${cmp.report.read} · lỗi ${cmp.report.failed} · ` +
+        `có giá ${s.priced}` +
         (s.min_price != null ? ` · thấp nhất ${s.min_price.toLocaleString("vi-VN")}₫` : "") +
         (s.price_spread != null ? ` · chênh lệch ${s.price_spread.toLocaleString("vi-VN")}₫` : "") +
         " · số học local, không gọi AI.";
@@ -231,23 +233,35 @@
     const tabs = await chrome.tabs.query({ currentWindow: true });
     const byId = new Map((tabs || []).map((t) => [t.id, t]));
     const items = [];
-    const problems = [];
+    const failures = [];
+    const collectedAt = new Date().toISOString();
+    const FIELDS = ["name", "price", "commission_rate", "rating"];
     for (const id of selectedTabIds) {
       const tab = byId.get(id);
-      if (!tab) { problems.push("Tab đã đóng."); continue; }
+      if (!tab) { failures.push(`${id}: tab đã đóng`); continue; }
       const r = await C.extractTabProduct(tab);
-      if (!r.ok) { problems.push(`${tab.title || tab.url}: ${r.message}`); continue; }
-      items.push({ ...r.product, source: r.source, rating: r.product.rating });
+      if (!r.ok) { failures.push(`${tab.title || tab.url}: ${r.message || r.reason || "không đọc được"}`); continue; }
+      const missing = FIELDS.filter((k) => r.product[k] == null || r.product[k] === "");
+      items.push({ ...r.product, source: r.source, rating: r.product.rating,
+                   collectedAt: r.capturedAt || collectedAt, missingFields: missing });
     }
     const cmp = C.compareProducts(items);
+    cmp.report = {
+      selected: selectedTabIds.size, read: items.length, failed: failures.length,
+      failures, collectedAt,
+      sources: items.map((i) => i.source || "local"),
+      missingFields: items.flatMap((i) => i.missingFields.map((f) => `${i.name || i.url}: ${f}`)),
+      complete: failures.length === 0 && items.every((i) => i.missingFields.length === 0),
+    };
     renderComparison(cmp);
-    if (problems.length) {
-      const box = document.createElement("div");
-      box.className = "warn-box";
-      box.textContent = problems.join("\n");
-      const table = $("#compare-table");
-      if (table) table.prepend(box);
-    }
+    const box = document.createElement("div");
+    box.className = cmp.report.complete ? "pill" : "warn-box";
+    box.textContent = `Đã chọn ${cmp.report.selected} tab · đọc thành công ${cmp.report.read} · thất bại ${cmp.report.failed}` +
+      ` · nguồn: ${cmp.report.sources.join(", ") || "—"} · thiếu: ${cmp.report.missingFields.join(", ") || "không"}` +
+      ` · thời điểm ${collectedAt}`;
+    if (failures.length) box.textContent += "\n" + failures.join("\n");
+    const table = $("#compare-table");
+    if (table) table.prepend(box);
   }
 
   // ---- Core chat ----
