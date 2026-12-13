@@ -1368,7 +1368,7 @@ def create_app(config: dict | None = None) -> Flask:
         if isinstance(page_snapshot, dict):
             keep = {k: page_snapshot.get(k) for k in
                     ("name", "price", "currency", "rating", "platform", "source_url",
-                     "captured_at", "saved_product_id") if page_snapshot.get(k) is not None}
+                     "captured_at", "snapshot_signature", "saved_product_id") if page_snapshot.get(k) is not None}
             parts.append("Snapshot trang người dùng đang xem (CHƯA chắc đã lưu; KHÔNG phải dữ liệu marketplace verified): "
                          + json.dumps(keep, ensure_ascii=False, default=str)[:1200])
         if "finance" in contexts:
@@ -2844,6 +2844,19 @@ def create_app(config: dict | None = None) -> Flask:
         from app.importer import parse_row
         payload = request.get_json(silent=True) or {}
         payload.setdefault("source", "extension")
+        idem = str(request.headers.get("Idempotency-Key") or payload.pop("idempotency_key", "") or "").strip()
+        if idem:
+            if not 8 <= len(idem) <= 160:
+                return jsonify(error="invalid idempotency key"), 400
+            prior = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?",
+                             ("extension_capture|" + idem,))
+            if prior:
+                try:
+                    cached = json.loads(prior[0]["response"])
+                except (ValueError, TypeError):
+                    cached = {}
+                if cached.get("id") is not None:
+                    return jsonify({**cached, "duplicate_suppressed": True}), 200
         row, err = parse_row(payload, default_source="extension")
         if err:
             return jsonify(error=err), 400
@@ -2870,13 +2883,21 @@ def create_app(config: dict | None = None) -> Flask:
             merged["last_updated"] = _now()
             sets = ", ".join(f"{k}=?" for k in merged)
             db.execute(c, f"UPDATE products SET {sets} WHERE id=?", [*merged.values(), pid])
-            return jsonify(id=pid, created=False, kept_existing=[
-                k for k, v in row.items() if v is None and prev.get(k) is not None]), 200
+            out = {"id": pid, "created": False, "kept_existing": [
+                k for k, v in row.items() if v is None and prev.get(k) is not None]}
+            if idem:
+                conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
+                               ("extension_capture|" + idem, json.dumps(out), _now()))
+            return jsonify(out), 200
         cols = list(row.keys())
         placeholders = ", ".join("?" for _ in cols)
         pid = db.execute(c, f"INSERT INTO products ({', '.join(cols)}) VALUES ({placeholders})",
                          [row[c] for c in cols])
-        return jsonify(id=pid, created=True), 201
+        out = {"id": pid, "created": True}
+        if idem:
+            conn().execute("INSERT OR REPLACE INTO ai_request_ledger (key,response,created_at) VALUES (?,?,?)",
+                           ("extension_capture|" + idem, json.dumps(out), _now()))
+        return jsonify(out), 201
 
     # ---------- Product Hunter ----------
     @app.get("/api/hunter")

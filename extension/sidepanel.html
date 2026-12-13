@@ -7,11 +7,11 @@
 <style>
   /* Same design tokens as the AFFtool web app (320-480px side panel). */
   :root { --bg:#f7f8fa; --paper:#ffffff; --ink:#18232c; --muted:#65717e; --line:#e4e8ec;
-          --accent:#086d63; --soft:#e8f5f1; --accent-ink:#fff; --ok:#0f7a58; --bad:#c22f2f; --warn:#9a6700;
+          --accent:#2563eb; --soft:#dbeafe; --accent-ink:#fff; --ok:#0f7a58; --bad:#c22f2f; --warn:#9a6700;
           --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --r:8px; --r-lg:12px;
           --font:"Inter","Segoe UI",system-ui,sans-serif; }
   html[data-theme="dark"] { --bg:#121719; --paper:#1b2225; --ink:#edf3f2; --muted:#9ba9ad;
-          --line:#303b40; --accent:#65d4bd; --soft:#253c38; --accent-ink:#07211d; }
+          --line:#303b40; --accent:#60a5fa; --soft:#1e3a8a; --accent-ink:#0b1120; }
   * { box-sizing:border-box; }
   html, body { margin:0; padding:0; width:100%; min-width:320px; }
   body { font:13px/1.5 var(--font); background:var(--bg); color:var(--ink); overflow-x:hidden; }
@@ -87,31 +87,36 @@
 </head>
 <body data-page="sidepanel">
 <header>
-  <b>AFFtool Companion</b><span class="muted" id="s-status">○ Kiểm tra kết nối…</span>
+  <b>AFFtool Browser Copilot</b><span class="muted" id="s-status">○ Kiểm tra kết nối…</span>
 </header>
 <div class="tabs" role="tablist">
-  <button class="active" data-tab="capture" role="tab" aria-selected="true">Trang</button>
+  <button class="active" data-tab="capture" role="tab" aria-selected="true">Workspace</button>
   <button data-tab="products" role="tab" aria-selected="false">Sản phẩm</button>
-  <button data-tab="ai" role="tab" aria-selected="false">Hỏi AI</button>
+  <button data-tab="ai" role="tab" aria-selected="false">AI & Content</button>
   <button data-tab="settings" role="tab" aria-selected="false">Kết nối</button>
 </div>
 <main>
   <section data-panel="capture">
-    <h3>CHẾ ĐỘ CHỈ ĐỌC</h3>
-    <div class="status">● Chỉ đọc trang bạn đang xem khi bạn bấm. Không gửi form, không đăng bài.</div>
+    <h3>NGỮ CẢNH TRANG HIỆN TẠI</h3>
+    <div class="status">● Chỉ đọc nội dung công khai khi bạn bấm hành động. Không gửi form, không đăng bài.</div>
+    <div class="muted source" id="page-type">Chưa nhận diện trang.</div>
+    <div class="muted source" id="page-actions"></div>
     <div class="muted source" id="tab-source">Chưa nhận diện tab.</div>
     <div class="muted source" id="tab-url"></div>
     <div class="muted" id="tab-permission"></div>
     <div class="actions">
-      <button class="primary" id="btn-capture">Đọc trang hiện tại</button>
-      <button class="primary" id="btn-capture-save">Đọc và lưu</button>
-      <button class="ghost" id="btn-open-full">Mở AFFtool AI</button>
+      <button class="primary" id="btn-capture">Đọc trang</button>
+      <button class="primary" id="btn-opportunity" disabled>Đánh giá cơ hội</button>
+      <button class="primary" id="btn-content" disabled>Tạo nội dung quảng bá</button>
+      <button class="ghost" id="btn-compare-page">So sánh sản phẩm</button>
     </div>
     <form id="capture-data"><div id="capture-box"></div></form>
     <div class="actions">
-      <button class="primary" id="btn-save">Lưu vào AFFtool</button>
+      <button class="primary" id="btn-save">Lưu sản phẩm</button>
     </div>
     <div class="muted" id="capture-out"></div>
+    <div class="muted" id="outbox-out"></div>
+    <div class="actions"><button class="ghost" id="btn-replay">Đồng bộ lại Outbox</button></div>
 
     <h3 style="margin-top:14px">SO SÁNH TAB</h3>
     <div class="actions">
@@ -129,16 +134,19 @@
   </section>
 
   <section data-panel="ai" hidden>
-    <h3>HỎI AI THEO NGỮ CẢNH</h3>
+    <h3>HỎI AI & TẠO NỘI DUNG THEO NGỮ CẢNH</h3>
     <div class="muted" id="ai-context">Chưa có sản phẩm trong ngữ cảnh.</div>
-    <label>Câu hỏi<textarea id="a-q" rows="3">Phân tích cơ hội sản phẩm này.</textarea></label>
+    <label>Câu hỏi / yêu cầu<textarea id="a-q" rows="3">Phân tích cơ hội sản phẩm này.</textarea></label>
+    <label>Kênh<select id="a-channel"><option value="tiktok">TikTok</option><option value="facebook">Facebook</option><option value="instagram">Instagram</option><option value="youtube_shorts">YouTube Shorts</option></select></label>
     <div class="actions">
-      <button class="primary" id="btn-analyze">Gửi câu hỏi</button>
+      <button class="primary" id="btn-analyze">Gửi cho Fast Assistant</button>
+      <button class="ghost" id="btn-research">Nghiên cứu chuyên sâu</button>
+      <button class="ghost" id="btn-generate">Tạo nội dung</button>
       <button class="ghost" id="btn-analyze-stop" disabled>Dừng</button>
     </div>
     <div class="muted" id="chat-state">Sẵn sàng</div>
     <div id="a-out"></div>
-    <div class="actions"><button class="ghost" id="a-save">Lưu câu trả lời vào AFFtool</button></div>
+    <div class="actions"><button class="ghost" id="a-save">Lưu kết quả vào AFFtool</button><button class="ghost" id="a-copy">Sao chép</button><button class="ghost" id="a-package">Chuẩn bị bản xuất bản</button></div>
     <div class="muted" id="a-save-out"></div>
     <p class="muted">Mỗi câu hỏi dùng chung một AI pipeline của AFFtool và tối đa một lần sinh. Không tự gửi lại khi kết quả chưa xác định.</p>
   </section>
@@ -160,3 +168,4 @@
 <script src="sidepanel.js"></script>
 </body>
 </html>
+

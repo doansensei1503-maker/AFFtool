@@ -1,4 +1,4 @@
-﻿// Background service worker: side panel + local API proxy.
+// Background service worker: side panel + local API proxy (Browser Copilot).
 // SECURITY: only loopback AFFtool endpoints are reachable. The extension can
 // never call arbitrary hosts/paths, and writes require the pairing token.
 // No AI provider or API key ever lives here - only the short-lived pairing token.
@@ -9,25 +9,34 @@ chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: false }).catch?.(
 const DISCOVERY_PORTS = [5010, 5000, 5177, 5200];
 const FALLBACK_API = "http://127.0.0.1:5010";
 const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+// Long AI tasks must NEVER share the health-check timeout (EXT-004).
+const TIMEOUTS = Object.freeze({ probe: 1500, read: 8000, write: 15000, ai: 300000 });
 // Minimum AFFtool backend this extension speaks to (Core chat endpoints).
 const MIN_BACKEND_MAJOR = 1;
+const AUTH_PATHS = new Set([
+  "/api/extension/capture", "/api/extension/outbox/replay", "/api/ai/chat",
+  "/api/ai/saved-results", "/api/ai/conversations", "/api/affiliate-links",
+]);
 
 // --- allowlists (fail closed) ---
 const READ_PATTERNS = [
   /^\/api\/health$/,
   /^\/api\/products(\/\d+)?$/,
+  /^\/api\/affiliate-links$/,
   /^\/api\/extension\/pairing-status$/,
   /^\/api\/ai\/conversations$/,
   /^\/api\/ai\/conversations\/\d+\/messages$/,
   /^\/api\/ai\/tasks\/[A-Za-z0-9._:-]{1,120}$/,
   /^\/api\/ai\/tasks\/active$/,
   /^\/api\/ai\/saved-results$/,
+  /^\/api\/ai\/status$/,
 ];
 const WRITE_PATTERNS = [
   /^\/api\/extension\/capture$/,
   /^\/api\/extension\/pair$/,
-  /^\/api\/watchlist$/,
-  /^\/api\/products\/\d+\/(consumer|content|decision)$/,
+  /^\/api\/affiliate-links$/,
+  /^\/api\/products\/\d+\/(consumer|content)$/,
+  /^\/api\/products\/\d+\/content-drafts$/,
   /^\/api\/ai\/chat$/,
   /^\/api\/ai\/conversations$/,
   /^\/api\/ai\/tasks\/[A-Za-z0-9._:-]{1,120}\/(cancel|transport-cancelled)$/,
@@ -57,6 +66,20 @@ function normalizeBase(value) {
   } catch { return null; }
 }
 
+// Product/affiliate URLs may have paths and tracking parameters; only the
+// origin is restricted. They are never sent to arbitrary hosts by the proxy.
+function allowHttpUrl(value) {
+  try {
+    const u = new URL(String(value || ""));
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (u.username || u.password) return false;
+    if (!u.hostname) return false;
+    // Reject embedded credentials and javascript/data style values; tracking
+    // parameters are preserved untouched so we never rewrite platform rules.
+    return /^https?:\/\//i.test(String(value || "").trim());
+  } catch { return false; }
+}
+
 function patternAllowed(pathname, method) {
   const table = (method === "GET" || method === "HEAD") ? READ_PATTERNS : WRITE_PATTERNS;
   return table.some((re) => re.test(pathname));
@@ -67,15 +90,23 @@ function validateBody(pathname, body) {
   if (body == null) return null;
   if (typeof body !== "object" || Array.isArray(body)) return "body must be an object";
   if (pathname === "/api/extension/capture") {
-    if (typeof body.name !== "string" || body.name.length > 300) return "invalid product name";
+    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 300) return "invalid product name";
     if (body.price != null && (typeof body.price !== "number" || !Number.isFinite(body.price))) return "invalid price";
     if (body.commission_rate != null && typeof body.commission_rate !== "number" &&
         !(typeof body.commission_rate === "string" && /^\d+(\.\d+)?$/.test(body.commission_rate))) return "invalid commission rate";
-    if (body.product_url && !/^https?:\/\//i.test(body.product_url)) return "invalid product URL";
+    if (body.product_url && !allowHttpUrl(body.product_url)) return "invalid product URL";
+    if (body.source_url && !allowHttpUrl(body.source_url)) return "invalid source URL";
+    if (typeof body.idempotency_key !== "string" || body.idempotency_key.length < 8 ||
+        body.idempotency_key.length > 160) return "invalid idempotency key";
+  }
+  if (pathname === "/api/affiliate-links") {
+    if (!allowHttpUrl(body.url)) return "invalid affiliate URL";
+    if (body.product_id != null && !/^\d+$/.test(String(body.product_id))) return "invalid product_id";
   }
   if (pathname === "/api/extension/pair" && !/^\d{6}$/.test(String(body.pairing_code || ""))) return "invalid pairing code";
   if (pathname === "/api/ai/chat") {
     if (typeof body.message !== "string" || !body.message.trim() || body.message.length > 4000) return "invalid message";
+    if (body.mode != null && !["chat", "deep_research"].includes(body.mode)) return "invalid mode";
     if (body.conversation_id != null && typeof body.conversation_id !== "number" &&
         !/^\d+$/.test(String(body.conversation_id))) return "invalid conversation_id";
     if (body.contexts != null && (!Array.isArray(body.contexts) ||
@@ -89,7 +120,7 @@ function validateBody(pathname, body) {
       const s = body.page_snapshot;
       if (s.name != null && (typeof s.name !== "string" || s.name.length > 200)) return "invalid page_snapshot name";
       if (s.price != null && (typeof s.price !== "number" || !Number.isFinite(s.price))) return "invalid page_snapshot price";
-      if (s.source_url != null && !/^https?:\/\//i.test(String(s.source_url))) return "invalid page_snapshot URL";
+      if (s.source_url != null && !allowHttpUrl(s.source_url)) return "invalid page_snapshot URL";
     }
   }
   if (pathname === "/api/ai/saved-results" && !String(body.content || "").trim()) return "invalid saved result content";
@@ -120,9 +151,10 @@ async function probe(base, path = "/api/health") {
   const url = apiUrl(base, path);
   if (!url) return { state: "blocked" };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1500);
+  const timer = setTimeout(() => controller.abort(), TIMEOUTS.probe);
   try {
-    const res = await fetch(url.toString(), { signal: controller.signal });
+    const res = await fetch(url.toString(), { signal: controller.signal, redirect: "manual" });
+    if (res.status >= 300 && res.status < 400) return { state: "blocked", status: res.status };
     const ct = res.headers.get("content-type") || "";
     const data = ct.includes("json") ? await res.json() : await res.text();
     return { state: "reachable", status: res.status, data };
@@ -155,17 +187,27 @@ async function resolveApiBase(preferred) {
   return { state: sawForeign ? "wrong_port" : "offline", apiBase: null };
 }
 
+// Desktop readiness, pairing validity and AI readiness are three different facts.
 async function connectionStatus() {
   const { apiBase, token } = await settings();
   const found = await resolveApiBase(apiBase);
-  if (found.state !== "online") return found;
-  if (!token) return { ...found, state: "online", token: false };
+  if (found.state !== "online") return { ...found, state: found.state, paired: false, ai_ready: false };
+  if (!token) return { ...found, state: "online_unpaired", token: false, paired: false, ai_ready: false };
   const url = apiUrl(found.apiBase, "/api/products");
   try {
-    const res = await fetch(url.toString(), { headers: { "X-Extension-Token": token } });
-    if (res.status === 401) return { ...found, state: "token_rejected", token: true };
+    const res = await fetch(url.toString(), { headers: { "X-Extension-Token": token }, redirect: "manual" });
+    if (res.status === 401) return { ...found, state: "token_rejected", token: true, paired: false, ai_ready: false };
   } catch { /* health already answered; product probe is advisory */ }
-  return { ...found, token: true };
+  const ai = await callApi("/api/ai/status", { method: "GET", auth: false }).catch(() => null);
+  const aiReady = Boolean(ai && ai.ok && ai.data && ai.data.live_usable === true);
+  return { ...found, state: "ready", token: true, paired: true, ai_ready: aiReady,
+           label: aiReady ? "Sẵn sàng AI" : "Đã ghép nối · AI chưa xác minh" };
+}
+
+function timeoutFor(pathname, method) {
+  if (pathname === "/api/ai/chat") return TIMEOUTS.ai;
+  if (pathname === "/api/ai/tasks/active" || pathname.startsWith("/api/ai/tasks/")) return TIMEOUTS.read;
+  return (method === "GET" || method === "HEAD") ? TIMEOUTS.read : TIMEOUTS.write;
 }
 
 async function callApi(path, { method = "GET", body = null, auth, headers: extraHeaders = null } = {}) {
@@ -181,7 +223,7 @@ async function callApi(path, { method = "GET", body = null, auth, headers: extra
   const schemaError = validateBody(url.pathname, body);
   if (schemaError) return { ok: false, status: 400, data: { error: schemaError } };
   // Writes always carry the pairing token (single place, never per-feature).
-  if (auth === undefined) auth = method !== "GET" && url.pathname !== "/api/extension/pair";
+  if (auth === undefined) auth = method !== "GET" && AUTH_PATHS.has(url.pathname);
 
   const headers = { "Content-Type": "application/json" };
   if (auth) headers["X-Extension-Token"] = token;
@@ -192,12 +234,13 @@ async function callApi(path, { method = "GET", body = null, auth, headers: extra
     }
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), timeoutFor(url.pathname, method));
   try {
-    const res = await fetch(url.toString(), {
-      method, headers, signal: controller.signal,
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const res = await fetch(url.toString(), { method, headers, signal: controller.signal, redirect: "manual",
+      body: body ? JSON.stringify(body) : undefined });
+    if (res.status >= 300 && res.status < 400) {
+      return { ok: false, status: res.status, data: { error: "blocked: redirect refused" } };
+    }
     const ct = res.headers.get("content-type") || "";
     const data = ct.includes("json") ? await res.json() : await res.text();
     return { ok: res.ok, status: res.status, data };
@@ -219,7 +262,7 @@ function inflightKey(msg) {
   const rid = String(headers['x-request-id'] || headers['X-Request-Id'] || '');
   if (rid) return `req:${rid}`;
   if (msg.type === 'API' && msg.path === '/api/ai/chat' && opts.body && opts.body.task_id) return `task:${opts.body.task_id}`;
-  if (msg.type === 'CAPTURE' && msg.product) return `capture:${msg.product.product_url || msg.product.name}:${msg.product.platform || ''}`;
+  if (msg.type === 'CAPTURE' && msg.product) return `capture:${msg.product.idempotency_key || msg.product.product_url || msg.product.name}`;
   return null;
 }
 function withDedupe(msg, run) {
@@ -230,49 +273,118 @@ function withDedupe(msg, run) {
   inflight.set(key, p);
   return p;
 }
+
+// Durable outbox (EXT-009): captures are stored BEFORE the write. Only a
+// confirmed 2xx or a confirmed dedupe response marks a record synced; an
+// uncertain result stays 'error'/'needs_review' and is never auto-retried.
+async function outboxAdd(record) {
+  const s = await chrome.storage.local.get(["afftoolOutbox"]);
+  const rows = Array.isArray(s.afftoolOutbox) ? s.afftoolOutbox : [];
+  if (rows.some((r) => r.idempotency_key === record.idempotency_key)) return rows;
+  rows.push({ ...record, status: "pending", created_at: new Date().toISOString(), attempts: 0 });
+  await chrome.storage.local.set({ afftoolOutbox: rows.slice(-100) });
+  return rows;
+}
+async function outboxMark(key, patch) {
+  const s = await chrome.storage.local.get(["afftoolOutbox"]);
+  const rows = Array.isArray(s.afftoolOutbox) ? s.afftoolOutbox : [];
+  const next = rows.map((r) => r.idempotency_key === key ? { ...r, ...patch } : r);
+  await chrome.storage.local.set({ afftoolOutbox: next });
+  return next;
+}
+async function outboxReplay() {
+  const s = await chrome.storage.local.get(["afftoolOutbox"]);
+  const rows = Array.isArray(s.afftoolOutbox) ? s.afftoolOutbox : [];
+  const pending = rows.filter((r) => r.status === "pending" || r.status === "needs_review");
+  const results = [];
+  for (const item of pending) {
+    // Explicit user-triggered replay only; no timer, no background retry.
+    const res = await callApi("/api/extension/capture", { method: "POST", auth: true,
+      body: { ...item.product, idempotency_key: item.idempotency_key } });
+    if (res.ok) {
+      await outboxMark(item.idempotency_key, { status: "synced", result: res.data });
+      results.push({ idempotency_key: item.idempotency_key, ok: true });
+    } else if (res.status === 401 || res.status === 403 || res.status === 400) {
+      await outboxMark(item.idempotency_key, { status: "needs_review", error: res.data });
+      results.push({ idempotency_key: item.idempotency_key, ok: false, status: res.status });
+    } else {
+      await outboxMark(item.idempotency_key, { status: "error", error: res.data,
+        attempts: Number(item.attempts || 0) + 1 });
+      results.push({ idempotency_key: item.idempotency_key, ok: false, status: res.status });
+    }
+  }
+  return { ok: true, results };
+}
+
 chrome.runtime.onInstalled?.addListener?.(() => {
   resolveApiBase(null).then(r => { if (r.state === 'online') chrome.storage.local.set({ apiBase: r.apiBase }); }).catch(() => {});
 });
 chrome.runtime.onStartup?.addListener?.(() => { resolveApiBase(null).catch(() => {}); });
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     switch (msg.type) {
-      case "API":
-        sendResponse(await withDedupe(msg, () => callApi(msg.path, msg.opts || {})));
-        break;
-      case "STATUS":
-        sendResponse(await connectionStatus());
-        break;
-      case "CAPTURE": {
-        const payload = { ...msg.product, source: "extension" };
-        sendResponse(await withDedupe(msg, () => callApi("/api/extension/capture",
-          { method: "POST", body: payload, auth: true })));
-        break;
-      }
-      case "PAIR": {
-        // Exchange the one-time code shown in AFFtool Settings for a token.
-        const code = String(msg.pairing_code || "").trim();
-        if (!code) { sendResponse({ ok: false, status: 400, data: { error: "pairing_code required" } }); break; }
-        const { apiBase } = await settings();
-        const base = apiBase || (await resolveApiBase(null)).apiBase;
-        if (!base) { sendResponse({ ok: false, status: 0, data: { error: "offline: AFFtool chưa chạy" } }); break; }
-        const res = await callApi("/api/extension/pair",
-          { method: "POST", auth: false, body: { pairing_code: code } });
-        if (res.ok && res.data && res.data.token) {
-          await chrome.storage.local.set({ token: res.data.token, apiBase: base });
+    case "API":
+      sendResponse(await withDedupe(msg, () => callApi(msg.path, msg.opts || {})));
+      break;
+    case "STATUS":
+      sendResponse(await connectionStatus());
+      break;
+    case "OUTBOX_LIST": {
+      const s = await chrome.storage.local.get(["afftoolOutbox"]);
+      sendResponse({ ok: true, rows: Array.isArray(s.afftoolOutbox) ? s.afftoolOutbox : [] });
+      break;
+    }
+    case "OUTBOX_REPLAY":
+      sendResponse(await outboxReplay());
+      break;
+    case "CAPTURE": {
+      const headers = (msg.opts && msg.opts.headers) || {};
+      const idem = String(headers["Idempotency-Key"] || headers["idempotency-key"] || "");
+      const product = { ...msg.product, source: "extension", idempotency_key: idem };
+      if (!idem) { sendResponse({ ok: false, status: 400, data: { error: "idempotency_key required" } }); break; }
+      const run = async () => {
+        await outboxAdd({ idempotency_key: idem, product });
+        const res = await callApi("/api/extension/capture",
+          { method: "POST", body: product, auth: true, headers: { "Idempotency-Key": idem } });
+        if (res.ok) await outboxMark(idem, { status: "synced", result: res.data });
+        else if (res.status === 401 || res.status === 403 || res.status === 400) {
+          await outboxMark(idem, { status: "needs_review", error: res.data });
+        } else {
+          await outboxMark(idem, { status: "error", error: res.data, attempts: 1 });
         }
-        sendResponse({ ...res, apiBase: base });
-        break;
+        return res;
+      };
+      sendResponse(await withDedupe(msg, run));
+      break;
+    }
+    case "PAIR": {
+      // Exchange the one-time code shown in AFFtool Settings for a token.
+      const code = String(msg.pairing_code || "").trim();
+      if (!code) { sendResponse({ ok: false, status: 400, data: { error: "pairing_code required" } }); break; }
+      const { apiBase } = await settings();
+      const base = apiBase || (await resolveApiBase(null)).apiBase;
+      if (!base) { sendResponse({ ok: false, status: 0, data: { error: "offline: AFFtool chưa chạy" } }); break; }
+      const res = await callApi("/api/extension/pair",
+        { method: "POST", auth: false, body: { pairing_code: code } });
+      if (res.ok && res.data && res.data.token) {
+        await chrome.storage.local.set({ token: res.data.token, apiBase: base });
       }
-      case "OPEN_SIDE_PANEL":
-        if (msg.tabId) await chrome.sidePanel.open({ tabId: msg.tabId });
-        sendResponse({ ok: true });
-        break;
-      default:
-        sendResponse({ ok: false, error: "unknown message" });
+      sendResponse({ ...res, apiBase: base });
+      break;
+    }
+    case "OPEN_SIDE_PANEL":
+      if (msg.tabId) await chrome.sidePanel.open({ tabId: msg.tabId });
+      sendResponse({ ok: true });
+      break;
+    default:
+      sendResponse({ ok: false, error: "unknown message" });
     }
   })();
   return true; // async response
 });
 
-
+// Exports for Node VM tests (harmless in a service worker).
+if (typeof globalThis !== "undefined") {
+  globalThis.__afftoolBackground = { normalizeBase, allowHttpUrl, validateBody, timeoutFor,
+    resolveApiBase, connectionStatus, callApi, TIMEOUTS, outboxAdd, outboxMark, outboxReplay };
+}

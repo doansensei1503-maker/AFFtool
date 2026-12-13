@@ -6,11 +6,11 @@
 <style>
   body { width: 340px; margin: 0; font: 13px "Segoe UI", system-ui, sans-serif; background: #0f1420; color: #e8ecf5; }
   header { padding: 10px 12px; background: #171e2e; border-bottom: 1px solid #26304a; font-weight: 600; }
-  header span { color: #ff7a45; }
+  header span { color: #2563eb; }
   main { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
   section { border: 1px solid #26304a; border-radius: 8px; padding: 10px; background: #171e2e; }
   h3 { margin: 0 0 8px; font-size: 12px; color: #94a0b8; }
-  button { background: #ff7a45; color: #141414; border: none; border-radius: 6px; padding: 6px 10px;
+  button { background: #2563eb; color: #141414; border: none; border-radius: 6px; padding: 6px 10px;
            font-weight: 600; cursor: pointer; font-size: 12px; }
   button.ghost { background: transparent; color: #e8ecf5; border: 1px solid #26304a; }
   input, textarea { width: 100%; box-sizing: border-box; background: #0f1420; color: #e8ecf5;
@@ -24,44 +24,36 @@
 </style>
 </head>
 <body data-page="popup">
-<header><span>AFFtool Companion</span> · Capture nhanh</header>
+<header><span>AFFtool</span> · Trợ lý nhanh</header>
 <main>
   <section>
-    <h3>1. CAPTURE SẢN PHẨM</h3>
+    <h3>WORKSPACE CHÍNH</h3>
+    <div class="muted">Side Panel là nơi làm việc đầy đủ: capture, nội dung, AI và xuất bản.</div>
+    <button id="btn-open-panel" style="margin-top:8px">Mở Browser Copilot</button>
+  </section>
+  <section>
+    <h3>THAO TÁC NHANH</h3>
     <button id="btn-capture">Đọc trang hiện tại</button>
     <form id="capture-data"><div id="capture-box"></div></form>
-    <div style="margin-top:8px"><button id="btn-save">Lưu vào ứng dụng</button></div>
+    <div style="margin-top:8px"><button id="btn-save">Lưu sản phẩm</button></div>
     <div class="muted" id="capture-out" style="margin-top:6px"></div>
   </section>
-
   <section>
-    <h3>2. HỎI AI (AFFtool Core)</h3>
-    <label>Câu hỏi<textarea id="a-q" rows="3">Phân tích cơ hội sản phẩm này.</textarea></label>
+    <h3>HỎI NHANH</h3>
+    <label>Câu hỏi nhanh<textarea id="a-q" rows="2"></textarea></label>
     <div style="display:flex; gap:6px; margin-top:6px">
-      <button id="btn-analyze">Gửi câu hỏi</button>
+      <button id="btn-analyze">Gửi</button>
       <button id="btn-analyze-stop" class="ghost">Dừng</button>
     </div>
     <div class="muted" id="chat-state" style="margin-top:6px">Sẵn sàng</div>
-    <div id="a-out" style="max-height:180px; overflow:auto"></div>
-    <div style="margin-top:6px"><button id="a-save" class="ghost">Lưu câu trả lời</button></div>
-    <div class="muted" id="a-save-out"></div>
+    <div id="a-out" style="max-height:120px; overflow:auto"></div>
   </section>
-
   <section>
-    <h3>3. SẢN PHẨM GẦN ĐÂY</h3>
-    <div id="product-list"><span class="muted">Đang tải…</span></div>
-  </section>
-
-  <section>
-    <h3>4. KẾT NỐI LOCAL</h3>
+    <h3>KẾT NỐI</h3>
     <div class="muted" id="s-status" style="margin-bottom:6px">○ Đang kiểm tra…</div>
-    <label>API Base (tự dò nếu để trống)<input id="s-api" placeholder="http://127.0.0.1:5010"></label>
-    <label>Pairing Token<input id="s-token" type="password"></label>
-    <div style="margin-top:8px; display:flex; gap:6px">
-      <button id="btn-save-settings">Lưu</button>
-      <button id="btn-pair" class="ghost">Lấy token từ app</button>
-    </div>
+    <label>API Base (tự dò)<input id="s-api" placeholder="http://127.0.0.1:5010"></label>
     <label>Mã ghép nối 6 số<input id="s-pair-code" inputmode="numeric" maxlength="6"></label>
+    <button id="btn-pair" class="ghost" style="margin-top:6px">Ghép nối</button>
     <div class="muted" id="s-out" style="margin-top:6px"></div>
   </section>
 </main>

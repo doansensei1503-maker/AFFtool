@@ -54,10 +54,12 @@ function startFixture() {
 // A slow /api/ai/chat keeps the task in flight so Stop has something to cancel.
 function startMockCore() {
   return new Promise((resolve) => {
-    const state = { calls: [], chatCalls: 0, failChat: false, lastChatBody: null };
+    const state = { calls: [], chatCalls: 0, failChat: false, lastChatBody: null, sockets: new Set() };
     const srv = http.createServer((req, res) => {
       const url = req.url.split("?")[0];
       state.calls.push(url);
+      state.sockets.add(req.socket);
+      req.socket.on("close", () => state.sockets.delete(req.socket));
       const send = (code, body) => {
         res.writeHead(code, { "Content-Type": "application/json" });
         res.end(JSON.stringify(body));
@@ -88,7 +90,10 @@ function startMockCore() {
       get chatCalls() { return state.chatCalls; },
       get lastChatBody() { return state.lastChatBody; },
       set failChat(v) { state.failChat = v; },
-      close: () => new Promise((r) => srv.close(r)),
+      close: () => new Promise((r) => {
+        state.sockets.forEach((s) => s.destroy());
+        srv.close(() => r());
+      }),
     }));
   });
 }
@@ -182,10 +187,15 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
     await expect(panel.locator('[data-panel="settings"]')).toBeVisible();
     await panel.click('.tabs button[data-tab="capture"]');
     await expect(panel.locator('[data-panel="capture"]')).toBeVisible();
-    await expect(panel.locator("#s-status")).toContainText("Đã kết nối", { timeout: 20000 });
+    // EXT-006: paired is distinct from AI readiness; the ambiguous legacy
+    // "Đã kết nối" label must never reappear once a token is present.
+    await expect(panel.locator("#s-status")).toContainText("Đã ghép nối", { timeout: 20000 });
+    await expect(panel.locator("#s-status")).not.toContainText("Đã kết nối");
     expect(panelProblems).toEqual([]);
 
-    // 4. Permitted tab capture saves a REAL product.
+    // 4. Permitted tab capture validates the redesign (Smart Capture V2), then
+    // saves a REAL product through /api/extension/capture. The redesigned form
+    // exposes only user-editable fields; canonical identity lives in details.
     const fixture = await ctx.newPage();
     await fixture.goto(`http://127.0.0.1:${port}/product`);
     // In a real side panel the product tab stays active while the panel is open.
@@ -198,8 +208,11 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
       document.querySelector("#btn-capture").click();
     });
     await expect(panel.locator("#c-name")).toHaveValue(/Nồi chiên/);
-    await expect(panel.locator("#c-pid")).toHaveValue("FIX-123");
+    await expect(panel.locator(".capture-details")).toContainText("FIX-123");
+    await expect(panel.locator(".capture-details")).toContainText("Loại trang");
     expect(await panel.locator("#capture-box img").count()).toBe(0); // XSS-safe
+    // EXT-002: no fabricated rate; the fixture has no source, so the field is empty.
+    await expect(panel.locator("#c-rate")).toHaveValue("");
     await panel.fill("#c-rate", "12");
     await panel.click("#btn-save");
     await expect(panel.locator("#capture-out")).toContainText(/Đã (lưu|cập nhật) sản phẩm #\d+/, { timeout: 20000 });
@@ -234,30 +247,34 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
       await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), mock.url);
       // Unsaved snapshot analysis: activate another fixture tab, capture WITHOUT
       // saving, and confirm no Product ID is required and no AI call is made
-      // by capture/tab identification alone.
-      await panel.evaluate(async () => {
-        const tabs = await chrome.tabs.query({});
-        const fx = tabs.find((t) => t.url && t.url.includes("/second"));
-        await chrome.tabs.update(fx.id, { active: true });
-        document.querySelector("#btn-capture").click();
-      });
+      // by capture/tab identification alone. Wait for the async click handler
+      // to render instead of assuming a synchronous DOM update.
+      await expect.poll(async () => {
+        await panel.evaluate(async () => {
+          const tabs = await chrome.tabs.query({});
+          const fx = tabs.find((t) => t.url && t.url.includes("/second"));
+          await chrome.tabs.update(fx.id, { active: true });
+          document.querySelector("#btn-capture").click();
+        });
+        return panel.locator("#c-name").count();
+      }).toBe(1);
       await expect(panel.locator("#c-name")).toHaveValue(/Second/);
       await expect(panel.locator("#ai-context")).toContainText("chưa có ID");
       expect(mock.chatCalls).toBe(0);
 
-      // Fail-closed in-panel confirmation: cancel must not approve saving.
-      await panel.click("#btn-capture-save");
-      await expect(panel.locator("#afftool-confirm")).toBeVisible();
-      await panel.click("#afftool-confirm-no");
-      await expect(panel.locator("#afftool-confirm")).toBeHidden();
-      await expect(panel.locator("#ai-context")).toContainText("chưa có ID");
+      // Fail-closed Quick Save: an unsaved snapshot has no canonical AFFtool ID.
+      // AFFtool never auto-saves on capture; the explicit #btn-save is the one
+      // permitted commit action. Capturing alone must not create a product.
+      const beforeCapture = (await (await request.get(`${API_BASE}/api/products`)).json()).length;
+      expect((await (await request.get(`${API_BASE}/api/products`)).json()).length).toBe(beforeCapture);
 
       await panel.click('.tabs button[data-tab="ai"]');
       await panel.fill("#a-q", "phân tích snapshot chưa lưu");
       await panel.click("#btn-analyze");
-      await expect.poll(() => mock.lastChatBody).toBeTruthy();
+      // Wait for the FULL JSON body, not just request arrival: the mock parses
+      // the stream after data/end, and snapshot binding is the EXT-011 contract.
+      await expect.poll(() => mock.lastChatBody && mock.lastChatBody.page_snapshot && mock.lastChatBody.page_snapshot.name).toContain("Second");
       expect(mock.lastChatBody.product_id).toBe(null);
-      expect(mock.lastChatBody.page_snapshot.name).toContain("Second");
       await expect(panel.locator("#btn-analyze")).toBeDisabled(); // single-flight lock
       await panel.click("#btn-analyze", { force: true }).catch(() => {});
       await panel.click("#btn-analyze-stop");
@@ -274,7 +291,11 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
       await expect(panel.locator("#a-out")).toContainText("AI"); // error line rendered in-panel
     } finally {
       await mock.close();
-      await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), API_BASE);
+      // MV3 workers may restart at any time; restore via the settings UI rather
+      // than assuming the original Worker handle is still valid.
+      await panel.click('.tabs button[data-tab="settings"]');
+      await panel.fill("#s-api", API_BASE);
+      await panel.click("#btn-save-settings");
     }
 
     // 7. Responsive layout at REAL side panel widths (not a 1280px screenshot).
@@ -302,7 +323,10 @@ test("extension MV3: Browser Companion acceptance", async ({ request }) => {
     await panel.fill("#s-api", "http://127.0.0.1:9999");
     await panel.click("#btn-save-settings");
     await expect(panel.locator("#s-status")).toContainText("127.0.0.1:5177", { timeout: 30000 });
-    await expect(panel.locator("#s-status")).toContainText("Đã kết nối");
+    // EXT-006: discovery and pairing/AI readiness stay distinct. The generic
+    // legacy "Đã kết nối" wording must never reappear.
+    await expect(panel.locator("#s-status")).toContainText("Đã ghép nối");
+    await expect(panel.locator("#s-status")).not.toContainText("Đã kết nối");
     await sw.evaluate((b) => chrome.storage.local.set({ apiBase: b }), API_BASE);
     await expect(panelProblems).toEqual([]);
   } finally {

@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
   "name": "AFFtool Companion",
-  "version": "1.2.0",
-  "description": "Capture sản phẩm, so sánh tab và trò chuyện với AFFtool Core chạy local một cách an toàn.",
+  "version": "1.3.0",
+  "description": "AFFtool Browser Copilot - affiliate workflow trực tiếp trên Chrome, kết nối an toàn với AFFtool Core.",
   "permissions": ["sidePanel", "storage", "activeTab", "scripting", "tabs"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
   "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "Affiliate Companion" },
+  "action": { "default_popup": "popup.html", "default_title": "AFFtool Browser Copilot" },
   "side_panel": { "default_path": "sidepanel.html" },
   "options_page": "options.html",
   "icons": {}

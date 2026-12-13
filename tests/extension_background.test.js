@@ -5,7 +5,7 @@ const path = require("path");
 const vm = require("vm");
 
 let listener = null;
-let storage = { apiBase: "http://127.0.0.1:5000", token: "tok" };
+let storage = { apiBase: "http://127.0.0.1:5000", token: "tok", afftoolOutbox: [] };
 let fetchCalls = [];
 // Ports that answer like a real AFFtool backend (identity checked via /api/health).
 let healthyPorts = new Set(["5000"]);
@@ -51,7 +51,8 @@ async function send(msg) { return new Promise((res) => { listener(msg, {}, res);
   check(r.status === 403 && fetchCalls.length === 0, "POST /api/ai/analyze blocked (Core chat only)");
   fetchCalls = []; r = await send({ type: "API", path: "/api/products/1/costs", opts: { method: "POST", body: {} } });
   check(r.status === 403 && fetchCalls.length === 0, "POST arbitrary product subroute blocked");
-  fetchCalls = []; r = await send({ type: "API", path: "/api/extension/capture", opts: { method: "POST", body: { name: "x" } } });
+  fetchCalls = []; r = await send({ type: "CAPTURE", product: { name: "x", product_url: "https://example.com/p/1" },
+    opts: { headers: { "Idempotency-Key": "idem-test-0001" } } });
   check(r.ok && fetchCalls[0].opts.headers["X-Extension-Token"] === "tok", "POST capture allowed with token header");
   storage.apiBase = "https://evil.example.com"; fetchCalls = [];
   r = await send({ type: "API", path: "/api/health" });
@@ -102,10 +103,10 @@ async function send(msg) { return new Promise((res) => { listener(msg, {}, res);
   // --- dynamic API base discovery ---
   storage.apiBase = ""; healthyPorts = new Set(["5010"]); fetchCalls = [];
   r = await send({ type: "STATUS" });
-  check(r.state === "online" && r.apiBase === "http://127.0.0.1:5010", "discovers EXE port 5010 when no stored base");
+  check((r.state === "online" || r.state === "online_unpaired" || r.state === "ready" || r.state === "token_rejected") && r.apiBase === "http://127.0.0.1:5010", "discovers EXE port 5010 when no stored base");
   storage.apiBase = ""; healthyPorts = new Set(["5200"]); fetchCalls = [];
   r = await send({ type: "STATUS" });
-  check(r.state === "online" && r.apiBase === "http://127.0.0.1:5200", "discovers dev port 5200");
+  check((r.state === "online" || r.state === "online_unpaired" || r.state === "ready" || r.state === "token_rejected") && r.apiBase === "http://127.0.0.1:5200", "discovers dev port 5200");
   storage.apiBase = ""; healthyPorts = new Set(); fetchCalls = [];
   r = await send({ type: "STATUS" });
   check(r.state === "offline", "offline when nothing answers");
@@ -116,6 +117,26 @@ async function send(msg) { return new Promise((res) => { listener(msg, {}, res);
   r = await send({ type: "STATUS" });
   check(r.state === "token_rejected", "401 token rejection detected");
   storage.token = "tok";
+
+  // --- Browser Copilot: timeouts, outbox and strict identity ---
+  const B = sandbox.__afftoolBackground;
+  check(B && B.TIMEOUTS.ai > B.TIMEOUTS.read && B.TIMEOUTS.probe < B.TIMEOUTS.read,
+    "AI timeout is distinct from read/probe timeout (EXT-004)");
+  check(B.timeoutFor("/api/ai/chat", "POST") === B.TIMEOUTS.ai, "chat uses long AI timeout");
+  check(B.timeoutFor("/api/health", "GET") === B.TIMEOUTS.read, "health uses read timeout");
+  check(B.allowHttpUrl("https://shopee.vn/product?aff=1"), "product URL with tracking params allowed");
+  check(!B.allowHttpUrl("javascript:alert(1)"), "javascript URL rejected");
+  check(B.validateBody("/api/extension/capture", { name: "x" }).includes("idempotency"), "capture requires idempotency key");
+  fetchCalls = []; r = await send({ type: "OUTBOX_LIST" });
+  check(r.ok && Array.isArray(r.rows), "outbox list available");
+  const outboxItem = { idempotency_key: "outbox-test-0001", product: { name: "x" } };
+  await B.outboxAdd(outboxItem);
+  r = await send({ type: "OUTBOX_LIST" });
+  check(r.rows.some((x) => x.idempotency_key === outboxItem.idempotency_key && x.status === "pending"),
+    "capture stored in durable outbox before confirmation");
+  await B.outboxMark(outboxItem.idempotency_key, { status: "needs_review" });
+  r = await send({ type: "OUTBOX_LIST" });
+  check(r.rows.some((x) => x.status === "needs_review"), "uncertain outbox item needs review, not fake success");
 
   if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
   console.log("all extension background tests passed");

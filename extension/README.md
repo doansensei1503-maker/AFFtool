@@ -1,33 +1,38 @@
-# AFFtool Companion – Chrome Extension
+# AFFtool Browser Copilot – Chrome Extension
 
-Manifest V3 extension kết nối với ứng dụng local `http://127.0.0.1:5000`.
+Manifest V3 extension, phiên bản 1.3.0. Side Panel là không gian làm việc chính; popup chỉ là thao tác nhanh và mở Side Panel.
 
-## Tính năng
-- **Capture Product**: đọc dữ liệu công khai của trang sản phẩm (og:title, giá, URL),
-  người dùng xác nhận rồi lưu vào Product Database.
-- **So sánh tab**: người dùng chọn tab, adapter từng nền tảng trích xuất cấu trúc,
-  hiển thị bảng cạnh nhau (tên, giá, hoa hồng, đánh giá, nguồn) với số học local.
-- **Hỏi AI (AFFtool Core)**: hội thoại qua `/api/ai/chat` (conversation, task/request ID,
-  single-flight, Stop gọi cancel + transport-cancelled), lưu kết quả qua `/api/ai/saved-results`.
-- **Local connection**: tự dò API base loopback (5010 EXE · 5000 · 5177 · 5200 dev),
-  pairing token + origin validation, timeout 8s, xử lý lỗi offline/401/version mismatch.
+## Tính năng chính
+- **Smart Page Intelligence**: phân loại marketplace product, affiliate marketplace, listing, video, creator dashboard, social publishing, research và unsupported. Hành động hiển thị theo loại trang.
+- **Smart Capture V2**: dùng adapter theo nền tảng, provenance từng trường, canonical URL, product/shop ID, rating, currency, missing fields và affiliate link do người dùng dán.
+- **Opportunity Intelligence**: số học local từ giá/hoa hồng/rating có nguồn; không gọi AI khi đã đủ dữ liệu, không tự bịa doanh số hay điểm số.
+- **Dual Agent integration**: Fast Assistant (`agent_fast`) cho chat/caption/kịch bản; Research Intelligence (`agent_research`) chỉ khi người dùng chọn. Mọi yêu cầu đi qua AFFtool Core.
+- **One-click Content Workflow**: Capture → Validate → Context → Generate → Review → Save/Copy/Publishing package trong cùng Side Panel.
+- **Durable Outbox**: capture được ghi vào `chrome.storage.local` trước khi gửi, kèm idempotency key. Trạng thái: pending/synced/error/needs_review. Chỉ đồng bộ lại khi người dùng bấm.
+- **Connection status**: phân biệt desktop online, đã ghép nối và AI readiness (`/api/ai/status.live_usable`).
+- **Structured compare**: so sánh nhiều tab bằng dữ liệu có cấu trúc và số học local.
 
-## Cài đặt (unpacked)
-1. Chạy ứng dụng chính: `py run.py` (http://127.0.0.1:5000) hoặc bản EXE (:5010).
-2. Trong ứng dụng: `Settings` → tạo mã ghép nối 6 số (hạn 5 phút).
-3. Mở `chrome://extensions`, bật **Developer mode**, chọn **Load unpacked** → thư mục `extension/`.
-4. Mở Options của extension, nhập mã ghép nối (API base để trống = tự dò), bấm **Ghép nối**.
-5. Mở trang sản phẩm → mở side panel → **Đọc trang hiện tại** → **Lưu vào AFFtool**.
+## Cài đặt / cập nhật (Chrome trên Windows)
+1. Chạy AFFtool Desktop (EXE: `http://127.0.0.1:5010`; dev: `http://127.0.0.1:5000`).
+2. Trong AFFtool: Settings → tạo mã ghép nối 6 số (hạn 5 phút).
+3. Mở `chrome://extensions`, bật Developer mode.
+4. Lần đầu: Load unpacked → thư mục `extension/`.
+5. Khi cập nhật source: giữ nguyên extension ID, bấm **Reload** trên card extension.
+6. Mở Options hoặc popup → nhập mã ghép nối → Ghép nối. API base để trống = tự dò 5010/5000/5177/5200. Nếu extension báo "Desktop sẵn sàng · chưa ghép nối", đây là trạng thái **chưa** kết nối đúng nghĩa; phải ghép nối trước khi dùng AI.
+7. Kiểm tra trong `chrome://extensions`: ID ổn định, version 1.3.0, service worker hoạt động, Side Panel mở được. Dòng trạng thái duy nhất trong side panel phải phân biệt rõ: desktop online / đã ghép nối / AI sẵn sàng.
+8. Ghép nối lại (revoke): trong AFFtool Settings thu hồi token cũ, tạo mã mới, mở Options extension nhập mã mới; extension sẽ thay token đã lưu. Không dùng lại token cũ.
 
-## Quyền sử dụng (permissions)
-- `sidePanel`, `storage`, `activeTab`, `scripting` – tối thiểu cần thiết.
-- Host: chỉ `http://127.0.0.1/*` và `http://localhost/*`.
-- **Không** đọc cookie, mật khẩu, token đăng nhập. Không chứa API key AI. Không tự đăng bài.
+## Quyền
+- `sidePanel`, `storage`, `activeTab`, `scripting`, `tabs` — dùng theo nguyên tắc least privilege.
+- Host permissions chỉ `http://127.0.0.1/*` và `http://localhost/*`. Không dùng `all_urls`.
+- Chỉ đọc nội dung trang công khai khi người dùng bấm hành động. Không đọc cookie, mật khẩu, session token. Không chứa API key AI. Không tự đăng bài.
 
-## Giới hạn
-- Chỉ đọc dữ liệu công khai trên trang người dùng đang mở, theo yêu cầu người dùng.
-- Trang có thể chặn script injection → khi đó người dùng nhập tay.
-- Chưa phát hành Chrome Web Store; đây là bản unpacked để thử nghiệm.
+## Giới hạn thực tế
+- Affiliate link chỉ được liên kết khi người dùng dán link chính thức từ nền tảng. Extension không tự tạo tracking URL.
+- Hoa hồng chỉ được lưu khi có nguồn hiển thị trên trang affiliate được phép truy cập; nếu không có thì để trống.
+- Một số marketplace chặn script injection trên trang thật; khi đó hiển thị missing fields và BLOCKED trong acceptance matrix.
+- Publishing package là file JSON để người dùng thực hiện bước đăng cuối trên nền tảng; extension không vượt CAPTCHA hay tự động đăng hàng loạt.
 
 ## Privacy
 Xem `PRIVACY.md`.
+
