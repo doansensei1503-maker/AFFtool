@@ -178,6 +178,7 @@ def period_flows(conn, since: str | None, until: str | None = None) -> dict:
     for ident, history in _ledger_series(conn).items():
         prev_rec = 0.0
         prev_state = None
+        prev_amount = 0.0
         for r in history:
             if r.get("superseded_by"):
                 continue
@@ -419,11 +420,21 @@ def campaign_finance(conn, since: str | None = None, until: str | None = None) -
             cost_by_camp[camp] = cost_by_camp.get(camp, 0.0) + _nonneg(e.get("amount"))
 
     out = {"campaigns": [], "window": {"since": since, "until": until}}
+    live_ids = {c["id"] for c in camps}
     for camp in camps:
         rev = round(rev_by_camp.get(camp["id"], 0.0), 2)
         cost = round(cost_by_camp.get(camp["id"], 0.0), 2)
         out["campaigns"].append({**camp, "accrual_revenue": rev, "costs": cost,
                                  "profit_before_tax": round(rev - cost, 2)})
+    # A transaction may reference a campaign that was later deleted. Those
+    # amounts must still be reported exactly once (under `unallocated`), or
+    # campaign totals silently stop matching portfolio_finance().
+    for cid, amount in rev_by_camp.items():
+        if cid not in live_ids:
+            rev_unallocated += amount
+    for cid, amount in cost_by_camp.items():
+        if cid not in live_ids:
+            cost_unallocated += amount
     rev_unallocated = round(rev_unallocated, 2)
     cost_unallocated = round(cost_unallocated, 2)
     out["unallocated"] = {"accrual_revenue": rev_unallocated, "costs": cost_unallocated,
