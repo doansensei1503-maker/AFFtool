@@ -216,7 +216,13 @@ def period_flows(conn, since: str | None, until: str | None = None) -> dict:
                 elif state in ("refunded", "cancelled") and prev_state in PAID:
                     if not anonymous:
                         cash["refunded"] += amount
-            prev_rec, prev_state = rec, state
+                elif state == "adjusted" and prev_state == "paid" and amount < prev_amount:
+                    # A paid commission corrected downward returns the
+                    # difference: cash goes back, accrual reduction is counted
+                    # above. Never treat the adjustment as a fresh payment.
+                    if not anonymous:
+                        cash["refunded"] += prev_amount - amount
+            prev_rec, prev_state, prev_amount = rec, state, amount
     accrual["net"] = round(accrual["new_confirmed"] + accrual["adjustments"] - accrual["reductions"], 2)
     for k in ("new_confirmed", "adjustments", "reductions",
               "unreconciled_new_confirmed", "unreconciled_reductions"):
