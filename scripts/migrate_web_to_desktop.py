@@ -21,7 +21,7 @@ from pathlib import Path
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "app" / "schema.sql"
 DB_NAME = "affiliate.db"
 CREDENTIAL_NAME = "genzshop_api_key.bin"
-MARKER_KEY = "migration.web_to_desktop.last_run"
+MARKER_KEY = "afftool_migrated_web_to_desktop"
 
 class MigrationError(RuntimeError):
     pass
@@ -144,7 +144,47 @@ def _migrate_records(src: sqlite3.Connection, dest: sqlite3.Connection, *,
 
     for table in order:
         pk, info = primary_key(src, table)
-        if pk is None:
+        pk_types = {r[1]: str(r[2] or "").upper() for r in info}
+        # Only INTEGER PRIMARY KEY columns are rowid aliases that SQLite fills
+        # in automatically. A single TEXT/BLOB primary key (settings.key,
+        # ai_saved_results.result_id, ai_request_ledger.key, ...) must be copied
+        # explicitly or every row lands with a NULL key.
+        auto_pk = pk is not None and pk_types.get(pk) == "INTEGER"
+        if pk is None or not auto_pk:
+            # Tables with a TEXT/composite primary key (settings, AI ledgers,
+            # saved results, reservations, task keys) are still user data.
+            # Copy them row-by-row with their original key instead of silently
+            # dropping the entire table. Tables without any PK cannot be safely
+            # re-imported and remain skipped.
+            key_cols = [pk] if pk else [r[1] for r in info if r[5]]
+            if not key_cols:
+                result["tables"][table] = {"inserted": 0, "deduped": 0,
+                                           "remapped": 0, "skipped": 1,
+                                           "text_key": False}
+                continue
+            src_cols_all = [r[1] for r in info]
+            dest_cols_all = {r[1] for r in dest.execute(f'PRAGMA table_info("{table}")')}
+            # Use explicit column names on BOTH sides: table_info order may
+            # differ between an older source DB and the current schema.
+            cols = [c for c in src_cols_all if c in dest_cols_all]
+            select_cols = key_cols + [c for c in cols if c not in key_cols]
+            quoted = lambda c: chr(34) + c + chr(34)
+            placeholders = ",".join("?" for _ in select_cols)
+            inserted = deduped = 0
+            for row in src.execute(f'SELECT {",".join(quoted(c) for c in select_cols)} FROM "{table}"'):
+                values = [row[c] for c in select_cols]
+                before = dest.total_changes
+                dest.execute(
+                    f'INSERT OR IGNORE INTO "{table}" ({",".join(quoted(c) for c in select_cols)}) '
+                    f'VALUES ({placeholders})', values)
+                if dest.total_changes > before:
+                    inserted += 1
+                else:
+                    deduped += 1
+                if len(key_cols) == 1:
+                    maps.setdefault(table, {})[values[0]] = values[0]
+            result["tables"][table] = {"inserted": inserted, "deduped": deduped,
+                                       "remapped": 0, "skipped": 0, "text_key": True}
             continue
         dest_cols = {r[1] for r in dest.execute(f'PRAGMA table_info("{table}")')}
         src_cols = [r[1] for r in info]

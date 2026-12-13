@@ -249,3 +249,35 @@ def test_newer_credential_is_never_overwritten(tmp_path):
     assert dst_secret.read_bytes() == b"newer-credential-bytes"
     assert not list((destination / "secrets").glob("*.bak-*"))
     src.close()
+
+
+def test_text_primary_key_tables_are_migrated(tmp_path):
+    """Settings, saved results and AI ledgers must survive web->desktop migration."""
+    source, destination = dirs(tmp_path)
+    prepopulate_destination(destination / "affiliate.db")
+    src = make_db(source / "affiliate.db", {
+        "settings": [
+            (["key", "value", "updated_at"], ("ai_base_url", "https://1gw.gwai.cloud", "2026-01-01")),
+        ],
+        "ai_saved_results": [
+            (["result_id", "title", "content", "data_version", "created_at"],
+             ("r-1", "Báo cáo", "nội dung", "v1", "2026-01-01")),
+        ],
+        "ai_request_ledger": [
+            (["key", "response", "created_at"], ("idem-1", "{}", "2026-01-01")),
+        ],
+        "data_versions": [
+            (["scope", "version", "updated_at"], ("campaigns", 4, "2026-01-01")),
+        ],
+    })
+    src.close()
+
+    result = migration.migrate(source, destination, apply=True)
+    assert result["tables"]["settings"]["inserted"] == 1
+    dst = sqlite3.connect(destination / "affiliate.db")
+    assert row(dst, "select value from settings where key='ai_base_url'")[0] == "https://1gw.gwai.cloud"
+    assert count(dst, "ai_saved_results") == 1
+    assert count(dst, "ai_request_ledger") == 1
+    assert row(dst, "select version from data_versions where scope='campaigns'")[0] == 4
+    assert row(dst, "select count(*) from settings where key like 'afftool_migrated%'")[0] >= 1
+    dst.close()
