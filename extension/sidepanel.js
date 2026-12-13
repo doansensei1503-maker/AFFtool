@@ -101,19 +101,24 @@
           box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;"
             + "align-items:center;justify-content:center;z-index:99999;padding:16px";
           const card = document.createElement("div");
-          card.className = "surface";
-          card.style.cssText = "background:#fff;color:#111;padding:16px;border-radius:10px;max-width:320px";
+          card.className = "confirm-card";
+          // Tokens come from the panel; the card never relies on app-only classes.
+          card.style.cssText = "background:var(--paper,#fff);color:var(--ink,#111);padding:16px;"
+            + "border-radius:12px;max-width:320px;border:1px solid var(--line,#ddd);"
+            + "box-shadow:0 12px 40px rgba(0,0,0,.25)";
           const text = document.createElement("p");
           text.id = "afftool-confirm-text";
+          text.style.cssText = "margin:0 0 12px;font-size:13px;line-height:1.5";
           const actions = document.createElement("div");
           actions.className = "actions";
+          actions.style.cssText = "display:flex;gap:8px;justify-content:flex-end;margin:0";
           const yes = document.createElement("button");
           yes.id = "afftool-confirm-yes";
-          yes.className = "btn primary";
+          yes.className = "primary";
           yes.textContent = "Xác nhận";
           const no = document.createElement("button");
           no.id = "afftool-confirm-no";
-          no.className = "btn ghost";
+          no.className = "ghost";
           no.textContent = "Hủy";
           actions.append(yes, no);
           card.append(text, actions);

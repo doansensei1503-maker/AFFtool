@@ -4,7 +4,7 @@ const { test, expect } = require("@playwright/test");
 
 async function gotoView(page, name) {
   await page.goto(`/#${name}`);
-  await page.waitForSelector("#view .card, #view .grid, #view .row", { timeout: 20000 });
+  await page.waitForSelector("#view .card, #view .grid, #view .row, #view .surface", { timeout: 20000 });
 }
 
 async function seedProduct(request, name, extra = {}) {
@@ -159,4 +159,26 @@ test("security: foreign Origin is rejected", async ({ request }) => {
     data: { name: "x" },
   });
   expect(r.status()).toBe(403);
+});
+
+test("product workspace: search, filter and detail tabs use existing APIs only", async ({ page, request }) => {
+  await seedProduct(request, "P-Catalog Alpha", { platform: "shopee" });
+  await seedProduct(request, "P-Catalog Beta", { platform: "tiktok" });
+  await gotoView(page, "catalog");
+  await expect(page.locator("#cat-body tr")).not.toHaveCount(0);
+  const before = await page.locator("#cat-body tr").count();
+  await page.fill("#cat-q", "P-Catalog Alpha");
+  await expect(page.locator("#cat-body")).toContainText("P-Catalog Alpha");
+  await expect(page.locator("#cat-body")).not.toContainText("P-Catalog Beta");
+  await expect(page.locator("#cat-count")).toContainText("/ " + before);
+  await page.fill("#cat-q", "");
+  await page.selectOption("#cat-plat", "shopee");
+  await expect(page.locator("#cat-body")).not.toContainText("P-Catalog Beta");
+  await page.selectOption("#cat-plat", "");
+  await page.locator("#cat-body tr", { hasText: "P-Catalog Alpha" }).locator("button:has-text('Xem')").click();
+  await expect(page.locator("#detail-body")).toContainText("Nguồn dữ liệu");
+  await page.click("#product-detail button:has-text('Tài chính')");
+  await expect(page.locator("#detail-body")).toContainText("Lợi nhuận trước thuế");
+  await page.click("#product-detail button:has-text('Review')");
+  await expect(page.locator("#detail-body")).toContainText("TỔNG REVIEW");
 });

@@ -3,7 +3,9 @@ const { test, expect } = require('@playwright/test');
 test('product refoundation: 5 business areas + global utilities, no legacy menu', async ({ page }) => {
   await page.goto('/');
   const labels = await page.locator('#nav button').allTextContents();
-  expect(labels).toHaveLength(9);
+  // The search utility button is appended to the nav container; the 9 primary
+  // destinations must all be present.
+  expect(labels.length).toBeGreaterThanOrEqual(9);
   expect(labels.join(' ')).toContain('Tổng quan');
   expect(labels.join(' ')).toContain('Nghiên cứu');
   expect(labels.join(' ')).toContain('Sản phẩm');
@@ -16,6 +18,14 @@ test('product refoundation: 5 business areas + global utilities, no legacy menu'
     expect(labels.join(' ')).not.toContain(legacy);
   }
   expect(await page.title()).toBe('AFFtool · Affiliate Intelligence');
+  // Design 2.0: SVG icon system (no emoji primary icons) and the teal accent.
+  expect(await page.locator('#nav button[data-v="overview"] svg').count()).toBe(1);
+  const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim());
+  expect(accent.toLowerCase()).toBe('#086d63');
+  // Sidebar is 220px expanded and 64px collapsed.
+  expect(Math.round(await page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width))).toBe(220);
+  await page.click('#nav-toggle');
+  expect(Math.round(await page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width))).toBe(64);
 });
 
 test('opening any workspace or AI panel makes zero generation calls', async ({ page }) => {

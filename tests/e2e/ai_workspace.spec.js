@@ -51,6 +51,40 @@ test('AI workspace is full-screen: business nav hidden, result panel collapsed b
   await expect(page.locator('#chat-tools')).toContainText('Nghiên cứu thị trường');
   // Technical details are behind the advanced toggle.
   await expect(page.locator('#chat-meta')).not.toContainText('tokens');
+  // Toggling tools is an explicit action with an accessible expanded state.
+  await expect(page.locator('#chat-tools-toggle')).toHaveAttribute('aria-expanded', 'true');
+  await page.click('#chat-tools-toggle');
+  await expect(page.locator('#chat-tools')).toBeHidden();
+  await expect(page.locator('#chat-tools-toggle')).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('connection manager opens inside AI workspace and shows backend state without generating', async ({ page }) => {
+  let chatCalls = 0;
+  await page.route('**/api/ai/chat', route => { chatCalls += 1; route.abort(); });
+  await page.goto('/#ai');
+  await page.waitForSelector('#chat-input');
+  await expect(page.locator('#ai-connect-manager')).toBeVisible();
+  await page.click('#ai-connect-manager');
+  await expect(page.locator('.conn-drawer')).toBeVisible();
+  await expect(page.locator('.conn-drawer')).toContainText('Khả năng đã xác minh');
+  await expect(page.locator('.conn-drawer')).toContainText('NOT VERIFIED / BLOCKED');
+  await expect(page.locator('.conn-drawer')).toContainText('Không có API công khai');
+  await expect(page.locator('#chat-input')).toBeVisible();
+  await page.click('.conn-drawer header button');
+  await expect(page.locator('.conn-drawer')).toHaveCount(0);
+  expect(chatCalls).toBe(0);
+});
+
+test('image mode is capability-gated and switching modes generates nothing', async ({ page }) => {
+  let chatCalls = 0;
+  await page.route('**/api/ai/chat', route => { chatCalls += 1; route.abort(); });
+  await page.goto('/#ai');
+  await page.waitForSelector('#chat-input');
+  await page.click('#mode-image');
+  await expect(page.locator('#mode-image')).toHaveClass(/active/);
+  await expect(page.locator('#ai-mode-hint')).toContainText('chưa có image model được xác minh');
+  await expect(page.locator('#mode-chat')).not.toHaveClass(/active/);
+  expect(chatCalls).toBe(0);
 });
 
 test('saved result reopens in FULL text and converts to a real content draft', async ({ page }) => {

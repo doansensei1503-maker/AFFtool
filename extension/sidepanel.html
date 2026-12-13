@@ -5,75 +5,84 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AFFtool Companion · Side Panel</title>
 <style>
-  :root { --bg:#f6f7fb; --panel:#fff; --line:#e3e7ef; --text:#171b26; --muted:#64708a;
-          --accent:#ff7a45; --accent-soft:#fff0e9; --ok:#12855c; --bad:#c22f2f; --warn:#a86a00; }
-  html[data-theme="dark"] { --bg:#0f1420; --panel:#171e2e; --line:#26304a; --text:#e8ecf5;
-          --muted:#94a0b8; --accent-soft:#3a2418; }
+  /* Same design tokens as the AFFtool web app (320-480px side panel). */
+  :root { --bg:#f7f8fa; --paper:#ffffff; --ink:#18232c; --muted:#65717e; --line:#e4e8ec;
+          --accent:#086d63; --soft:#e8f5f1; --accent-ink:#fff; --ok:#0f7a58; --bad:#c22f2f; --warn:#9a6700;
+          --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --r:8px; --r-lg:12px;
+          --font:"Inter","Segoe UI",system-ui,sans-serif; }
+  html[data-theme="dark"] { --bg:#121719; --paper:#1b2225; --ink:#edf3f2; --muted:#9ba9ad;
+          --line:#303b40; --accent:#65d4bd; --soft:#253c38; --accent-ink:#07211d; }
   * { box-sizing:border-box; }
   html, body { margin:0; padding:0; width:100%; min-width:320px; }
-  body { font:13px "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--text);
-         overflow-x:hidden; }
-  header { padding:10px 12px; background:var(--panel); border-bottom:1px solid var(--line);
-           display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
-  header b { color:var(--accent); }
-  header .muted { margin-left:auto; }
-  .tabs { display:flex; gap:4px; padding:8px 6px 0; flex-wrap:nowrap; }
-  .tabs button { flex:1 1 0; min-width:0; border:1px solid transparent; background:transparent;
-                 color:var(--muted); padding:7px 4px; border-radius:6px; cursor:pointer;
-                 font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .tabs button.active { background:var(--accent-soft); border-color:var(--accent); color:var(--text);
-                        font-weight:650; }
-  main { padding:10px 10px 20px; display:flex; flex-direction:column; gap:10px; }
-  section { border:1px solid var(--line); border-radius:8px; padding:10px; background:var(--panel);
+  body { font:13px/1.5 var(--font); background:var(--bg); color:var(--ink); overflow-x:hidden; }
+  header { padding:var(--sp-3) var(--sp-3); background:var(--paper); border-bottom:1px solid var(--line);
+           display:flex; align-items:center; flex-wrap:wrap; gap:6px; position:sticky; top:0; z-index:3; }
+  header b { color:var(--ink); font-size:14px; letter-spacing:-.3px; }
+  header .muted { margin-left:auto; font-size:11px; }
+  .tabs { display:flex; gap:2px; padding:var(--sp-2) var(--sp-2) 0; background:var(--paper);
+          border-bottom:1px solid var(--line); position:sticky; top:41px; z-index:2; }
+  .tabs button { flex:1 1 0; min-width:0; border:0; border-bottom:2px solid transparent; background:transparent;
+                 color:var(--muted); padding:9px 4px; cursor:pointer; font:inherit; font-size:12px;
+                 white-space:nowrap; overflow:hidden; text-overflow:ellipsis; transition:color .14s, border-color .14s; }
+  .tabs button.active { color:var(--accent); border-bottom-color:var(--accent); font-weight:650; }
+  .tabs button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+  main { padding:var(--sp-3) var(--sp-3) 20px; display:flex; flex-direction:column; gap:var(--sp-3); }
+  section { border:1px solid var(--line); border-radius:var(--r-lg); padding:var(--sp-3); background:var(--paper);
             min-width:0; }
   section[hidden] { display:none; }
-  h3 { margin:0 0 8px; font-size:12px; color:var(--muted); letter-spacing:.04em; }
-  button.primary { background:var(--accent); color:#1a1206; border:none; border-radius:6px;
-                   padding:7px 11px; font-weight:650; cursor:pointer; }
-  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line);
-                 border-radius:6px; padding:7px 11px; cursor:pointer; }
+  h3 { margin:0 0 var(--sp-2); font-size:11px; color:var(--muted); letter-spacing:.06em;
+       text-transform:uppercase; font-weight:700; }
+  button.primary { background:var(--accent); color:var(--accent-ink); border:1px solid var(--accent);
+                   border-radius:var(--r); padding:8px 12px; min-height:36px; font-weight:600; cursor:pointer;
+                   font:inherit; transition:filter .14s; }
+  button.ghost { background:transparent; color:var(--ink); border:1px solid var(--line);
+                 border-radius:var(--r); padding:8px 12px; min-height:36px; cursor:pointer; font:inherit; }
+  button.primary:hover { filter:brightness(.96); } button.ghost:hover { border-color:var(--accent); }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+    outline:2px solid var(--accent); outline-offset:2px; }
   button:disabled { opacity:.5; cursor:not-allowed; }
-  input, textarea, select { width:100%; max-width:100%; background:var(--bg); color:var(--text);
-                    border:1px solid var(--line); border-radius:6px; padding:7px 8px; font-size:12px;
-                    margin-top:4px; font-family:inherit; }
+  input, textarea, select { width:100%; max-width:100%; background:var(--paper); color:var(--ink);
+                    border:1px solid var(--line); border-radius:var(--r); padding:8px 9px; font-size:12px;
+                    margin-top:var(--sp-1); font-family:inherit; }
   label { display:block; font-size:11px; color:var(--muted); margin-top:6px; }
   .muted { color:var(--muted); font-size:11px; }
-  .status { display:inline-flex; align-items:center; gap:6px; padding:4px 8px; border-radius:99px;
-            background:var(--accent-soft); font-size:11px; }
+  .status { display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:999px;
+            background:var(--soft); color:var(--accent); font-size:11px; }
   .status.ok { color:var(--ok); } .status.bad { color:var(--bad); } .status.warn { color:var(--warn); }
   pre { white-space:pre-wrap; word-break:break-word; font-size:11px; margin:6px 0 0; }
-  .item { display:flex; justify-content:space-between; gap:8px; padding:7px 0;
-          border-bottom:1px solid var(--line); }
+  .item { display:flex; justify-content:space-between; gap:var(--sp-2); padding:8px 0;
+          border-bottom:1px solid var(--line); font-size:12px; }
   .item:last-child { border-bottom:none; }
-  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
-  .source { margin-top:8px; word-break:break-word; }
-  .chat-line { border-bottom:1px solid var(--line); padding:5px 0; font-size:12px;
-               word-break:break-word; }
+  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:var(--sp-2); }
+  .source { margin-top:var(--sp-2); word-break:break-word; }
+  .chat-line { border-bottom:1px solid var(--line); padding:6px 0; font-size:12px; word-break:break-word; }
   .chat-line b { display:block; font-size:11px; color:var(--muted); }
+  .chat-line.user b { color:var(--accent); }
   .chat-line.error { color:var(--bad); }
-  .tab-picker { margin-top:8px; max-height:180px; overflow:auto; border:1px solid var(--line);
-                border-radius:6px; padding:6px; }
+  .tab-picker { margin-top:var(--sp-2); max-height:180px; overflow:auto; border:1px solid var(--line);
+                border-radius:var(--r); padding:6px; }
   .tab-picker label { display:flex; align-items:flex-start; gap:6px; margin:4px 0; font-size:11px;
-                      color:var(--text); }
+                      color:var(--ink); }
   .tab-picker input { width:auto; margin:2px 0 0; }
   .tab-picker span { min-width:0; word-break:break-word; }
-  .compare { margin-top:8px; overflow-x:auto; }
+  .compare { margin-top:var(--sp-2); overflow-x:auto; }
   .compare table { border-collapse:collapse; width:100%; font-size:11px; }
   .compare th, .compare td { border-bottom:1px solid var(--line); padding:5px 4px; text-align:left;
                              vertical-align:top; }
   .compare th { color:var(--muted); font-weight:600; }
-  .warn-box { border:1px dashed var(--line); border-radius:6px; padding:6px; margin-top:6px;
+  .warn-box { border:1px dashed var(--line); border-radius:var(--r); padding:6px; margin-top:6px;
               font-size:11px; color:var(--muted); }
   @media (max-width:360px) {
-    main { padding:8px 6px 16px; }
-    section { padding:8px; }
+    main { padding:var(--sp-2) 6px 16px; }
+    section { padding:var(--sp-2); }
     .tabs button { font-size:11px; padding:6px 2px; }
     .actions button { flex:1 1 auto; }
   }
   @media (min-width:440px) {
-    main { padding:12px 14px 24px; }
-    section { padding:12px; }
+    main { padding:var(--sp-3) 14px 24px; }
+    section { padding:var(--sp-4); }
   }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
 </style>
 </head>
 <body data-page="sidepanel">

@@ -5,7 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AFFtool · Affiliate Intelligence</title>
 <link rel="icon" href="data:,">
-<style>
+<!-- Design system 2.0 lives in app-shell.css. The previous inline stylesheet is
+     kept below, disabled, for reference only. -->
+<link rel="stylesheet" href="app-shell.css">
+<style media="not all">
   :root { --bg:#f6f7fb; --panel:#ffffff; --line:#e3e7ef; --text:#171b26; --muted:#64708a;
           --accent:#ff7a45; --good:#12855c; --warn:#9a6700; --bad:#c22f2f;
           --shadow:0 1px 3px rgba(20,30,60,.07), 0 8px 24px rgba(20,30,60,.04); }
@@ -68,6 +71,26 @@
               vertical-align:middle; margin-right:6px; overflow:hidden; }
   .scorebar i { display:block; height:100%; background:var(--accent); }
   .hidden { display:none !important; }
+  .drawer-scrim { position:fixed; inset:0; background:#0c1519aa; z-index:60; }
+  .conn-drawer { position:fixed; top:0; right:0; bottom:0; width:min(430px,94vw); z-index:61;
+                 background:var(--panel); border-left:1px solid var(--line); box-shadow:-12px 0 36px #0003;
+                 display:flex; flex-direction:column; }
+  .conn-drawer header { display:flex; align-items:center; gap:8px; padding:var(--sp-4);
+                        border-bottom:1px solid var(--line); }
+  .conn-drawer header h2 { flex:1; }
+  .conn-drawer > div { overflow:auto; padding:var(--sp-4); display:flex; flex-direction:column; gap:var(--sp-3); }
+  .conn-grid { display:grid; grid-template-columns:1fr 1fr; gap:var(--sp-2); }
+  .conn-kv { background:var(--bg); border:1px solid var(--line); border-radius:var(--radius-sm); padding:10px 12px; }
+  .conn-kv small { display:block; }
+  .conn-kv b { font-size:13px; overflow-wrap:anywhere; }
+  .conn-cap { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 0;
+              border-bottom:1px solid var(--line); font-size:13px; }
+  .conn-cap:last-child { border-bottom:0; }
+  .conn-cap .tag { font-size:10px; font-weight:750; letter-spacing:.4px; padding:2px 7px; border-radius:999px;
+                   background:var(--bg); color:var(--muted); border:1px solid var(--line); }
+  .conn-cap .tag.ok { background:var(--soft); color:var(--accent); border-color:var(--accent); }
+  .conn-cap .tag.blocked { color:var(--bad); border-color:var(--bad); }
+  #mode-image.active { border-color:var(--accent); background:var(--accent-soft); }
   .chat-conv { padding:8px 10px; border-radius:6px; cursor:pointer; font-size:13px; }
   .chat-conv:hover { background:var(--line); }
   .chat-msg { padding:10px 12px; border-radius:8px; margin-bottom:10px; background:var(--panel); border:1px solid var(--line); }
@@ -167,19 +190,32 @@
 </head>
 <body>
 <div class="app-shell" id="shell">
-<aside class="sidebar">
-  <h1><span class="brand">AFFtool</span><br><span class="label muted">Affiliate Intelligence</span></h1>
-  <button class="nav-toggle" id="nav-toggle" title="Thu gọn / mở rộng">☰ <span class="label">Thu gọn</span></button>
-  <nav id="nav"></nav>
+<aside class="sidebar" aria-label="Điều hướng AFFtool">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">A</span>
+    <div class="brand-text"><b>AFFtool</b><br><small class="muted">Affiliate intelligence</small></div>
+  </div>
+  <button class="nav-toggle" id="nav-toggle" title="Thu gọn / mở rộng" aria-label="Thu gọn hoặc mở rộng thanh điều hướng">
+    <svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="1.6" rx=".8" fill="currentColor"/><rect x="3" y="9.2" width="14" height="1.6" rx=".8" fill="currentColor"/><rect x="3" y="14.4" width="14" height="1.6" rx=".8" fill="currentColor"/></svg>
+    <span class="label">Thu gọn</span>
+  </button>
+  <nav id="nav" class="nav-primary" aria-label="Không gian làm việc"></nav>
+  <div class="push"></div>
+  <small class="label muted sidebar-foot">AFFtool 2.0 · dữ liệu local</small>
 </aside>
 <div class="main-col">
 <header class="topbar">
-  <button type="button" id="ai-back" class="btn ghost hidden" onclick="returnFromAi()" aria-label="Quay lại không gian làm việc">← Quay lại</button>
-  <h2 id="crumb">Tổng quan</h2>
-  <input id="global-search" class="global-search" placeholder="Tìm sản phẩm, hội thoại, nội dung… (Ctrl+K)" aria-label="Tìm kiếm toàn cục">
-  <button class="btn secondary icon-only" id="ai-companion-open" aria-expanded="false" title="Mở AFFtool AI bên phải" aria-label="Mở AFFtool AI bên phải">✧</button>
-  <button class="btn ghost" id="theme-toggle" title="Đổi giao diện sáng / tối">◐ <span class="label">Giao diện</span></button>
+  <button type="button" id="ai-back" class="btn ghost hidden" onclick="returnFromAi()" aria-label="Quay lại không gian làm việc"><span aria-hidden="true">←</span> Quay lại</button>
+  <b id="crumb" class="crumb">Tổng quan</b>
+  <span class="spacer"></span>
+  <input id="global-search" class="global-search" placeholder="Tìm kiếm nhanh · Ctrl+K" aria-label="Tìm kiếm toàn cục">
   <span id="ai-indicator" class="muted" style="font-size:12px"></span>
+  <button class="btn secondary icon-only" id="ai-companion-open" aria-expanded="false" title="Mở AFFtool AI bên phải" aria-label="Mở AFFtool AI bên phải">
+    <svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l1.7 4.6 4.8 1.6-4.8 1.7L10 15l-1.7-4.6L3.5 8.7l4.8-1.6L10 2.5z" fill="currentColor"/><circle cx="15.4" cy="14.6" r="1.5" fill="currentColor"/></svg>
+  </button>
+  <button class="btn ghost icon-only" id="theme-toggle" title="Đổi giao diện sáng / tối" aria-label="Đổi giao diện sáng hoặc tối">
+    <svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5a7.5 7.5 0 100 15 6 6 0 010-15z" fill="currentColor"/></svg>
+  </button>
 </header>
 <main id="view"></main>
 <div id="intel-out" style="padding:0 24px 24px"></div>
@@ -291,78 +327,89 @@ function scoreCell(p){
 
 const views = {
   overview: async () => {
-    // Read-only aggregate. Opening the dashboard MUST NOT call AI.
-    const [d, research, tasks, products] = await Promise.all([
-      api("/api/dashboard?period=week"), api("/api/research/summary"),
-      api("/api/tasks"), api("/api/products")]);
+    // Action-focused dashboard. It reads only small aggregates - never the
+    // whole product database - and NEVER calls AI when opened.
+    const [d, research, tasks] = await Promise.all([
+      api("/api/dashboard?period=week"), api("/api/research/summary"), api("/api/tasks")]);
     const open = (Array.isArray(tasks) ? tasks : []).filter(t => !["done", "cancelled"].includes(t.status)).slice(0, 5);
-    const recentProducts = (research.products || []).slice(0, 5);
-    const needReview = (Array.isArray(products) ? products : [])
-      .filter(p => !(research.analyses || []).some(a => a.product_id === p.id)).slice(0, 5);
+    const recent = (research.products || []).slice(0, 5);
     const f = d.finance || {};
-    return `<div class="section-head"><h2>Tổng quan</h2><span class="muted">Dữ liệu local · cập nhật ${new Date().toLocaleTimeString("vi-VN")}</span></div>
-      <div class="surface" style="margin-bottom:16px">
-        <h3 style="margin-top:0">Bắt đầu nhanh</h3>
-        <div class="actions">
-          <button class="btn primary" onclick="go('research')">Nghiên cứu mới</button>
-          <button class="btn secondary" onclick="openCompanion()">Hỏi AFFtool AI</button>
-          <button class="btn secondary" onclick="go('content')">Tạo nội dung</button>
-          <button class="btn ghost" onclick="openGlobalSearch()">Tìm kiếm</button>
+    const perf = d.performance || {};
+    return `<div class="stack">
+      <div class="hero">
+        <div class="eyebrow">Bắt đầu nhanh</div>
+        <h2>Tìm cơ hội. Hiểu khách hàng. Tạo nội dung.</h2>
+        <p class="muted">Nhập một mục tiêu hoặc dán đường dẫn sản phẩm để bắt đầu quy trình nghiên cứu local.</p>
+        <div class="actions" style="margin:0">
+          <input id="ov-goal" placeholder="VD: Tìm sản phẩm gia dụng dưới 300.000đ" aria-label="Mục tiêu nghiên cứu" style="flex:1 1 260px">
+          <button class="btn primary" onclick="startOverviewGoal()">Nghiên cứu</button>
         </div>
-        <p class="muted">Mở AI chỉ khi bạn chủ động. Không gọi generation khi tải trang.</p>
       </div>
       <div class="grid">
-        <div class="card"><h3>SẢN PHẨM ĐANG THEO DÕI</h3><div class="big">${d.products ?? 0}</div></div>
-        <div class="card"><h3>HOA HỒNG XÁC NHẬN (TUẦN)</h3><div class="big">${vnd(f.confirmed_commission || 0)}</div></div>
-        <div class="card"><h3>CÔNG VIỆC MỞ</h3><div class="big">${open.length}</div></div>
-        <div class="card"><h3>NGHIÊN CỨU ĐÃ LƯU</h3><div class="big">${(research.analyses || []).length}</div></div>
+        <div class="card"><h3>SẢN PHẨM ĐANG THEO DÕI</h3><div class="big">${d.products ?? 0}</div><small class="muted">products · dữ liệu local</small></div>
+        <div class="card"><h3>HOA HỒNG XÁC NHẬN (TUẦN)</h3><div class="big">${vnd(f.confirmed_commission || 0)}</div><small class="muted">chỉ từ ledger đã đối soát</small></div>
+        <div class="card"><h3>CÔNG VIỆC MỞ</h3><div class="big">${open.length}</div><small class="muted">ưu tiên hôm nay</small></div>
+        <div class="card"><h3>NGHIÊN CỨU ĐÃ LƯU</h3><div class="big">${(research.analyses || []).length}</div><small class="muted">ai_analyses</small></div>
       </div>
-      <div class="row" style="margin-top:16px">
-        <div class="surface"><div class="section-head"><h2>Công việc đang thực hiện</h2>
+      <div class="row">
+        <div class="surface" style="flex:1.6"><div class="section-head"><h2>Việc tiếp theo</h2>
           <button class="btn ghost" onclick="go('tasks')">Xem tất cả</button></div>
-          ${open.length ? open.map(t => `<div class="item"><b>${esc(t.title || t.name || "Công việc")}</b>
-            <span class="muted">${esc(t.status || "")}</span></div>`).join("") : `<div class="empty-state">Chưa có công việc mở.</div>`}
+          ${open.length ? open.map(t => `<div class="item"><b class="grow">${esc(t.title || t.name || "Công việc")}</b>
+            <span class="muted">${esc(t.status || "")}</span></div>`).join("") : `<div class="empty-state">Chưa có công việc mở. Bắt đầu từ Nghiên cứu.</div>`}
         </div>
-        <div class="surface"><div class="section-head"><h2>Sản phẩm cần đánh giá</h2>
-          <button class="btn ghost" onclick="go('catalog')">Mở danh mục</button></div>
-          ${needReview.length ? needReview.map(p => `<div class="item"><b>${esc(p.name)}</b>
-            <button class="btn secondary" onclick="window.focusProduct(${p.id})">Phân tích</button></div>`).join("")
-            : `<div class="empty-state">Mọi sản phẩm đã có đánh giá.</div>`}
+        <div class="surface" style="flex:1"><div class="section-head"><h2>Lối tắt</h2></div>
+          ${[["research","Nghiên cứu ngành hàng","Một mục tiêu, một báo cáo"],["content","Chuẩn bị nội dung","Từ insight đã lưu"],
+             ["performance","Kiểm tra hiệu suất","Đối chiếu hoa hồng"]].map(([k,t,s]) => `<div class="item">
+            <span class="grow"><b>${t}</b><br><small class="muted">${s}</small></span>
+            <button class="btn secondary" onclick="go('${k}')">Mở</button></div>`).join("")}
         </div>
       </div>
-      <div class="surface" style="margin-top:16px"><div class="section-head"><h2>Nghiên cứu gần đây</h2>
+      <div class="surface"><div class="section-head"><h2>Nghiên cứu gần đây</h2>
         <button class="btn ghost" onclick="go('research')">Mở Research Workspace</button></div>
-        ${recentProducts.length ? recentProducts.map(p => `<div class="item"><b>${esc(p.name)}</b>
+        ${recent.length ? recent.map(p => `<div class="item"><b class="grow">${esc(p.name)}</b>
           <span class="muted">${esc((p.updated_at || "").slice(0, 10) || "chưa có thời điểm")} · ${esc(p.platform || "—")}</span></div>`).join("")
           : `<div class="empty-state">Chưa có nghiên cứu. Bắt đầu từ từ khóa, URL hoặc sản phẩm đã lưu.</div>`}
-      </div>`;
+      </div>
+      <p class="muted">Hiệu suất tuần: ${perf.tracked_videos ?? 0} video theo dõi · ${perf.views ?? 0} views · ${perf.clicks ?? 0} clicks. Không có số liệu thị trường tự động – chỉ dữ liệu đã thu thập.</p>
+    </div>`;
   },
 
   research: async () => {
     // Local aggregation ONLY from real stored sources. No AI on navigation.
-    const [report, summary, hunter] = await Promise.all([
+    const [report, summary] = await Promise.all([
       api("/api/research/local-report").catch(() => null),
-      api("/api/research/summary"), api("/api/hunter")]);
-    const items = Array.isArray(hunter) ? hunter : (hunter.items || []);
+      api("/api/research/summary")]);
     const c = (report && report.counts) || {};
     const section = (title, body, note) => `<div class="surface"><div class="section-head"><h2>${title}</h2>
       <span class="muted">${esc(note || "Chưa có nguồn hợp lệ")}</span></div>${body}</div>`;
-    const evidence = (rows) => rows.length ? rows.map(r => `<div class="item"><b>${esc(r.name || r.kind || "Dữ liệu")}</b>
+    const evidence = (rows) => rows.length ? rows.map(r => `<div class="item"><b class="grow">${esc(r.name || r.kind || "Dữ liệu")}</b>
       <span class="muted">${esc((r.created_at || r.collected_at || r.recorded_at || "").slice(0, 16) || "—")} · ${esc(r.source || r.data_status || "local")}</span></div>`).join("")
-      : `<div class="empty-state">Chưa có dữ liệu. Import hoặc capture từ nguồn được phép. Không tự suy diện.</div>`;
+      : `<div class="empty-state">Chưa có dữ liệu. Import hoặc capture từ nguồn được phép. Không tự suy diễn.</div>`;
     const partial = report ? `<p class="muted">${pill("test", "PARTIAL")} ${esc(report.limitation || "")}</p>` : "";
-    return `<div class="section-head"><h2>Nghiên cứu</h2></div>
-      <div class="surface"><h3 style="margin-top:0">Một mục tiêu — AFFtool lo phần còn lại</h3>
-        <div class="actions"><input id="research-input" placeholder="Ví dụ: tìm sản phẩm tiềm năng cho ngành hàng đã lưu" class="global-search" style="width:100%">
-          <button class="btn primary" id="research-run" onclick="runWorkflow()">Thực hiện</button></div>
-        <div class="actions" style="margin-top:8px">
+    return `<div class="stack">
+      <div class="section-head"><h1>Nghiên cứu</h1><span class="muted">Một mục tiêu, một báo cáo, nhiều góc nhìn.</span></div>
+      <div class="surface">
+        <div class="eyebrow">Mục tiêu nghiên cứu</div>
+        <div class="actions" style="margin-top:9px">
+          <input id="research-input" placeholder="Từ khóa, ngành hàng hoặc URL" style="flex:1 1 280px" aria-label="Mục tiêu nghiên cứu">
+          <select id="research-scope" aria-label="Phạm vi nghiên cứu" style="flex:0 0 auto">
+            <option value="stored">Dữ liệu đã lưu</option>
+            <option value="reviews">Kèm review</option>
+            <option value="history">Kèm lịch sử giá</option>
+          </select>
+          <button class="btn primary" id="research-run" onclick="runWorkflow()">Bắt đầu nghiên cứu</button>
+        </div>
+        <div class="actions">
           <button class="btn ghost" onclick="runLocalResearch()">Xem nhanh dữ liệu local</button>
-          <button class="btn ghost" onclick="openCompanion()">Capture từ web</button></div>
-        <p class="muted">Không gọi AI khi mở trang. Workflow dùng dữ liệu bạn đã lưu/capture; AI chỉ là bước tuỳ chọn.</p>
-        <div id="research-results" class="muted"></div>
+          <button class="btn ghost" onclick="openCompanion()">Capture từ web</button>
+          <span class="tag">Không gọi AI khi mở trang</span>
+        </div>
+        <p class="muted">Nguồn: sản phẩm đã lưu · review được phép · dữ liệu nhập · tab đã cấp quyền. Workflow dùng dữ liệu local; AI chỉ là bước tuỳ chọn do bạn bấm.</p>
+        <div id="research-results" class="muted" role="status" aria-live="polite"></div>
       </div>
-      ${report ? `<div class="surface" style="margin-top:16px" id="research-local-report">
-        <div class="section-head"><h2>Tổng hợp local</h2><span class="muted">tạo ${esc((report.generated_at || "").slice(0,16))}</span></div>
+      ${report ? `<div class="surface" id="research-local-report">
+        <div class="section-head"><h2>Tổng hợp local</h2><span class="muted">tạo ${esc((report.generated_at || "").slice(0,16))}</span>
+          <span class="tag">${pill("test", "PARTIAL")}</span></div>
         ${partial}
         <div class="grid">
           <div class="card"><h3>SẢN PHẨM</h3><div class="big">${c.products ?? 0}</div><div class="muted">${c.unique_products ?? 0} duy nhất</div></div>
@@ -373,70 +420,116 @@ const views = {
         <p class="muted" style="margin-top:8px">Nguồn: ${esc((report.sources || []).join(", "))}</p>
         <p class="muted">${pill("test", "PARTIAL")} Số liệu thị trường tự động chưa khả dụng – không hiển thị số liệu thị trường giả.</p>
       </div>` : ""}
-      <div class="row" style="margin-top:16px">
-        ${section("Tổng quan", evidence((summary.analyses || []).slice(0, 6)), `${items.length} cơ hội local`)}
+      <div class="row">
+        ${section("Tổng quan", evidence((summary.analyses || []).slice(0, 6)), `${(summary.analyses || []).length} phân tích đã lưu`)}
         ${section("Thị trường", evidence((summary.analyses || []).filter(a => /market|thị trường/i.test(a.kind || ""))), "PARTIAL · xu hướng/mùa vụ chỉ khi có nguồn")}
         ${section("Khách hàng", evidence((summary.analyses || []).filter(a => /consumer|khách/i.test(a.kind || ""))), `review: ${Object.values(summary.review_counts || {}).reduce((a,b)=>a+b,0)} bản ghi`)}
         ${section("Sản phẩm", evidence((summary.products || []).slice(0, 6)), `${(summary.products || []).length} sản phẩm`)}
         ${section("Đối thủ", evidence((summary.analyses || []).filter(a => /competitor|đối thủ/i.test(a.kind || ""))), "PARTIAL · snapshot cần nguồn và thời điểm")}
       </div>
-      <p class="muted">Source, timestamp, coverage và missing data được hiển thị trên từng bản ghi. Không bịa doanh số, conversion hay nhân khẩu học.</p>`;
+      <p class="muted">Source, timestamp, coverage và missing data được hiển thị trên từng bản ghi. Không bịa doanh số, conversion hay nhân khẩu học.</p>
+    </div>`;
   },
 
   catalog: async () => {
     const [products, watch] = await Promise.all([api("/api/products"), api("/api/watchlist")]);
     const watched = new Set((Array.isArray(watch) ? watch : []).map(w => w.product_id));
     const list = Array.isArray(products) ? products : [];
-    return `<div class="section-head"><h2>Sản phẩm</h2>
-        <div class="actions"><button class="btn secondary" onclick="go('hunter',true)">Tìm sản phẩm</button>
-          <button class="btn secondary" onclick="openCompareSelection()">So sánh</button></div></div>
-      <div class="surface"><table><thead><tr><th></th><th>Sản phẩm</th><th>Giá</th><th>Hoa hồng</th><th>Điểm</th><th>Thao tác</th></tr></thead><tbody>
-      ${list.map(p => `<tr><td><input type="checkbox" class="cmp-pick" value="${p.id}"></td>
-        <td><b>${esc(p.name)}</b><div class="muted">${esc(p.platform || "—")} · ${esc((p.collected_at || "").slice(0,10))}</div></td>
-        <td>${p.price != null ? vnd(p.price) : "—"}</td><td>${p.commission_rate != null ? esc(p.commission_rate) + "%" : "—"}</td>
-        <td>${esc(p.opportunity_score ?? "—")}</td><td>
-          <button class="btn secondary" onclick="askAi(${p.id})">Phân tích</button>
-          <button class="btn ghost" onclick="toggleWatch(${p.id}, ${watched.has(p.id)})">${watched.has(p.id) ? "Bỏ theo dõi" : "Theo dõi"}</button>
-          <button class="btn ghost" onclick="startContentForProduct(${p.id})">Tạo nội dung</button>
-        </td></tr>`).join("") || `<tr><td colspan="6"><div class="empty-state">Chưa có sản phẩm. Capture hoặc import để bắt đầu.</div></td></tr>`}
-      </tbody></table></div>`;
+    window._catalogList = list;
+    window._catalogWatched = watched;
+    window._detailTab = "sources";
+    return `<div class="stack">
+      <div class="section-head"><h1>Sản phẩm</h1><span class="muted">Một hồ sơ thống nhất cho mỗi listing và người bán.</span>
+        <div class="actions" style="margin:0 0 0 auto"><button class="btn secondary" onclick="go('hunter',true)">Tìm sản phẩm</button>
+          <button class="btn secondary" onclick="openCompareSelection()">So sánh đã chọn</button></div></div>
+      <div class="surface">
+        <div class="actions" style="margin-top:0">
+          <input id="cat-q" placeholder="Tìm sản phẩm…" oninput="renderCatalog()" style="flex:1 1 200px" aria-label="Tìm sản phẩm">
+          <select id="cat-plat" onchange="renderCatalog()" aria-label="Lọc nền tảng"><option value="">Mọi nền tảng</option>
+            ${[...new Set(list.map(p => p.platform).filter(Boolean))].map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join("")}</select>
+          <select id="cat-sort" onchange="renderCatalog()" aria-label="Sắp xếp">
+            <option value="score">Điểm cao nhất</option><option value="price">Giá</option><option value="name">Tên</option></select>
+          <label class="chip"><input type="checkbox" id="cat-watch" onchange="renderCatalog()"> Chỉ theo dõi</label>
+        </div>
+        <div class="actions"><span class="muted" id="cat-count">${list.length} sản phẩm</span>
+          <button class="btn ghost" onclick="bulkWatch(true)">Theo dõi đã chọn</button>
+          <button class="btn ghost" onclick="bulkWatch(false)">Bỏ theo dõi đã chọn</button>
+          <button class="btn ghost" onclick="openCompareSelection()">So sánh đã chọn</button></div>
+        <div class="tablewrap"><table><thead><tr><th></th><th>Sản phẩm</th><th>Nền tảng</th><th>Giá</th><th>Hoa hồng</th><th>Điểm</th><th>Theo dõi</th><th>Thao tác</th></tr></thead>
+          <tbody id="cat-body"></tbody></table></div>
+      </div>
+      <div class="surface" id="product-detail"><div class="empty-state">Chọn “Xem” trên một sản phẩm để mở hồ sơ chi tiết.</div></div>
+    </div>`;
   },
 
   content: async () => {
-    const [drafts, calendar, campaigns] = await Promise.all([
-      api("/api/content-drafts"), api("/api/calendar"), api("/api/campaigns")]);
+    const [drafts, calendar, campaigns, items] = await Promise.all([
+      api("/api/content-drafts"), api("/api/calendar"), api("/api/campaigns"),
+      api("/api/content-items").catch(() => [])]);
     const d = Array.isArray(drafts) ? drafts : [];
     const c = Array.isArray(campaigns) ? campaigns : [];
-    return `<div class="section-head"><h2>Nội dung</h2>
-        <button class="btn primary" onclick="go('studio',true)">Tạo bản nháp</button></div>
+    const it = Array.isArray(items) ? items : [];
+    const calCount = Array.isArray(calendar) ? calendar.length : Object.keys(calendar || {}).length;
+    const stage = s => it.filter(x => x.status === s);
+    const col = (title, states) => `<div class="card"><div class="section-head"><h2>${title}</h2>
+        <small class="muted">${states.reduce((n, s) => n + stage(s).length, 0)}</small></div>
+        ${states.flatMap(stage).slice(0, 4).map(x => `<div class="item"><b class="grow">${esc(x.title || "Video #" + x.id)}</b>
+          <span class="pill ${x.status === "published" ? "high" : "monitor"}">${esc(x.status)}</span>
+          <button class="btn ghost" onclick="editContentItem(${x.id})">Sửa</button></div>`).join("") || `<p class="muted">Trống.</p>`}</div>`;
+    return `<div class="stack">
+      <div class="section-head"><h1>Nội dung</h1><span class="muted">Biến insight thành kịch bản và chiến dịch.</span>
+        <button class="btn primary" style="margin-left:auto" onclick="go('studio',true)">Tạo nội dung</button></div>
       <div class="grid">
-        <div class="card"><h3>Ý TƯỞNG / BẢN NHÁP</h3><div class="big">${d.length}</div></div>
-        <div class="card"><h3>CHIẾN DỊCH</h3><div class="big">${c.length}</div></div>
-        <div class="card"><h3>LỊC NỘI DUNG</h3><div class="big">${Array.isArray(calendar) ? calendar.length : Object.keys(calendar || {}).length}</div></div>
+        ${col("Ý tưởng", ["idea", "researching"])}${col("Đang thực hiện", ["draft", "generating", "approved"])}${col("Sẵn sàng", ["ready", "published"])}
       </div>
-      <div class="surface" style="margin-top:16px"><div class="section-head"><h2>Bản nháp gần đây</h2>
-        <button class="btn ghost" onclick="go('calendar',true)">Mở lịch</button></div>
-        ${d.length ? d.slice(0, 12).map(x => `<div class="item"><b>${esc(x.title || x.angle || "Bản nháp")}</b>
+      <div class="surface"><div class="section-head"><h2>Tạo từ nghiên cứu</h2></div>
+        <p class="muted">Sử dụng lại insight khách hàng, điểm mạnh sản phẩm và nguồn đã xác minh – không cần nhập lại dữ liệu.</p>
+        <div class="actions"><button class="btn" onclick="go('research')">Chọn báo cáo nghiên cứu</button>
+          <button class="btn ghost" onclick="go('studio',true)">Mở Content Studio</button>
+          <button class="btn ghost" onclick="go('calendar',true)">Mở lịch nội dung</button></div>
+      </div>
+      <div class="surface"><div class="section-head"><h2>Bản nháp gần đây</h2><span class="muted">${d.length} bản nháp · ${c.length} chiến dịch · ${calCount} mục lịch</span></div>
+        ${d.length ? d.slice(0, 12).map(x => `<div class="item"><b class="grow">${esc(x.title || x.angle || "Bản nháp")}</b>
           <span class="muted">${esc(x.platform || "—")} · ${esc((x.created_at || "").slice(0,10))}</span></div>`).join("")
           : `<div class="empty-state">Chưa có bản nháp. Chọn một sản phẩm để tạo kịch bản, caption và CTA.</div>`}
-      </div>`;
+      </div>
+    </div>`;
   },
 
   performance: async () => {
     const d = await api("/api/dashboard?period=month");
     const f = d.finance || {};
-    return `<div class="section-head"><h2>Hiệu suất</h2>
-        <button class="btn secondary" onclick="go('profit',true)">Tính lợi nhuận</button></div>
+    const p = d.performance || {};
+    const chart = [f.confirmed_commission, f.pending_commission, f.unreconciled_commission, f.costs_total]
+      .map(v => Math.max(0, Number(v) || 0));
+    const max = Math.max(1, ...chart);
+    return `<div class="stack">
+      <div class="section-head"><h1>Hiệu suất</h1><span class="muted">Theo dõi từ lượt xem đến hoa hồng thực nhận.</span>
+        <button class="btn secondary" style="margin-left:auto" onclick="go('profit',true)">Tính lợi nhuận</button></div>
       <div class="grid">
-        <div class="card"><h3>DOANH THU ĐÃ XÁC NHẬN</h3><div class="big">${vnd(f.confirmed_commission || 0)}</div></div>
-        <div class="card"><h3>CHI PHÍ</h3><div class="big">${vnd(f.costs_total || 0)}</div></div>
-        <div class="card"><h3>HOA HỒNG CHỜ</h3><div class="big">${vnd(f.pending_commission || 0)}</div></div>
-        <div class="card"><h3>CHƯA ĐỐI SOÁT</h3><div class="big">${vnd(f.unreconciled_commission || 0)}</div></div>
+        <div class="card"><h3>DOANH THU ĐÃ XÁC NHẬN</h3><div class="big">${vnd(f.confirmed_commission || 0)}</div><small class="muted">${pill("high", "verified")} ledger đã đối soát</small></div>
+        <div class="card"><h3>HOA HỒNG CHỜ</h3><div class="big">${vnd(f.pending_commission || 0)}</div><small class="muted">${pill("test", "pending")} chưa xác nhận</small></div>
+        <div class="card"><h3>CHƯA ĐỐI SOÁT</h3><div class="big">${vnd(f.unreconciled_commission || 0)}</div><small class="muted">${pill("monitor", "estimated")} cần đối soát</small></div>
+        <div class="card"><h3>CHI PHÍ</h3><div class="big">${vnd(f.costs_total || 0)}</div><small class="muted">đã ghi nhận</small></div>
       </div>
-      <div class="surface" style="margin-top:16px"><div class="section-head"><h2>Hiệu quả sản phẩm & nội dung</h2>
-        <button class="btn ghost" onclick="go('performance-legacy',true)">Chi tiết</button></div>
-        <p class="muted">Chỉ số lấy từ dữ liệu đã xác minh. Forecast, pending và adjusted không được tính là doanh thu thực tế.</p>
-      </div>`;
+      <div class="row">
+        <div class="surface" style="flex:1.6"><div class="section-head"><h2>Phân rã tài chính</h2><span class="tag">từ ledger + chi phí</span></div>
+          <div style="display:flex;align-items:flex-end;gap:10px;height:140px;padding:12px 6px">
+            ${chart.map((v, i) => `<div title="${vnd(v)}" style="flex:1;background:var(--accent);opacity:${[.85,.55,.4,.7][i]};border-radius:4px 4px 0 0;height:${Math.round(v / max * 100)}%"></div>`).join("")}
+          </div>
+          <p class="muted">Thứ tự: xác nhận · chờ · chưa đối soát · chi phí. Không nội suy số liệu thiếu.</p>
+        </div>
+        <div class="surface" style="flex:1"><div class="section-head"><h2>Phễu & điểm nghẽn</h2></div>
+          <div class="item"><span class="grow"><b>Video theo dõi</b></span><b>${p.tracked_videos ?? 0}</b></div>
+          <div class="item"><span class="grow"><b>Views</b></span><b>${p.views ?? 0}</b></div>
+          <div class="item"><span class="grow"><b>Clicks</b></span><b>${p.clicks ?? 0}</b></div>
+          <div class="item"><span class="grow"><b>Video tốt (≥1000 views)</b></span><b>${p.good_videos ?? 0}</b></div>
+          <p class="muted">Mở chi tiết video trong Hiệu suất video để chẩn đoán phễu bằng quy tắc local.</p>
+          <button class="btn ghost" onclick="go('performance-legacy',true)">Hiệu suất video</button>
+        </div>
+      </div>
+      <p class="muted">Forecast, pending và adjusted không được tính là doanh thu thực tế. Chỉ số lấy từ dữ liệu đã xác minh.</p>
+    </div>`;
   },
 
   tasks: async () => views.operations(),
@@ -1007,19 +1100,21 @@ const views = {
           <div class="segmented" role="group" aria-label="Chế độ AI" style="display:flex;gap:4px">
             <button class="btn subtle active" id="mode-chat" onclick="setAiMode('chat')">Hỏi AI</button>
             <button class="btn subtle" id="mode-deep" onclick="setAiMode('deep_research')">Nghiên cứu sâu</button>
+            <button class="btn subtle" id="mode-image" onclick="setAiMode('image')">Tạo ảnh</button>
           </div>
            <span id="chat-status" class="muted" style="font-size:11px"></span>
-           <button type="button" id="ai-connect" class="btn ghost hidden" onclick="go('settings')">Cài đặt kết nối</button>
+           <button type="button" id="ai-connect-manager" class="btn secondary" onclick="openConnectionManager()">Kết nối AI</button>
           <button class="btn ghost" id="ai-expand" title="Mở rộng vùng hội thoại" onclick="toggleAiExpand()">⤢</button>
           <button class="btn ghost" id="ai-result-toggle" title="Ẩn/hiện panel kết quả" onclick="toggleResultPanel()">Kết quả</button>
         </div>
          <p class="muted" id="ai-mode-hint" style="margin:0 0 8px">Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.</p>
          <button type="button" id="ai-scope-confirm" class="btn secondary hidden" onclick="sendChat('#chat-input', true)">Xác nhận phạm vi và nghiên cứu</button>
         ${empty ? `<div class="ai-empty">
-          <h2>Xin chào 👋</h2>
-          <p class="muted">Hỏi AFFtool AI về sản phẩm, nội dung hoặc nghiên cứu đang mở. Ngữ cảnh chỉ được đính kèm khi bạn chọn.</p>
+          <div class="logo" style="margin:0 auto 16px;width:48px;height:48px;border-radius:14px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:800;font-size:24px">A</div>
+          <h2>Hôm nay bạn muốn làm gì?</h2>
+          <p class="muted">Hỏi đáp nhanh hoặc giao một việc Affiliate. Ngữ cảnh chỉ được đính kèm khi bạn chọn.</p>
         </div>` : ""}
-        <div id="chat-msgs" style="flex:1;overflow:auto;min-height:240px"></div>
+        <div id="chat-msgs" style="flex:1;overflow:auto;min-height:240px" aria-live="polite"></div>
         <div class="muted" style="font-size:12px;margin:6px 0">Ngữ cảnh đang đính kèm (bấm để bớt hoặc thêm):
           <div id="chat-context-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div>
           <select id="chat-product" class="hidden"><option value="">— sản phẩm —</option>${list.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("")}</select>
@@ -1031,11 +1126,11 @@ const views = {
               ${skills.map(([k,l]) => `<button class="btn subtle" onclick="applySkill('${k}')" title="Kỹ năng tái sử dụng: ${l}">${l}</button>`).join("")}
             </div>
           </div>
-          <div class="ai-composer-actions" style="display:flex;gap:6px;margin-top:8px"><textarea id="chat-input" placeholder="Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}" oninput="CHAT.pendingScope=false;document.getElementById('ai-scope-confirm')?.classList.add('hidden')"></textarea>
+          <div class="ai-composer-actions" style="display:flex;gap:6px;margin-top:8px"><textarea id="chat-input" aria-label="Câu hỏi cho AFFtool AI" placeholder="Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)" style="flex:1;min-height:56px" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}" oninput="CHAT.pendingScope=false;document.getElementById('ai-scope-confirm')?.classList.add('hidden')"></textarea>
             <button class="btn" id="chat-send" onclick="sendChat()">Gửi</button>
             <button class="btn ghost" id="chat-stop" onclick="stopChat()" disabled>Dừng</button>
             <button class="btn ghost hidden" id="chat-retry" onclick="retryChat()">Thử lại</button>
-            <button class="btn ghost" id="chat-tools-toggle" onclick="document.getElementById('chat-tools').classList.toggle('hidden')">Công cụ</button>
+            <button class="btn ghost" id="chat-tools-toggle" aria-expanded="false" onclick="toggleChatTools()">Công cụ</button>
             <button class="btn ghost" onclick="previewChatContext()">Xem ngữ cảnh</button></div>
           <div class="muted" id="chat-working" style="font-size:12px"></div>
         </div>
@@ -1053,8 +1148,9 @@ const views = {
         <div class="nav-utility"><button class="btn ghost skill-btn" onclick="saveResult('report')">Lưu báo cáo</button>
           <button class="btn ghost skill-btn" onclick="saveResult('draft')">Lưu vào nội dung</button></div>
       </aside>
-    </div>`;
-  },
+    <div id="ai-connection-layer" aria-live="polite"></div>
+  </div>`;
+},
 
   settings: async () => {
     const h = await api("/api/health");
@@ -1252,7 +1348,7 @@ async function go(name, skipHistory){
   }
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.v === name));
   const crumb = $("#crumb");
-  if (crumb) crumb.textContent = ((window.navLabels && window.navLabels[name]) || name).replace(/^\S+\s*/, "");
+  if (crumb) crumb.textContent = (window.navLabels && window.navLabels[name]) || name;
   const view = $("#view");
   route.state = ROUTE_STATES.LOADING;
   route.name = name;
@@ -1289,6 +1385,7 @@ async function go(name, skipHistory){
     // The failure must never surface as an unhandled promise rejection.
   }
   if (gen === route.gen && route.state === ROUTE_STATES.READY) {
+    if (name === "catalog") renderCatalog();
     if (name === "profit") loadExps();
     if (name === "ai") {
       setAiMode(CHAT.mode);
@@ -1843,19 +1940,32 @@ const CHAT = { state: "IDLE", inflight: null, requestId: null, taskId: null, las
                mode: window._chatMode || "chat", pendingScope: false };
 function setAiMode(mode){
   if (BUSY_STATES.includes(CHAT.state) || CHAT.inflight) return;
-  CHAT.mode = window._chatMode = (mode === "deep_research" ? "deep_research" : "chat");
+  CHAT.mode = window._chatMode = (mode === "deep_research" || mode === "image") ? mode : "chat";
   CHAT.pendingScope = false;
   $("#ai-scope-confirm")?.classList.add("hidden");
   $("#mode-chat")?.classList.toggle("active", CHAT.mode === "chat");
   $("#mode-deep")?.classList.toggle("active", CHAT.mode === "deep_research");
+  $("#mode-image")?.classList.toggle("active", CHAT.mode === "image");
   const input = $("#chat-input");
-  if (input) input.placeholder = CHAT.mode === "deep_research"
-    ? "Mô tả mục tiêu nghiên cứu… (dùng dữ liệu đã lưu, có nguồn)" :
-      "Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)";
+  if (input) {
+    if (CHAT.mode === "image") {
+      input.placeholder = "Mô tả ảnh cần tạo hoặc yêu cầu chỉnh ảnh… (chưa có image model được xác minh)";
+    } else if (CHAT.mode === "deep_research") {
+      input.placeholder = "Mô tả mục tiêu nghiên cứu… (dùng dữ liệu đã lưu, có nguồn)";
+    } else {
+      input.placeholder = "Đặt câu hỏi cho AFFtool AI… (Enter = gửi, Shift+Enter = xuống dòng)";
+    }
+  }
   const hint = $("#ai-mode-hint");
-  if (hint) hint.textContent = CHAT.mode === "deep_research"
-    ? "Nghiên cứu sâu dùng dữ liệu AFFtool đã lưu; phần thị trường bên ngoài sẽ báo thiếu nguồn."
-    : "Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.";
+  if (hint) {
+    if (CHAT.mode === "image") {
+      hint.textContent = "Tạo ảnh: gói GWAI hiện chưa có image model được xác minh. Bạn vẫn có thể chuẩn bị brief và xử lý ảnh local (0 AI call).";
+    } else if (CHAT.mode === "deep_research") {
+      hint.textContent = "Nghiên cứu sâu dùng dữ liệu AFFtool đã lưu; phần thị trường bên ngoài sẽ báo thiếu nguồn.";
+    } else {
+      hint.textContent = "Hỏi AI dùng cho câu hỏi nhanh, phân tích và nội dung.";
+    }
+  }
 }
 const CHAT_STATES = ["IDLE","VALIDATING","PREPARING","QUEUED","CONNECTING","GENERATING",
   "CANCELLING","RECONCILING","COMPLETED","FAILED","TIMED_OUT","CANCELLED","UNKNOWN"];
@@ -1883,7 +1993,7 @@ function chatState(s, text){
   const send = $("#chat-send"), stop = $("#chat-stop"), retry = $("#chat-retry");
   if (send) send.disabled = busy;
   if (stop) stop.disabled = !busy || s === "CANCELLING" || s === "RECONCILING";
-  for (const id of ["#mode-chat", "#mode-deep", "#ai-scope-confirm"]) {
+  for (const id of ["#mode-chat", "#mode-deep", "#mode-image", "#ai-scope-confirm"]) {
     const button = $(id); if (button) button.disabled = busy;
   }
   if (retry) retry.classList.toggle("hidden", s !== "FAILED");
@@ -2053,19 +2163,120 @@ async function retryChat(){
   const input = $("#chat-input"); if (input) input.value = CHAT.lastMessage || "";
   await sendChat();
 }
+const CONN_STATE_LABELS = {
+  NOT_CONFIGURED:"Chưa cấu hình", CONFIGURED_NOT_VERIFIED:"Đã lưu cấu hình · chưa xác minh",
+  VERIFYING:"Đang xác minh", VERIFIED:"Sẵn sàng", MOCK_ONLY:"Chỉ mock · không live",
+  LAST_REQUEST_FAILED:"Yêu cầu gần nhất thất bại", AUTH_ERROR:"Hết hạn hoặc sai khóa",
+  MODEL_NOT_ALLOWED:"Không được cấp quyền với model", INVALID_REQUEST:"Yêu cầu không hợp lệ",
+  RATE_LIMITED:"Giới hạn tốc độ", GATEWAY_ERROR:"Lỗi nhà cung cấp", TIMEOUT:"Mất kết nối / hết thời gian",
+  BUDGET_EXHAUSTED:"Vượt ngân sách nội bộ"
+};
+const CONN_CAPABILITIES = [
+  ["Text generation","VERIFIED · gemini-4-carbon (Anthropic-compatible)","ok"],
+  ["Image understanding (input)","NOT VERIFIED on GWAI gateway",""],
+  ["Text-to-image","NOT VERIFIED / BLOCKED — no GWAI image model documented","blocked"],
+  ["Image editing","NOT VERIFIED / BLOCKED","blocked"],
+  ["Reference images","NOT VERIFIED",""],
+  ["Aspect ratio / resolution","NOT VERIFIED",""],
+  ["Credit / quota API","NOT VERIFIED — never show fabricated credit",""],
+  ["Cancellation","UNKNOWN — frontend cancel is not gateway cancel",""]
+];
 async function refreshAiStatus(){
   const el = $("#chat-status"); if (!el) return;
   try {
     const s = await api("/api/ai/status");
-    el.textContent = `· ${s.key_configured ? "Đã lưu cấu hình" : "Chưa cấu hình key"} · ${s.ai_active ? "Đã xác minh kết nối" : "Chưa xác minh"} · ${s.default_provider || "genzshop"}`;
-    el.title = s.key_configured ? "API Key đã lưu an toàn. Không cần nhập lại." : "Chưa có API Key đã lưu.";
-    $("#ai-connect")?.classList.toggle("hidden", Boolean(s.key_configured && s.ai_active));
+    window._aiStatus = s;
+    const state = s.state || (s.live_usable ? "VERIFIED" : "CONFIGURED_NOT_VERIFIED");
+    const label = CONN_STATE_LABELS[state] || state;
+    el.textContent = `· ${label} · ${s.settings?.default_provider || "genzshop"}`;
+    el.title = s.key_hint ? `Key đã lưu: ${s.key_hint}` : "Chưa có API Key đã lưu.";
+    const top = $("#ai-indicator");
+    if (top) { top.textContent = label; top.title = el.title; }
+    if ($("#ai-connection-layer")?.firstChild) await renderConnectionManager(s);
   } catch (_) { el.textContent = "· trạng thái AI không xác định"; }
+}
+function closeConnectionManager(){
+  const layer = $("#ai-connection-layer"); if (layer) layer.innerHTML = "";
+}
+async function openConnectionManager(){
+  const layer = $("#ai-connection-layer"); if (!layer) return;
+  const s = await api("/api/ai/status").catch(() => null);
+  if (!s) return;
+  window._aiStatus = s;
+  await renderConnectionManager(s);
+}
+async function renderConnectionManager(s){
+  const layer = $("#ai-connection-layer"); if (!layer) return;
+  const state = s.state || (s.live_usable ? "VERIFIED" : "CONFIGURED_NOT_VERIFIED");
+  const label = CONN_STATE_LABELS[state] || state;
+  const st = s.settings || {};
+  const budget = s.budget || {};
+  const kv = (k,v) => `<div class="conn-kv"><small>${esc(k)}</small><b>${esc(String(v ?? "—"))}</b></div>`;
+  layer.innerHTML = `<div class="drawer-scrim" onclick="closeConnectionManager()"></div>
+    <aside class="conn-drawer" role="dialog" aria-modal="true" aria-label="Quản lý kết nối AI">
+      <header><h2>Kết nối AI</h2><button class="btn ghost icon-only" onclick="closeConnectionManager()" aria-label="Đóng">✕</button></header>
+      <div>
+        <div class="conn-grid">
+          ${kv("Nhà cung cấp", st.default_provider || "genzshop")}
+          ${kv("Model", st.model || "—")}
+          ${kv("Trạng thái", label)}
+          ${kv("API Key", s.key_hint || "Chưa lưu")}
+          ${kv("Xác minh gần nhất", s.last_verified_at || s.last_check || "Chưa có")}
+          ${kv("Ngân sách nội bộ", budget.daily_cost_budget ?? st.daily_cost_budget ?? "—")}
+          ${kv("Token đã dùng", budget.input_tokens || budget.output_tokens ? `${budget.input_tokens||0} in / ${budget.output_tokens||0} out` : "—")}
+          ${kv("Ảnh đã tạo", budget.image_count ?? 0)}
+          ${kv("Credit / quota", "Không có API công khai — không hiển thị số giả")}
+        </div>
+        <h3>Khả năng đã xác minh</h3>
+        ${CONN_CAPABILITIES.map(([name,status,tag]) => `<div class="conn-cap"><span>${esc(name)}<br><small>${esc(status)}</small></span><span class="tag ${tag}">${tag==="ok"?"VERIFIED":tag==="blocked"?"BLOCKED":"NOT VERIFIED"}</span></div>`).join("")}
+        <h3>Cập nhật kết nối</h3>
+        <label class="muted">API Key mới (để trống nếu giữ key hiện tại)</label>
+        <input id="conn-new-key" type="password" autocomplete="off" placeholder="sk-…" style="width:100%">
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button class="btn secondary" onclick="connectionSaveKey(false)">Lưu key</button>
+          <button class="btn" onclick="connectionVerify()">Kiểm tra kết nối</button>
+          <button class="btn ghost" onclick="connectionDisconnect()">Ngắt kết nối</button>
+        </div>
+        <div id="conn-msg" class="muted"></div>
+        <a href="https://genzshop.vn/vi/huong-dan/gemini" target="_blank" rel="noopener">Hướng dẫn nạp credit chính thức</a>
+        <details><summary class="muted">Thiết lập nâng cao</summary>
+          <div class="muted">Base URL, protocol và auth mode chỉ chỉnh trong Cài đặt. Không dùng mã kích hoạt Cursor làm API Key AFFtool.</div>
+          <button class="btn ghost" onclick="closeConnectionManager();go('settings')">Mở Cài đặt</button>
+        </details>
+      </div>
+    </aside>`;
+}
+async function connectionSaveKey(verify){
+  const key = $("#conn-new-key")?.value.trim() || "";
+  const msg = $("#conn-msg");
+  if (!key) { if (msg) msg.textContent = "Nhập API Key mới hoặc dùng key đã lưu."; return; }
+  if (!/^sk-[A-Za-z0-9_-]{8,}$/.test(key)) { if (msg) msg.textContent = "Định dạng key không hợp lệ; cấu hình cũ được giữ nguyên."; return; }
+  if (msg) msg.textContent = "Đang lưu key an toàn trong DPAPI…";
+  const r = await api("/api/ai/settings", {method:"POST", body:JSON.stringify({api_key:key})});
+  if (!r.ok) { if (msg) msg.textContent = `Lưu thất bại: ${r.error||"unknown"}. Cấu hình cũ vẫn được giữ.`; return; }
+  if ($("#conn-new-key")) $("#conn-new-key").value = "";
+  if (msg) msg.textContent = "Đã lưu key. Trạng thái chuyển sang CHƯA XÁC MINH cho đến khi kiểm tra kết nối.";
+  await refreshAiStatus();
+  if (verify) await connectionVerify();
+}
+async function connectionVerify(){
+  const msg = $("#conn-msg");
+  if (CHAT.inflight || BUSY_STATES.includes(CHAT.state)) { if (msg) msg.textContent = "Không đổi/xác minh key khi đang tạo."; return; }
+  if (msg) msg.textContent = "Đang gửi 1 request xác minh thật (có thể tính phí)…";
+  const r = await api("/api/ai/activate", {method:"POST", body:JSON.stringify({})});
+  if (msg) msg.textContent = r.ok ? `VERIFIED · ${r.verified_model||r.model||""}` : `Xác minh thất bại [${r.state||r.error_class||""}]: ${r.error||""}`;
+  await refreshAiStatus();
+}
+async function connectionDisconnect(){
+  if (!confirm("Ngắt kết nối AI? API key sẽ bị xóa khỏi máy, lịch sử và dữ liệu khác được giữ nguyên.")) return;
+  if (CHAT.inflight || BUSY_STATES.includes(CHAT.state)) return;
+  await api("/api/ai/disconnect", {method:"POST"});
+  await refreshAiStatus();
 }
 async function restoreChatState(){
   if (CHAT.inflight) {
     // A route re-render creates new buttons. Restore the visible lock too.
-    for (const id of ["#chat-send", "#mode-chat", "#mode-deep", "#ai-scope-confirm"]) {
+    for (const id of ["#chat-send", "#mode-chat", "#mode-deep", "#mode-image", "#ai-scope-confirm"]) {
       const b = $(id); if (b) b.disabled = true;
     }
     const stop = $("#chat-stop"); if (stop) stop.disabled = ["CANCELLING","RECONCILING"].includes(CHAT.state);
@@ -2499,6 +2710,11 @@ function applySkill(k){
   input.focus();
 }
 function toggleAiExpand(){ $("#ai-workspace")?.classList.toggle("expanded"); }
+function toggleChatTools(){
+  const pop = $("#chat-tools"); if (!pop) return;
+  pop.classList.toggle("hidden");
+  $("#chat-tools-toggle")?.setAttribute("aria-expanded", pop.classList.contains("hidden") ? "false" : "true");
+}
 function toggleResultPanel(){
   const ws = $("#ai-workspace"); if (!ws) return;
   ws.classList.toggle("result-hidden");
@@ -2610,13 +2826,14 @@ function openCompanion(){
     el.id = "ai-companion"; el.className = "companion";
     el.setAttribute("aria-label", "AFFtool AI Companion");
     el.innerHTML = `<header><b>AFFtool AI</b><span class="muted" id="comp-status">Sẵn sàng</span>
+      <span class="push"></span>
       <button type="button" class="btn ghost icon-only" id="comp-close" title="Đóng trợ lý" aria-label="Đóng trợ lý" onclick="closeCompanion()">×</button></header>
       <div class="muted" id="comp-context"></div>
-      <div id="comp-msgs" style="flex:1;overflow:auto"></div>
+      <div class="comp-body" id="comp-msgs"></div>
       <div class="comp-footer"><textarea id="comp-input" rows="3" style="width:100%"
-        placeholder="Hỏi theo ngữ cảnh đang mở…"></textarea>
+        placeholder="Hỏi theo ngữ cảnh đang mở…" aria-label="Nhập yêu cầu cho trợ lý"></textarea>
         <div class="muted" id="comp-working" style="font-size:12px"></div>
-        <div class="actions"><button class="btn primary" id="comp-send" onclick="sendChat('#comp-input')">Gửi</button>
+        <div class="comp-actions"><button class="btn primary" id="comp-send" onclick="sendChat('#comp-input')">Gửi</button>
           <button class="btn ghost" id="comp-stop" onclick="stopChat()" disabled>Dừng</button>
           <button class="btn ghost" onclick="elevateCompanion()">Mở toàn màn hình</button></div>
       </div>`;
@@ -2751,9 +2968,10 @@ async function runWorkflow(confirmed = false){
   const goal = (input?.value || "").trim() || window._pendingWorkflowGoal || "";
   if (!goal) { box.textContent = "Nhập mục tiêu nghiên cứu."; return; }
   window._pendingWorkflowGoal = goal;
+  const scope = ($("#research-scope") && $("#research-scope").value) || "stored";
   box.innerHTML = `<p class="muted">Đang chạy template local…</p>`;
   const r = await api("/api/research/workflow", {method:"POST", timeoutMs:120000,
-    body: JSON.stringify({goal, scope_confirmed: Boolean(confirmed)})}).
+    body: JSON.stringify({goal, scope: scope === "stored" ? undefined : scope, scope_confirmed: Boolean(confirmed)})}).
     catch(e => e.body || {ok:false, error: e.message || "Không chạy được workflow"});
   if (r.error_class === "SCOPE_SUGGESTION") {
     box.innerHTML = `<div class="surface"><b>${esc(r.template || "Phạm vi đề xuất")}</b>
@@ -2809,6 +3027,137 @@ async function toggleWatch(id, active){
 }
 window.toggleWatch = toggleWatch;
 
+// ---- product catalog: client-side search/filter/sort, bulk actions, detail tabs ----
+function catalogFiltered(){
+  const list = window._catalogList || [];
+  const q = ($("#cat-q")?.value || "").toLowerCase();
+  const plat = $("#cat-plat")?.value || "";
+  const sort = $("#cat-sort")?.value || "score";
+  const onlyWatch = Boolean($("#cat-watch")?.checked);
+  const watched = window._catalogWatched instanceof Set ? window._catalogWatched : new Set(window._catalogWatched || []);
+  let rows = list.filter(p => (!q || JSON.stringify(p).toLowerCase().includes(q))
+    && (!plat || p.platform === plat)
+    && (!onlyWatch || watched.has(p.id)));
+  rows = [...rows].sort((a, b) => sort === "price" ? (a.price ?? Infinity) - (b.price ?? Infinity)
+    : sort === "name" ? String(a.name).localeCompare(String(b.name), "vi")
+    : (b.opportunity_score ?? -1) - (a.opportunity_score ?? -1));
+  return rows;
+}
+function renderCatalog(watched){
+  if (watched) window._catalogWatched = watched;
+  const w = window._catalogWatched instanceof Set ? window._catalogWatched : new Set(window._catalogWatched || []);
+  const rows = catalogFiltered();
+  const body = $("#cat-body"); if (!body) return;
+  body.innerHTML = rows.map(p => `<tr>
+    <td><input type="checkbox" class="cmp-pick" value="${p.id}" aria-label="Chọn ${esc(p.name)}"></td>
+    <td><b>${esc(p.name)}</b><div class="muted">${esc(p.source || "local")} · ${esc((p.collected_at || "").slice(0,10))}</div></td>
+    <td>${esc(p.platform || "—")}</td>
+    <td>${p.price != null ? vnd(p.price) : "—"}</td>
+    <td>${p.commission_rate != null ? esc(p.commission_rate) + "%" : "—"}</td>
+    <td>${p.opportunity_score == null ? `<span class="muted">–</span>` : `${esc(p.opportunity_score)} <span class="muted">conf ${esc(p.confidence ?? "–")}</span>`}</td>
+    <td>${w.has(p.id) ? pill("high", "đang theo dõi") : `<span class="muted">–</span>`}</td>
+    <td><button class="btn secondary" onclick="openProductDetail(${p.id})">Xem</button>
+      <button class="btn ghost" onclick="toggleWatch(${p.id}, ${w.has(p.id)})">${w.has(p.id) ? "Bỏ" : "Theo dõi"}</button>
+      <button class="btn ghost" onclick="askAi(${p.id})">Phân tích</button></td>
+  </tr>`).join("") || `<tr><td colspan="8"><div class="empty-state">Chưa có sản phẩm phù hợp. Capture hoặc import để bắt đầu.</div></td></tr>`;
+  const count = $("#cat-count"); if (count) count.textContent = `${rows.length} / ${(window._catalogList || []).length} sản phẩm`;
+}
+window.renderCatalog = renderCatalog;
+async function bulkWatch(add){
+  const ids = Array.from(document.querySelectorAll(".cmp-pick:checked")).map(x => Number(x.value));
+  if (!ids.length) return alert("Chọn ít nhất 1 sản phẩm.");
+  const w = new Set(window._catalogWatched || []);
+  for (const id of ids) {
+    if (add && !w.has(id)) {
+      const r = await api("/api/watchlist", {method:"POST", body: JSON.stringify({product_id:id})}).catch(() => null);
+      if (r && r.ok) w.add(id);
+    } else if (!add && w.has(id)) {
+      const r = await api(`/api/watchlist/${id}`, {method:"DELETE"}).catch(() => null);
+      if (r && r.ok) w.delete(id);
+    }
+  }
+  renderCatalog(w);
+}
+window.bulkWatch = bulkWatch;
+let _detailTab = "sources";
+async function openProductDetail(id){
+  const box = $("#product-detail"); if (!box) return;
+  const p = (window._catalogList || []).find(x => x.id === id) || await api(`/api/products/${id}`);
+  window._detailProduct = p;
+  const tabs = [["sources","Nguồn"],["customers","Khách hàng"],["reviews","Review"],["competition","Cạnh tranh"],
+                ["finance","Tài chính"],["content","Nội dung"],["performance","Hiệu suất"]];
+  box.innerHTML = `<div class="section-head"><h2>${esc(p.name)}</h2>
+      <span class="muted">#${p.id} · ${esc(p.platform || "—")}</span>
+      <button class="btn ghost" style="margin-left:auto" onclick="closeProductDetail()">Đóng</button></div>
+    <div class="tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      ${tabs.map(([k,l]) => `<button class="btn ${_detailTab === k ? "active" : "subtle"}" onclick="setDetailTab('${k}',${id})">${l}</button>`).join("")}
+    </div>
+    <div id="detail-body"><p class="muted">Đang tải…</p></div>`;
+  await loadDetailTab(_detailTab, id, p);
+}
+window.openProductDetail = openProductDetail;
+function closeProductDetail(){
+  const box = $("#product-detail");
+  if (box) box.innerHTML = `<div class="empty-state">Chọn một sản phẩm để mở hồ sơ chi tiết.</div>`;
+}
+window.closeProductDetail = closeProductDetail;
+async function setDetailTab(tab, id){ _detailTab = tab; await openProductDetail(id); }
+window.setDetailTab = setDetailTab;
+async function loadDetailTab(tab, id, p){
+  const box = $("#detail-body"); if (!box) return;
+  const row = (k, v) => `<div class="item"><span class="muted" style="min-width:150px">${k}</span><b class="grow">${v}</b></div>`;
+  try {
+    if (tab === "sources") {
+      box.innerHTML = row("Nguồn dữ liệu", esc(p.source || "local")) + row("Trạng thái dữ liệu", esc(p.data_status || "–"))
+        + row("Thu thập lúc", esc((p.collected_at || "–").slice(0,16))) + row("URL sản phẩm", esc(p.product_url || "–"))
+        + row("Quyền", esc(p.permission_status || "unknown")) + row("Nền tảng", esc(p.platform || "–"))
+        + `<p class="muted">Chỉ hiển thị dữ liệu đã thu thập. Thiếu nguồn được ghi rõ, không suy diễn.</p>`;
+    } else if (tab === "customers" || tab === "reviews") {
+      const reviews = await api(`/api/products/${id}/reviews`).catch(() => []);
+      const list = Array.isArray(reviews) ? reviews : [];
+      const pos = list.filter(r => (r.rating || 0) >= 4).length, neg = list.filter(r => (r.rating || 0) <= 2).length;
+      box.innerHTML = `<div class="grid" style="margin-bottom:12px"><div class="card"><h3>TỔNG REVIEW</h3><div class="big">${list.length}</div></div>
+        <div class="card"><h3>TÍCH CỰC (≥4★)</h3><div class="big">${pos}</div></div>
+        <div class="card"><h3>TIÊU CỰC (≤2★)</h3><div class="big">${neg}</div></div></div>`
+        + (list.map(r => `<div class="item"><span class="grow">${esc((r.review_text || "").slice(0,180))}<br>
+          <small class="muted">${esc(r.source_url || "–")} · ${esc((r.collected_at || "").slice(0,10))} · ${esc(r.data_status || "")}</small></span>
+          <span class="pill">${r.rating ?? "–"}★</span></div>`).join("") || `<div class="empty-state">Chưa có review cho sản phẩm này.</div>`);
+    } else if (tab === "competition") {
+      const trend = await api(`/api/products/${id}/trend`).catch(() => null);
+      box.innerHTML = `<p class="muted">Dữ liệu cạnh tranh lấy từ snapshot giá/doanh số đã lưu – không có nguồn thị trường tự động.</p>`
+        + (trend && (trend.points || trend.history || []).length
+          ? `<table><thead><tr><th>Thời điểm</th><th>Giá</th><th>Doanh số</th></tr></thead><tbody>
+             ${(trend.points || trend.history || []).slice(0, 12).map(x => `<tr><td>${esc((x.recorded_at || "").slice(0,10))}</td><td>${vnd(x.price)}</td><td>${esc(x.sales_volume ?? "–")}</td></tr>`).join("")}
+             </tbody></table>` : `<div class="empty-state">Chưa có snapshot lịch sử. Bấm “Lưu snapshot” trong Hunter.</div>`);
+    } else if (tab === "finance") {
+      const f = await api(`/api/products/${id}/profit`).catch(() => null);
+      if (!f || f.error) { box.innerHTML = `<div class="empty-state">Không tải được tài chính.</div>`; return; }
+      const c = f.commission || {}, k = f.costs || {};
+      box.innerHTML = `<table><tbody>
+        <tr><th>Hoa hồng xác nhận</th><td>${vnd(c.confirmed)}</td></tr>
+        <tr><th>Hoa hồng chờ</th><td>${vnd(c.forecast_total)}</td></tr>
+        <tr><th>Chưa đối soát (${c.missing_id_rows ?? 0})</th><td>${vnd(c.unreconciled_amount)}</td></tr>
+        <tr><th>Tổng chi phí</th><td>${vnd(k.total)}</td></tr>
+        <tr><th><b>Lợi nhuận trước thuế</b></th><td><b>${vnd(f.profit_before_tax)}</b></td></tr></tbody></table>
+        <p class="muted">Chỉ số đến từ ledger đã đối soát và chi phí đã ghi.</p>`;
+    } else if (tab === "content") {
+      const drafts = await api("/api/content-drafts").catch(() => []);
+      const mine = (Array.isArray(drafts) ? drafts : []).filter(d => String(d.product_id) === String(id));
+      box.innerHTML = `<div class="actions"><button class="btn primary" onclick="startContentForProduct(${id})">Tạo bản nháp từ sản phẩm</button></div>`
+        + (mine.map(d => `<div class="item"><b class="grow">${esc(d.title || d.angle || "Bản nháp")}</b>
+            <span class="muted">${esc((d.created_at || "").slice(0,10))}</span></div>`).join("") || `<div class="empty-state">Chưa có bản nháp cho sản phẩm này.</div>`);
+    } else if (tab === "performance") {
+      const analyses = await api(`/api/products/${id}/analyses`).catch(() => []);
+      box.innerHTML = (Array.isArray(analyses) && analyses.length
+        ? analyses.map(a => `<div class="item"><b class="grow">${esc(a.kind)}</b><span class="muted">${esc(a.data_status)} · ${esc((a.created_at || "").slice(0,16))}</span></div>`).join("")
+        : `<div class="empty-state">Chưa có phân tích hiệu suất. Mở Hiệu suất để nhập snapshot video.</div>`);
+    }
+  } catch (e) {
+    box.innerHTML = `<div class="empty-state">Không tải được tab này: ${esc(e.message || e)}</div>`;
+  }
+}
+
+
 function openCompareSelection(){
   const ids = Array.from(document.querySelectorAll(".cmp-pick:checked")).map(x => Number(x.value));
   if (ids.length < 2) { alert("Chọn ít nhất 2 sản phẩm để so sánh."); return; }
@@ -2821,6 +3170,15 @@ window.focusProduct = function(id){
   window._chatContextHints = ["product"];
   go("products", true);
 };
+function startOverviewGoal(){
+  const goal = ($("#ov-goal")?.value || "").trim();
+  window._pendingWorkflowGoal = goal;
+  go("research", true).then(() => {
+    const input = $("#research-input");
+    if (input && goal) input.value = goal;
+  });
+}
+window.startOverviewGoal = startOverviewGoal;
 
 window.addEventListener("hashchange", () => go(location.hash.slice(1) || "overview", true));
 
@@ -2837,22 +3195,38 @@ async function refreshAiIndicator(){
   } catch (e) { /* indicator must never break the app */ }
 }
 
+// Minimal inline SVG icon set (no external assets and no emoji as primary icons).
+const ICONS = {
+  overview: '<rect x="3" y="3" width="6" height="6" rx="1.4"/><rect x="11" y="3" width="6" height="6" rx="1.4"/><rect x="3" y="11" width="6" height="6" rx="1.4"/><rect x="11" y="11" width="6" height="6" rx="1.4"/>',
+  research: '<circle cx="8.6" cy="8.6" r="4.6"/><path d="M12.4 12.4L17 17"/>',
+  catalog: '<path d="M3 6.5l7-3.5 7 3.5-7 3.5-7-3.5z"/><path d="M3 10.5l7 3.5 7-3.5"/><path d="M3 14l7 3.5 7-3.5"/>',
+  content: '<path d="M13.8 3.6l2.6 2.6L7 15.6l-3.4.8.8-3.4L13.8 3.6z"/><path d="M3 18h14"/>',
+  performance: '<path d="M3 16.5V9"/><path d="M8 16.5V5"/><path d="M13 16.5v-5"/><path d="M17 16.5V7.5"/>',
+  ai: '<path d="M10 2.5l1.7 4.6 4.8 1.6-4.8 1.7L10 15l-1.7-4.6L3.5 8.7l4.8-1.6L10 2.5z"/><circle cx="15.4" cy="14.6" r="1.5"/>',
+  tasks: '<rect x="3" y="3.5" width="14" height="13" rx="2"/><path d="M6.5 10l2.2 2.2 4.8-5"/>',
+  settings: '<circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/>',
+  search: '<circle cx="8.6" cy="8.6" r="4.6"/><path d="M12.4 12.4L17 17"/>',
+};
+function icon(name){
+  const path = ICONS[name] || ICONS.overview;
+  return `<svg class="ic" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
+}
 window.addEventListener("DOMContentLoaded", () => {
   const nav = $("#nav");
   const groups = [
-    ["Không gian nghiệp vụ", {overview:"◫ Tổng quan", research:"⌕ Nghiên cứu", catalog:"▦ Sản phẩm",
-      content:"✎ Nội dung", performance:"▥ Hiệu suất"}],
-    ["Tiện ích toàn cục", {ai:"✧ AFFtool AI", tasks:"☑ Tác vụ", settings:"⚙ Cài đặt"}],
+    ["Không gian làm việc", {overview:"Tổng quan", research:"Nghiên cứu", catalog:"Sản phẩm",
+      content:"Nội dung", performance:"Hiệu suất"}],
+    ["Tiện ích", {ai:"AFFtool AI", tasks:"Tác vụ", settings:"Cài đặt"}],
   ];
   const allNames = Object.assign({}, ...groups.map(g => g[1]));
   nav.innerHTML = groups.map(([label, items]) =>
     `<div class="nav-group">${label}</div>` + Object.entries(items).map(([k, v]) =>
-    `<button data-v="${k}" title="${esc(v.replace(/^\S+\s*/, ""))}" onclick="go('${k}')">${v}</button>`).join("")
+    `<button data-v="${k}" title="${esc(v)}" onclick="go('${k}')" aria-label="${esc(v)}">${icon(k)}<span class="label">${v}</span></button>`).join("")
   ).join("");
   window.navLabels = allNames;
   const util = document.createElement("div");
   util.className = "nav-utility";
-  util.innerHTML = `<button data-v="search" title="Tìm kiếm toàn cục" onclick="openGlobalSearch()">⌕ <span class="label">Tìm kiếm</span></button>`;
+  util.innerHTML = `<button data-v="search" title="Tìm kiếm toàn cục" onclick="openGlobalSearch()" aria-label="Tìm kiếm toàn cục">${icon("search")}<span class="label">Tìm kiếm</span></button>`;
   nav.appendChild(util);
   $("#global-search")?.addEventListener("input", (e) => {
     if (e.target.value.trim().length >= 2) openGlobalSearch(e.target.value);

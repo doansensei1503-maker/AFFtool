@@ -38,6 +38,10 @@ test('direct AI launch returns to overview; no unsolicited financial context', a
   await expect(page.locator('#ai-back')).toBeVisible();
   await expect(page.locator('.chat-ctx[value="finance"]')).toHaveCount(0);
   await expect(page.locator('#chat-context-picker')).toBeHidden();
+  // Prototype AI layout: conversation sidebar, centered greeting, mode switch.
+  await expect(page.locator('.ai-side')).toBeVisible();
+  await expect(page.locator('.ai-empty h2')).toContainText('Hôm nay bạn muốn làm gì');
+  await expect(page.locator('#mode-chat')).toHaveClass(/active/);
   await page.click('#ai-back');
   await expect(page).toHaveURL(/#overview$/);
   await expect(page.locator('.sidebar')).toBeVisible();

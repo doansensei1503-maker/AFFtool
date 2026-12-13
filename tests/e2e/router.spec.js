@@ -68,5 +68,22 @@ test.describe("Gate A — router recovery", () => {
     await expect(page.locator("#view")).toContainText("VIỆC HÔM NAY");
     expect(await page.evaluate(() => window.routeState().state)).toBe("READY");
   });
+
+  test("design 2.0 tokens: light and dark palettes are defined", async ({ browser, baseURL }) => {
+    const page = await browser.newPage();
+    await page.goto(baseURL);
+    const read = () => page.evaluate(() => {
+      const s = getComputedStyle(document.documentElement);
+      return ["--bg", "--paper", "--ink", "--muted-ink", "--line", "--accent", "--soft"]
+        .map(k => s.getPropertyValue(k).trim());
+    });
+    const light = await read();
+    expect(light).toEqual(["#f7f8fa", "#ffffff", "#18232c", "#65717e", "#e4e8ec", "#086d63", "#e8f5f1"]);
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    const dark = await read();
+    expect(dark[0]).toBe("#121719");
+    expect(dark[5]).toBe("#65d4bd");
+    await page.close();
+  });
 });
 
