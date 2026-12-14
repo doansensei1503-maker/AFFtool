@@ -15,7 +15,7 @@ const TIMEOUTS = Object.freeze({ probe: 1500, read: 8000, write: 15000, ai: 3000
 const MIN_BACKEND_MAJOR = 1;
 const AUTH_PATHS = new Set([
   "/api/extension/capture", "/api/extension/outbox/replay", "/api/ai/chat",
-  "/api/ai/saved-results", "/api/ai/conversations", "/api/affiliate-links",
+  "/api/ai/saved-results", "/api/ai/conversations", "/api/affiliate-links", "/api/affiliate-links/generate",
 ]);
 
 // --- allowlists (fail closed) ---
@@ -23,6 +23,7 @@ const READ_PATTERNS = [
   /^\/api\/health$/,
   /^\/api\/products(\/\d+)?$/,
   /^\/api\/affiliate-links$/,
+  /^\/api\/affiliate-links\/generate$/,
   /^\/api\/extension\/pairing-status$/,
   /^\/api\/ai\/conversations$/,
   /^\/api\/ai\/conversations\/\d+\/messages$/,
@@ -30,11 +31,16 @@ const READ_PATTERNS = [
   /^\/api\/ai\/tasks\/active$/,
   /^\/api\/ai\/saved-results$/,
   /^\/api\/ai\/status$/,
+  /^\/api\/ai\/models$/,
+  /^\/api\/ai\/model-selection$/,
+  /^\/api\/ai\/capabilities$/,
+  /^\/api\/ai\/connections\/providers\/capabilities$/,
 ];
 const WRITE_PATTERNS = [
   /^\/api\/extension\/capture$/,
   /^\/api\/extension\/pair$/,
   /^\/api\/affiliate-links$/,
+  /^\/api\/affiliate-links\/generate$/,
   /^\/api\/products\/\d+\/(consumer|content)$/,
   /^\/api\/products\/\d+\/content-drafts$/,
   /^\/api\/ai\/chat$/,
@@ -85,6 +91,15 @@ function patternAllowed(pathname, method) {
   return table.some((re) => re.test(pathname));
 }
 
+// Strict host + product-path validation for the one-click Shopee link engine.
+function detectShopeeProduct(value) {
+  try {
+    const u = new URL(String(value || ""));
+    const host = u.hostname.toLowerCase().replace(/\.$/, "");
+    if (!(host === "shopee.vn" || host.endsWith(".shopee.vn"))) return false;
+    return /-i\.\d+\.\d+/.test(u.pathname);
+  } catch { return false; }
+}
 // Minimal schema validation: never forward unknown fields to the desktop app.
 function validateBody(pathname, body) {
   if (body == null) return null;
@@ -102,6 +117,16 @@ function validateBody(pathname, body) {
   if (pathname === "/api/affiliate-links") {
     if (!allowHttpUrl(body.url)) return "invalid affiliate URL";
     if (body.product_id != null && !/^\d+$/.test(String(body.product_id))) return "invalid product_id";
+  }
+  if (pathname === "/api/affiliate-links/generate") {
+    const p = body.product || {};
+    if (!p || typeof p !== "object" || Array.isArray(p)) return "invalid product object";
+    if (String(p.platform || "shopee") !== "shopee") return "unsupported platform";
+    if (!detectShopeeProduct(p.product_url || p.canonical_url || "")) return "invalid product URL for link generation";
+    if (p.id != null && !/^\d+$/.test(String(p.id))) return "invalid product_id";
+    if (p.canonical_identity != null && (typeof p.canonical_identity !== "string" || p.canonical_identity.length > 160)) return "invalid canonical identity";
+    if (body.sub_id != null && typeof body.sub_id !== "string") return "invalid sub_id";
+    if (body.channel != null && typeof body.channel !== "string") return "invalid channel";
   }
   if (pathname === "/api/extension/pair" && !/^\d{6}$/.test(String(body.pairing_code || ""))) return "invalid pairing code";
   if (pathname === "/api/ai/chat") {
@@ -153,7 +178,7 @@ async function probe(base, path = "/api/health") {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUTS.probe);
   try {
-    const res = await fetch(url.toString(), { signal: controller.signal, redirect: "manual" });
+    const res = await fetch(url.toString(), { signal: controller.signal, redirect: "error" });
     if (res.status >= 300 && res.status < 400) return { state: "blocked", status: res.status };
     const ct = res.headers.get("content-type") || "";
     const data = ct.includes("json") ? await res.json() : await res.text();
@@ -195,7 +220,7 @@ async function connectionStatus() {
   if (!token) return { ...found, state: "online_unpaired", token: false, paired: false, ai_ready: false };
   const url = apiUrl(found.apiBase, "/api/products");
   try {
-    const res = await fetch(url.toString(), { headers: { "X-Extension-Token": token }, redirect: "manual" });
+    const res = await fetch(url.toString(), { headers: { "X-Extension-Token": token }, redirect: "error" });
     if (res.status === 401) return { ...found, state: "token_rejected", token: true, paired: false, ai_ready: false };
   } catch { /* health already answered; product probe is advisory */ }
   const ai = await callApi("/api/ai/status", { method: "GET", auth: false }).catch(() => null);
@@ -236,7 +261,7 @@ async function callApi(path, { method = "GET", body = null, auth, headers: extra
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutFor(url.pathname, method));
   try {
-    const res = await fetch(url.toString(), { method, headers, signal: controller.signal, redirect: "manual",
+    const res = await fetch(url.toString(), { method, headers, signal: controller.signal, redirect: "error",
       body: body ? JSON.stringify(body) : undefined });
     if (res.status >= 300 && res.status < 400) {
       return { ok: false, status: res.status, data: { error: "blocked: redirect refused" } };
@@ -329,6 +354,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "STATUS":
       sendResponse(await connectionStatus());
       break;
+    case "LINK_STATUS": {
+      const { afftoolLinkJobs = {} } = await chrome.storage.local.get(["afftoolLinkJobs"]);
+      sendResponse({ ok: true, job: afftoolLinkJobs[String(msg.id || "")] || null });
+      break;
+    }
+    case "LINK_START": {
+      const id = String(msg.id || "").slice(0, 120);
+      const product = msg.product || {};
+      if (!id || !product.name) { sendResponse({ ok: false, error: "invalid_link_job" }); break; }
+      const { afftoolLinkJobs = {} } = await chrome.storage.local.get(["afftoolLinkJobs"]);
+      const save = async patch => {
+        afftoolLinkJobs[id] = { ...(afftoolLinkJobs[id] || {}), ...patch, id, updated_at: Date.now() };
+        await chrome.storage.local.set({ afftoolLinkJobs });
+      };
+      await save({ status: "queued", message: "Đang xử lý link…", url: "" });
+      sendResponse({ ok: true, id });
+      // Service-worker task: survives popup close. No AI request, no fabricated link.
+      (async () => {
+        try {
+          await save({ status: "running" });
+          const list = await callApi("/api/affiliate-links");
+          const origin = String(product.product_url || product.canonical_url || "");
+          const same = Array.isArray(list.data) ? list.data.find(l =>
+            String(l.source_url || l.origin_url || "").replace(/[?#].*$/, "") === origin.replace(/[?#].*$/, "")) : null;
+          if (same && same.url) { await save({ status: "completed", url: same.url, message: "Đã dùng link có sẵn." }); return; }
+          const create = await callApi("/api/affiliate-links/generate", { method: "POST", body: { product, channel: "popup" } });
+          const d = create.data && create.data.data ? create.data.data : create.data;
+          const url = d && String(d.shortLink || d.short_link || d.url || d.affiliate_url || "");
+          if (create.ok && /^https?:\/\//i.test(url || "")) {
+            await save({ status: "completed", url, message: "Đã tạo link qua API chính thức." });
+          } else {
+            await save({ status: "needs_review", url: "",
+              message: "Chưa có link hợp lệ. Hãy lấy link từ công cụ chính thức và dán vào AFFtool." });
+          }
+        } catch (e) {
+          await save({ status: "error", url: "", message: String(e && e.message || "link job failed") });
+        }
+      })();
+      break;
+    }
     case "OUTBOX_LIST": {
       const s = await chrome.storage.local.get(["afftoolOutbox"]);
       sendResponse({ ok: true, rows: Array.isArray(s.afftoolOutbox) ? s.afftoolOutbox : [] });
@@ -383,8 +448,108 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true; // async response
 });
 
+// ---- Chrome Context Menu (Phase B1): three actions maximum, explicit user click only ----
+const MENU = Object.freeze({ LINK: "afftool-link", SAVE: "afftool-save", ANALYZE: "afftool-analyze" });
+function installContextMenus() {
+  if (!chrome.contextMenus || !chrome.contextMenus.create) return;
+  try {
+    chrome.contextMenus.removeAll(() => {
+      const common = { contexts: ["link"], documentUrlPatterns: [
+        "http://shopee.vn/*", "https://shopee.vn/*", "http://*.shopee.vn/*", "https://*.shopee.vn/*"] };
+      chrome.contextMenus.create({ ...common, id: MENU.LINK, title: "AFFtool: Tạo & sao chép link Affiliate" });
+      chrome.contextMenus.create({ ...common, id: MENU.SAVE, title: "AFFtool: Lưu sản phẩm" });
+      chrome.contextMenus.create({ ...common, id: MENU.ANALYZE, title: "AFFtool: Mở phân tích trong Side Panel" });
+    });
+  } catch { /* context menus are optional where the API is unavailable */ }
+}
+installContextMenus();
+chrome.runtime.onInstalled?.addListener?.(installContextMenus);
+
+async function menuCapture(tab, linkUrl) {
+  const helpers = globalThis.__afftoolLinkHelpers || {};
+  if (!helpers.extractTabProduct) return { ok: false, message: "Pipeline trích xuất chưa sẵn sàng." };
+  const r = await helpers.extractTabProduct(tab);
+  if (!r.ok) return r;
+  // A right-click on a product LINK binds that exact product, never another
+  // product visible on the same page.
+  if (detectShopeeProduct(linkUrl)) {
+    const m = linkUrl.match(/-i\.(\d+)\.(\d+)/);
+    r.url = linkUrl;
+    r.product.product_url = linkUrl;
+    r.product.canonical_url = linkUrl;
+    r.product.product_id = `${m[1]}.${m[2]}`;
+    r.product.shop_id = m[1];
+    if (helpers.buildSnapshotSignature) {
+      const raw = { canonical: linkUrl, sku: r.product.product_id, title: r.title || "" };
+      r.product.snapshot_signature = helpers.buildSnapshotSignature(tab, raw);
+      r.signatureRaw = raw;
+    }
+  }
+  return r;
+}
+
+async function menuLink(tab, linkUrl) {
+  const capture = await menuCapture(tab, linkUrl);
+  if (!capture || !capture.ok) return { ok: false, message: (capture && capture.message) || "Không đọc được sản phẩm." };
+  const productUrl = capture.url || capture.product.product_url || "";
+  if (!detectShopeeProduct(productUrl)) return { ok: false, message: "Menu này chỉ hỗ trợ link sản phẩm Shopee Việt Nam." };
+  const list = await callApi("/api/affiliate-links");
+  if (!list.ok) return { ok: false, message: "Chưa đọc được thư viện link." };
+  const identity = `shopee|${capture.product.shop_id}|${capture.product.product_id}`;
+  const existing = (Array.isArray(list.data) ? list.data : []).find((l) => l && l.url &&
+    (l.source_url === productUrl || l.canonical_identity === identity) && !l.disabled);
+  if (existing) {
+    let copied = false;
+    try { await navigator.clipboard.writeText(existing.url); copied = true; } catch {}
+    return { ok: true, status: "reused", url: existing.url,
+      message: copied ? "Đã sao chép link có sẵn." : "Đã tìm thấy link có sẵn." };
+  }
+  const idem = "link-menu-" + capture.product.product_id + "-" +
+    String(capture.product.snapshot_signature || "");
+  const created = await callApi("/api/affiliate-links/generate", { method: "POST", body: {
+    product: capture.product, channel: "context_menu", sub_id: "ctxmenu-" + capture.product.product_id },
+    headers: { "Idempotency-Key": idem } });
+  const d = created.data || {};
+  const url = String(d.shortLink || d.short_link || d.url || d.affiliate_url || "");
+  if (created.ok && url) {
+    let copied = false;
+    try { await navigator.clipboard.writeText(url); copied = true; } catch {}
+    return { ok: true, status: "generated", url, message: copied ? "Đã tạo và sao chép link chính thức." : "Đã tạo link chính thức." };
+  }
+  return { ok: false, status: "needs_official_tool",
+    message: "Chưa có quyền API. Mở công cụ lấy link chính thức trong Side Panel." };
+}
+
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (!tab || !tab.id || ![MENU.LINK, MENU.SAVE, MENU.ANALYZE].includes(info.menuItemId)) return;
+    const linkUrl = info.linkUrl || "";
+    if (info.menuItemId === MENU.ANALYZE) {
+      try { await chrome.sidePanel.open({ tabId: tab.id }); } catch {}
+      return;
+    }
+    const notify = (message) => {
+      try { chrome.notifications?.create?.("afftool", { type: "basic", iconUrl: "", title: "AFFtool", message }); } catch {}
+    };
+    if (info.menuItemId === MENU.LINK) { notify((await menuLink(tab, linkUrl)).message); return; }
+    const capture = await menuCapture(tab, linkUrl);
+    if (!capture || !capture.ok) { notify("Không đọc được sản phẩm."); return; }
+    const idem = "menu-" + makeRequestId() + "-" + String(capture.product.product_id || "");
+    await outboxAdd({ idempotency_key: idem, product: capture.product });
+    const res = await callApi("/api/extension/capture", { method: "POST", auth: true,
+      body: { ...capture.product, idempotency_key: idem }, headers: { "Idempotency-Key": idem } });
+    await outboxMark(idem, { status: res.ok ? "synced" : "needs_review", result: res.data });
+    notify(res.ok ? "Đã lưu sản phẩm." : "Chưa đồng bộ – xem Outbox.");
+  });
+}
+
+function makeRequestId() {
+  return "req-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e9).toString(36);
+}
 // Exports for Node VM tests (harmless in a service worker).
 if (typeof globalThis !== "undefined") {
   globalThis.__afftoolBackground = { normalizeBase, allowHttpUrl, validateBody, timeoutFor,
-    resolveApiBase, connectionStatus, callApi, TIMEOUTS, outboxAdd, outboxMark, outboxReplay };
+    resolveApiBase, connectionStatus, callApi, TIMEOUTS, outboxAdd, outboxMark, outboxReplay, MENU, menuLink };
+  globalThis.__afftoolLinkHelpers = globalThis.__afftoolLinkHelpers || {};
+
 }

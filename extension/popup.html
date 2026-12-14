@@ -1,62 +1,120 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="vi">
 <head>
 <meta charset="utf-8">
-<title>Affiliate Companion</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AFFtool Companion — Trợ lý nhanh</title>
 <style>
-  body { width: 340px; margin: 0; font: 13px "Segoe UI", system-ui, sans-serif; background: #0f1420; color: #e8ecf5; }
-  header { padding: 10px 12px; background: #171e2e; border-bottom: 1px solid #26304a; font-weight: 600; }
-  header span { color: #2563eb; }
-  main { padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-  section { border: 1px solid #26304a; border-radius: 8px; padding: 10px; background: #171e2e; }
-  h3 { margin: 0 0 8px; font-size: 12px; color: #94a0b8; }
-  button { background: #2563eb; color: #141414; border: none; border-radius: 6px; padding: 6px 10px;
-           font-weight: 600; cursor: pointer; font-size: 12px; }
-  button.ghost { background: transparent; color: #e8ecf5; border: 1px solid #26304a; }
-  input, textarea { width: 100%; box-sizing: border-box; background: #0f1420; color: #e8ecf5;
-                    border: 1px solid #26304a; border-radius: 6px; padding: 6px 8px; font-size: 12px; margin-top: 4px; }
-  label { display: block; font-size: 11px; color: #94a0b8; margin-top: 6px; }
-  .muted { color: #94a0b8; font-size: 11px; }
-  .item { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid #26304a; }
-  pre { white-space: pre-wrap; font-size: 11px; margin: 6px 0 0; }
-  .chat-line { border-bottom: 1px solid #26304a; padding: 4px 0; font-size: 11px; }
-  .chat-line.error { color: #ff9b9b; }
+  :root { --blue:#2563EB; --blue-dark:#1D4ED8; --paper:#FFFFFF; --surface:#F8FAFC;
+          --ink:#111827; --muted:#64748B; --line:#E5E7EB; }
+  * { box-sizing:border-box; }
+  body { width:340px; margin:0; font:13px/1.5 "Segoe UI",system-ui,sans-serif; background:var(--surface); color:var(--ink); }
+  header { padding:12px 14px; background:var(--paper); border-bottom:1px solid var(--line); font-weight:700; }
+  header span { color:var(--blue); }
+  main { padding:12px 14px 16px; display:flex; flex-direction:column; gap:10px; }
+  .card { border:1px solid var(--line); border-radius:10px; padding:12px; background:var(--paper); }
+  .label { font-size:11px; color:var(--muted); letter-spacing:.04em; font-weight:700; text-transform:uppercase; }
+  .value { font-size:14px; font-weight:650; margin-top:4px; word-break:break-word; }
+  button { background:var(--blue); color:#fff; border:1px solid var(--blue); border-radius:8px;
+           padding:10px 12px; min-height:38px; font:600 12px "Segoe UI",system-ui,sans-serif; cursor:pointer; width:100%; }
+  button:hover { background:var(--blue-dark); }
+  button.ghost { background:var(--paper); color:var(--blue-dark); border-color:var(--line); }
+  button.ghost:hover { border-color:var(--blue); }
+  button:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+  .hidden { display:none !important; }
+  .actions { display:flex; gap:8px; margin-top:4px; }
+  .muted { color:var(--muted); font-size:11px; }
+  #p-out { margin-top:8px; word-break:break-word; }
+  #s-status { margin:0; font-size:11px; }
+  a { color:var(--blue-dark); }
 </style>
 </head>
 <body data-page="popup">
 <header><span>AFFtool</span> · Trợ lý nhanh</header>
 <main>
-  <section>
-    <h3>WORKSPACE CHÍNH</h3>
-    <div class="muted">Side Panel là nơi làm việc đầy đủ: capture, nội dung, AI và xuất bản.</div>
-    <button id="btn-open-panel" style="margin-top:8px">Mở Browser Copilot</button>
-  </section>
-  <section>
-    <h3>THAO TÁC NHANH</h3>
-    <button id="btn-capture">Đọc trang hiện tại</button>
-    <form id="capture-data"><div id="capture-box"></div></form>
-    <div style="margin-top:8px"><button id="btn-save">Lưu sản phẩm</button></div>
-    <div class="muted" id="capture-out" style="margin-top:6px"></div>
-  </section>
-  <section>
-    <h3>HỎI NHANH</h3>
-    <label>Câu hỏi nhanh<textarea id="a-q" rows="2"></textarea></label>
-    <div style="display:flex; gap:6px; margin-top:6px">
-      <button id="btn-analyze">Gửi</button>
-      <button id="btn-analyze-stop" class="ghost">Dừng</button>
-    </div>
-    <div class="muted" id="chat-state" style="margin-top:6px">Sẵn sàng</div>
-    <div id="a-out" style="max-height:120px; overflow:auto"></div>
-  </section>
-  <section>
-    <h3>KẾT NỐI</h3>
-    <div class="muted" id="s-status" style="margin-bottom:6px">○ Đang kiểm tra…</div>
-    <label>API Base (tự dò)<input id="s-api" placeholder="http://127.0.0.1:5010"></label>
-    <label>Mã ghép nối 6 số<input id="s-pair-code" inputmode="numeric" maxlength="6"></label>
-    <button id="btn-pair" class="ghost" style="margin-top:6px">Ghép nối</button>
-    <div class="muted" id="s-out" style="margin-top:6px"></div>
-  </section>
+  <div class="card">
+    <div class="label">Trang hiện tại</div>
+    <div class="value" id="p-page">Đang nhận diện…</div>
+    <div class="muted" id="p-hint">Chỉ đọc nội dung công khai khi bạn bấm hành động.</div>
+  </div>
+  <button id="p-link">Lấy link Affiliate</button>
+  <div class="muted" id="p-out"></div>
+  <div class="actions">
+    <button class="ghost hidden" id="p-save">Lưu sản phẩm</button>
+    <button class="ghost" id="p-library">Link gần đây</button>
+    <button class="ghost" id="btn-open-panel">Mở Side Panel</button>
+  </div>
+  <div class="card"><div class="muted" id="s-status">○ Đang kiểm tra kết nối…</div></div>
 </main>
 <script src="common.js"></script>
+<script>
+(async () => {
+  const $ = id => document.getElementById(id);
+  const C = globalThis.__afftoolCommon || {};
+  const out = $("p-out"), linkBtn = $("p-link"), saveBtn = $("p-save");
+  const setOut = t => { out.textContent = t || ""; };
+  let ctx = null;
+  async function loadContext() {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const url = tab && tab.url ? tab.url : "";
+    const page = C.classifySurface ? C.classifySurface(url) : { type: "unsupported", platform: "other" };
+    const actions = C.decideActions ? C.decideActions({ url, paired: true, aiReady: false }) : { actions: [] };
+    const label = (C.PAGE_TYPE_LABELS && C.PAGE_TYPE_LABELS[page.type]) || "Trang thường";
+    $("p-page").textContent = label;
+    $("p-hint").textContent = actions.actions.includes("link")
+      ? "Sản phẩm được hỗ trợ · thao tác nhanh không cần AI."
+      : "Trang thường · chỉ các thao tác phù hợp được hiển thị.";
+    // Revalidate context on every execution; hidden actions are not enough.
+    const canLink = Boolean(url && actions.actions.includes("link"));
+    linkBtn.classList.toggle("hidden", !canLink);
+    saveBtn.classList.toggle("hidden", !actions.actions.includes("capture"));
+    ctx = { url, tab, page, canLink, product: null };
+    if (canLink && C.extractTabProduct) {
+      try { ctx.product = await C.extractTabProduct(tab); } catch (_) { ctx.product = null; }
+      if (!ctx.product || !ctx.product.name) { linkBtn.classList.add("hidden"); ctx.canLink = false; }
+    }
+  }
+  linkBtn.addEventListener("click", async () => {
+    if (!ctx || !ctx.canLink) { setOut("Trang này không hỗ trợ link Affiliate."); return; }
+    // Re-check the tab at execution time to prevent stale context (ChatGPT defect).
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || tab.url !== ctx.url) { setOut("Trang đã thay đổi · vui lòng mở lại popup."); return; }
+    const id = "link-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    await chrome.storage.local.set({ affLastLinkJob: id });
+    linkBtn.disabled = true; setOut("Đang xử lý link… (có thể đóng popup)");
+    const started = await C.send({ type: "LINK_START", id, product: ctx.product });
+    if (!started || !started.ok) { setOut("Không bắt được tác vụ link."); linkBtn.disabled = false; return; }
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      const r = await C.send({ type: "LINK_STATUS", id });
+      const j = r && r.job;
+      if (!j) continue;
+      if (j.status === "completed") { setOut(j.url); window._lastLink = j; break; }
+      if (j.status === "needs_review" || j.status === "error") { setOut(j.message); break; }
+      setOut(j.message || "Đang xử lý link…");
+    }
+    linkBtn.disabled = false;
+  });
+  $("p-library").addEventListener("click", async () => {
+    const r = await C.send ? await C.send({ type: "API", path: "/api/affiliate-links" }) : null;
+    setOut(r && r.ok && Array.isArray(r.data) && r.data.length ? r.data[0].url : "Chưa có link gần đây.");
+  });
+  $("btn-open-panel").addEventListener("click", async () => {
+    try { await chrome.sidePanel.open({ tabId: (await chrome.tabs.query({ active:true, currentWindow:true }))[0].id }); } catch (_) {}
+  });
+  saveBtn.addEventListener("click", async () => {
+    if (!ctx || !ctx.product) { setOut("Không có sản phẩm để lưu."); return; }
+    const r = await C.capture ? await C.capture(ctx.product) : null;
+    setOut(r && r.ok ? "Đã lưu sản phẩm." : "Không lưu được sản phẩm.");
+  });
+  await loadContext();
+  if (C.updateConnectionStatus) await C.updateConnectionStatus();
+  const { affLastLinkJob } = await chrome.storage.local.get(["affLastLinkJob"]);
+  if (affLastLinkJob) {
+    const r = await C.send({ type: "LINK_STATUS", id: affLastLinkJob });
+    if (r && r.job) setOut(r.job.status === "completed" ? r.job.url : (r.job.message || ""));
+  }
+})();
+</script>
 </body>
 </html>

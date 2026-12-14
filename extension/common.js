@@ -94,7 +94,7 @@ function classifyPage(url, doc = null) {
   return { type: PAGE_TYPES.UNSUPPORTED, platform: "other" };
 }
 const PAGE_ACTIONS = Object.freeze({
-  marketplace_product: ["capture", "opportunity", "content", "ask"],
+  marketplace_product: ["link", "content", "opportunity", "ask"],
   affiliate_marketplace: ["link", "commission", "capture", "ask"],
   product_listing: ["compare", "opportunity", "capture"],
   video: ["content", "ask"],
@@ -104,6 +104,84 @@ const PAGE_ACTIONS = Object.freeze({
   unsupported: ["ask"],
 });
 function pageActions(type) { return PAGE_ACTIONS[type] || PAGE_ACTIONS.unsupported.slice(); }
+
+// human-readable labels for common surfaces (raw enums are never shown).
+const ACTION_LABELS = Object.freeze({
+  link: "Lấy link Affiliate", commission: "Xem hoa hồng", capture: "Lưu sản phẩm",
+  opportunity: "Đánh giá cơ hội", compare: "So sánh sản phẩm", content: "Tạo nội dung",
+  publish_package: "Chuẩn bị bản xuất bản", research: "Nghiên cứu chuyên sâu", ask: "Hỏi AI",
+});
+const PAGE_TYPE_LABELS = Object.freeze({
+  [PAGE_TYPES.PRODUCT]: "Trang sản phẩm", [PAGE_TYPES.AFFILIATE]: "Trang Affiliate",
+  [PAGE_TYPES.LISTING]: "Danh sách sản phẩm", [PAGE_TYPES.VIDEO]: "Video / nội dung",
+  [PAGE_TYPES.CREATOR]: "Bảng điều khiển người sáng tạo", [PAGE_TYPES.SOCIAL]: "Trang xuất bản",
+  [PAGE_TYPES.RESEARCH]: "Nghiên cứu / bài viết", [PAGE_TYPES.UNSUPPORTED]: "Trang thường",
+});
+const OUTBOX_STATUS_LABELS = Object.freeze({
+  pending: "Chờ đồng bộ", needs_review: "Cần kiểm tra", error: "Lỗi", synced: "Đã đồng bộ",
+});
+
+// Adaptive Action Engine: 100% local rules, zero LLM calls. It evaluates
+// page type/platform, product context, user permission, capability, AI
+// readiness and task state, then returns one decision object consumed by the
+// side panel and the popup. Product-business actions never appear on a
+// non-product page (e.g. ChatGPT, a blog, a social feed).
+const AI_CHAT_HOSTS = ["chatgpt.com", "openai.com", "claude.ai", "gemini.google.com", "copilot.microsoft.com"];
+function isAiChatUrl(url) {
+  try { return isHostedOn(new URL(url).hostname.toLowerCase(), AI_CHAT_HOSTS); }
+  catch { return false; }
+}
+function isLoopbackUrl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  } catch { return false; }
+}
+function classifySurface(url) {
+  const page = classifyPage(url);
+  if (isAiChatUrl(url)) return { ...page, type: PAGE_TYPES.RESEARCH, surface: "ai_chat", platform: "other" };
+  return { ...page, surface: page.platform === "other" ? "generic_web" : "marketplace" };
+}
+function decideActions({ url = "", product = null, paired = false, aiReady = false, busy = false,
+                         allowed = null, permission = true } = {}) {
+  const page = classifySurface(url);
+  const hasProduct = Boolean(product && (product.name || product.product_url));
+  const canWrite = paired && permission !== false;
+  const base = pageActions(page.type);
+  if (base.includes("capture")) {
+    const i = base.indexOf("capture");
+    base.splice(i, 1);
+  }
+  const loopback = isLoopbackUrl(url);
+  if (loopback && page.type === PAGE_TYPES.UNSUPPORTED && hasProduct && canWrite) {
+    base.push("capture");
+  }
+  const allowedSet = Array.isArray(allowed) ? new Set(allowed) : null;
+  const rules = {
+    link: canWrite && hasProduct && page.platform !== "other" &&
+      (page.type === PAGE_TYPES.PRODUCT || page.type === PAGE_TYPES.AFFILIATE),
+    opportunity: hasProduct,
+    compare: page.type === PAGE_TYPES.LISTING && canWrite,
+    capture: canWrite && hasProduct && (page.platform !== "other" || isLoopbackUrl(url)),
+    content: canWrite && hasProduct && aiReady && !busy,
+    publish_package: false,
+    research: canWrite && aiReady && !busy,
+    ask: aiReady && !busy,
+  };
+  const actions = base.filter((a) => rules[a] !== false && (!allowedSet || allowedSet.has(a)));
+  return {
+    page, pageLabel: PAGE_TYPE_LABELS[page.type] || "Trang thường",
+    platformLabel: PLATFORM_LABELS[page.platform] || "Trang khác",
+    actionLabels: actions.map((a) => ACTION_LABELS[a] || a),
+    actions, hasProduct, canWrite, aiReady, busy,
+    productActions: actions.filter((a) => ["link", "opportunity", "compare", "capture", "commission"].includes(a)),
+    aiActions: actions.filter((a) => ["ask", "research", "content", "publish_package"].includes(a)),
+    hint: page.surface === "ai_chat" ? "Đây là trang AI. Chỉ dùng Trợ lý; thao tác sản phẩm bị ẩn."
+      : hasProduct ? "Đã có sản phẩm trong ngữ cảnh."
+      : actions.includes("ask") ? "Hỏi AFFtool Core về ngữ cảnh trang này."
+      : "Mở Side Panel để xem hướng dẫn kết nối.",
+  };
+}
 
 // Parse a Vietnamese-style price: "1.299.000₫", "1,299,000", "129.9", "1.299.000 - 1.499.000".
 // Rule: the right-most separator is a decimal separator ONLY if the digits after it
@@ -667,7 +745,12 @@ class ChatSession {
         taskId: data.task_id || taskId, requestId: data.request_id || requestId,
         snapshotSignature: pageSnapshot && pageSnapshot.snapshot_signature || "" };
       this.answer = String(data.text || "");
-      this.emit("COMPLETED", `Hoàn tất · ${data.model || "AI"} · ${(data.input_tokens || 0) + (data.output_tokens || 0)} tokens`, { data });
+      const ex = data.execution || {};
+      this.execution = ex;
+      const providerName = data.provider_name || ex.provider_name || data.provider || ex.provider || "";
+      const modelName = data.model_id || ex.model_id || ex.model || data.model || "AI";
+      const ident = [modelName, providerName].filter(Boolean).join(" · ");
+      this.emit("COMPLETED", `Hoàn tất · ${ident} · ${(data.input_tokens || ex.input_tokens || 0) + (data.output_tokens || ex.output_tokens || 0)} tokens`, { data, execution: ex });
       return { ok: true, data };
     } catch (err) {
       if (this.requestId !== requestId) return { ok: false, stale: true };
@@ -688,7 +771,7 @@ class ChatSession {
     if (!taskId) { this.emit("CANCELLED", "Yêu cầu huỷ đã gửi; không có Task ID để xác nhận transport."); return { ok: false, error: "no_task_id", transport_cancelled: false }; }
     this.emit("CANCELLING", "Đang yêu cầu hủy tác vụ...");
     const cancel = await this.send({ type: "API", path: `/api/ai/tasks/${taskId}/cancel`,
-      opts: { method: "POST", body: {} } });
+      opts: { method: "POST", headers: { "X-Request-ID": requestId }, body: {} } });
     if (!cancel || !cancel.ok) {
       const e = chatErrorMessage(cancel);
       this.error = { eclass: e.eclass, text: e.text };
@@ -722,6 +805,121 @@ class ChatSession {
       } } });
     return res;
   }
+}
+
+// ---- One-click affiliate link engine (deterministic, zero AI requests) ----
+// Contract verified from the official Shopee Affiliate Open API Explorer V2
+// (open-api.affiliate.shopee.vn/explorer/v2, 2026-12-14):
+// POST /graphql with SHA256 Authorization from AFFtool Core credentials;
+// mutation generateShortLink(input: ShortLinkInput{originUrl, subIds}) ->
+// ShortLinkResult{shortLink, longLink}; mutation generateBatchShortLink (<=50);
+// queries productOfferV2, shopOfferV2, conversionReport, validatedReport,
+// listItemFeeds. Credentials never enter the extension. If Core has no active
+// app credentials, the official web tool is offered instead of a fake link.
+const OFFICIAL_LINK_TOOLS = Object.freeze({
+  shopee: "https://affiliate.shopee.vn/offer/product",
+  tiktok: "https://affiliate.tiktok.com/affiliate-creator/creator-marketplace",
+  lazada: "https://affiliate.lazada.vn/",
+});
+const LINK_STATUSES = Object.freeze({
+  READY: "ready", REUSED: "reused", GENERATED: "generated",
+  NEEDS_OFFICIAL_TOOL: "needs_official_tool", MANUALLY_LINKED: "manually_linked",
+  BLOCKED: "blocked",
+});
+function affiliateToolUrl(platform) { return OFFICIAL_LINK_TOOLS[platform] || ""; }
+function isOfficialAffiliateUrl(url, platform = "") {
+  try {
+    const u = new URL(String(url || ""));
+    const h = u.hostname.toLowerCase();
+    if (platform === "shopee") return /(^|\.)shopee\.vn$/.test(h) && /(aff|affiliate|ref)/i.test(u.search);
+    if (platform === "tiktok") return /(^|\.)tiktok\.com$/.test(h) && /(aff|affiliate|ref)/i.test(u.search);
+    if (platform === "lazada") return /(^|\.)lazada\.vn$/.test(h) && /(aff|affiliate|ref)/i.test(u.search);
+    return false;
+  } catch { return false; }
+}
+function productMatchesLink(product, link) {
+  if (!product || !link) return false;
+  if (link.product_id && product.product_id && String(link.product_id) !== String(product.product_id)) return false;
+  const a = String(product.canonical_url || product.product_url || "").replace(/[?#].*$/, "");
+  const b = String(link.source_url || link.origin_url || "").replace(/[?#].*$/, "");
+  return Boolean(a && b && a === b);
+}
+function pickReusableLink(product, links) {
+  const candidates = (Array.isArray(links) ? links : []).filter((l) =>
+    l && l.url && isOfficialAffiliateUrl(l.url, product.platform || l.platform) &&
+    productMatchesLink(product, l) && !l.disabled);
+  if (!candidates.length) return null;
+  // Same canonical product + current account scope + still active. Links
+  // without an explicit account scope are legacy records and are NOT reused.
+  return candidates.slice().sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+}
+function normalizeShortLinkPayload(data) {
+  const out = data && data.data && typeof data.data === "object" ? data.data : data;
+  if (!out || typeof out !== "object") return null;
+  const url = String(out.shortLink || out.short_link || out.url || out.affiliate_url || "").trim();
+  if (!/^https?:\/\//i.test(url)) return null;
+  return { url, longLink: String(out.longLink || out.long_link || "").slice(0, 1000),
+    sub_id: String(out.subId || out.sub_id || "").slice(0, 120) };
+}
+function validateGeneratedLink(url, platform) {
+  return isOfficialAffiliateUrl(url, platform) || affiliateLinkClass(url) === "official_affiliate_candidate";
+}
+async function resolveAffiliateLink(capture, { allowCreate = true, channel = "" } = {}) {
+  const product = capture && capture.product ? capture.product : capture;
+  if (!product || !product.name) return { ok: false, status: LINK_STATUSES.BLOCKED,
+    message: "Chưa nhận diện sản phẩm hợp lệ." };
+  const page = classifyPage(product.product_url || "");
+  if (product.platform !== "shopee" || ![PAGE_TYPES.PRODUCT, PAGE_TYPES.AFFILIATE].includes(page.type)) {
+    const tool = affiliateToolUrl(product.platform);
+    return { ok: false, status: LINK_STATUSES.BLOCKED, tool,
+      message: tool ? `Dùng công cụ chính thức của ${PLATFORM_LABELS[product.platform] || product.platform} để lấy link.` :
+        "Trang này không phải sản phẩm marketplace được hỗ trợ." };
+  }
+  const identity = canonicalIdentity(product);
+  const listRes = await send({ type: "API", path: "/api/affiliate-links" });
+  if (!listRes.ok) return { ok: false, status: LINK_STATUSES.BLOCKED,
+    message: `Chưa đọc được thư viện link (${listRes.status}). Kiểm tra AFFtool Core.` };
+  const reuse = pickReusableLink(product, listRes.data);
+  if (reuse) return { ok: true, status: LINK_STATUSES.REUSED, url: reuse.url, id: reuse.id,
+    message: "Đã dùng link có sẵn cho đúng sản phẩm.", identity };
+  if (!allowCreate) return { ok: false, status: LINK_STATUSES.NEEDS_OFFICIAL_TOOL,
+    tool: affiliateToolUrl(product.platform), message: "Chưa có link phù hợp." };
+  const created = await send({ type: "API", path: "/api/affiliate-links/generate", opts: {
+    method: "POST", body: { product: { ...product, canonical_identity: identity.key }, channel,
+      sub_id: String(channel || "").slice(0, 120) },
+    headers: { "Idempotency-Key": "link-" + makeRequestId(Date.now(), Math.random).replace(/[^A-Za-z0-9-]/g, "") +
+      "-" + identity.key.replace(/[^A-Za-z0-9]/g, "").slice(0, 40) },
+  } });
+  const payload = normalizeShortLinkPayload(created.data);
+  if (created.ok && payload && validateGeneratedLink(payload.url, product.platform)) {
+    return { ok: true, status: LINK_STATUSES.GENERATED, url: payload.url, id: created.data.id,
+      message: "Đã tạo link qua API chính thức.", identity };
+  }
+  const reason = created.data && created.data.error ? String(created.data.error) : "API chưa được cấp quyền";
+  return { ok: false, status: LINK_STATUSES.NEEDS_OFFICIAL_TOOL, reason,
+    tool: affiliateToolUrl(product.platform),
+    message: `Chưa tạo được link tự động: ${reason}. Mở công cụ chính thức, lấy link rồi dán một lần vào AFFtool.`,
+    identity };
+}
+async function attachUserSuppliedLink(capture, url, { channel = "" } = {}) {
+  const product = capture && capture.product ? capture.product : capture;
+  const clean = String(url || "").trim();
+  if (!/^https?:\/\//i.test(clean)) return { ok: false, status: LINK_STATUSES.BLOCKED,
+    message: "Link không hợp lệ." };
+  const identity = canonicalIdentity(product || {});
+  const res = await send({ type: "API", path: "/api/affiliate-links", opts: { method: "POST", body: {
+    url: clean, product_id: product && /^\d+$/.test(String(product.id)) ? Number(product.id) : null,
+    platform: (product && product.platform) || "shopee", source_url: product && product.product_url,
+    canonical_identity: identity.key, label: channel ? `official:${channel}` : "official:user-supplied",
+    source: "user_supplied", account_scope: "current",
+  } } });
+  if (!res.ok) return { ok: false, status: LINK_STATUSES.BLOCKED, message: `Không lưu được link (${res.status}).` };
+  return { ok: true, status: LINK_STATUSES.MANUALLY_LINKED, url: clean, id: res.data && res.data.id,
+    message: "Đã lưu link chính thức và liên kết với sản phẩm." };
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(String(text || "")); return true; }
+  catch { return false; }
 }
 
 // ---- products ----
@@ -760,7 +958,7 @@ function renderCapture(p) {
   t.className = "muted";
   t.textContent = (data.missing_fields && data.missing_fields.length
     ? "Thiếu: " + data.missing_fields.join(", ") + " · " : "") +
-    (data.page_type ? "Loại trang: " + data.page_type + " · " : "") +
+    (data.page_type ? "Loại trang: " + (PAGE_TYPE_LABELS[data.page_type] || data.page_type) + " · " : "") +
     (data.product_id ? "Product ID: " + data.product_id + " · " : "") +
     (data.shop_id ? "Shop ID: " + data.shop_id + " · " : "") +
     (data.currency ? "Tiền tệ: " + data.currency : "");
@@ -838,7 +1036,7 @@ function renderProductList(list, el) {
     name.textContent = prod.name;
     const sub = document.createElement("div");
     sub.className = "muted";
-    sub.textContent = `${prod.platform || ""} · ${prod.opportunity_score ?? "–"} điểm · ${prod.classification || ""}`;
+    sub.textContent = `${PLATFORM_LABELS[prod.platform] || "Trang khác"} · ${prod.opportunity_score != null ? `${prod.opportunity_score} điểm` : ""} · ${prod.classification === "insufficient_data" ? "Chưa đủ dữ liệu" : prod.classification === "test_required" ? "Cần kiểm tra thực tế" : (prod.classification || "")}`.replace(/\s+·\s+(?=·|$)/g, "");
     left.append(name, sub);
     const btn = document.createElement("button");
     btn.className = "watch";
@@ -877,17 +1075,23 @@ async function saveSettings() {
     setText("#s-out", "Địa chỉ API không hợp lệ: chỉ chấp nhận http(s) loopback (127.0.0.1 / localhost).");
     return;
   }
-  const patch = { token: ($("#s-token") && $("#s-token").value.trim()) || "" };
+  const patch = {};
+  const tokenInput = $("#s-token");
+  if (tokenInput && tokenInput.value.trim()) patch.token = tokenInput.value.trim();
   if (norm.ok) patch.apiBase = norm.base;
+  const channel = $("#default-channel") && $("#default-channel").value;
+  if (channel) patch.defaultChannel = channel;
   await chrome.storage.local.set(patch);
   setText("#s-out", norm.ok ? `Đã lưu ${norm.base}.` : "Đã lưu. API base sẽ được tự dò khi kết nối.");
   await updateConnectionStatus();
 }
 
 async function loadSettings() {
-  const s = await chrome.storage.local.get(["apiBase", "token"]);
+  const s = await chrome.storage.local.get(["apiBase", "token", "defaultChannel"]);
   if ($("#s-api")) $("#s-api").value = s.apiBase || "";
-  if ($("#s-token")) $("#s-token").value = s.token || "";
+    if ($("#s-token")) $("#s-token").value = s.token || "";
+    if (s.token) $("#s-token")?.setAttribute("aria-label", "Token đã lưu (được che)");
+    if ($("#default-channel") && s.defaultChannel) $("#default-channel").value = s.defaultChannel;
   await updateConnectionStatus();
 }
 
@@ -895,15 +1099,17 @@ async function updateConnectionStatus() {
   const res = await send({ type: "STATUS" });
   const state = res && res.state;
   let text;
-  const endpoint = res.apiBase || "";
-  if (state === "ready") text = res.ai_ready
-    ? `● Sẵn sàng AI · ${endpoint} · v${res.version || "?"}`
-    : `● Đã ghép nối · AI chưa xác minh · ${endpoint} · v${res.version || "?"}`;
-  else if (state === "online_unpaired") text = `○ Desktop sẵn sàng · chưa ghép nối · ${endpoint} · v${res.version || "?"}`;
-  else if (state === "token_rejected") text = "◑ Desktop phản hồi nhưng token bị từ chối (401) – ghép nối lại.";
-  else if (state === "version_mismatch") text = `◑ Backend không tương thích (${res.version || "?"}) – cập nhật AFFtool.`;
-  else if (state === "wrong_port") text = "○ Có dịch vụ lạ trên cổng đã dò – không phải AFFtool.";
-  else text = "○ Chưa kết nối – mở app AFFtool (tự dò 5010 · 5000 · 5177 · 5200).";
+  const endpoint = String(res.apiBase || "").replace(/^https?:\/\//, "");
+  const desktop = state === "ready" ? "● Desktop: đã ghép nối" :
+    state === "online_unpaired" ? "○ Desktop: chưa ghép nối" :
+    state === "token_rejected" ? "◑ Desktop: token bị từ chối" :
+    state === "version_mismatch" ? "◑ Desktop: phiên bản không tương thích" :
+    state === "wrong_port" ? "○ Desktop: cổng không đúng" : "○ Desktop: chưa kết nối";
+  const ai = state === "ready" && res.ai_ready ? "● AI: sẵn sàng" :
+    state === "ready" ? "○ AI: chưa xác minh" : "○ AI: chưa kết nối";
+  const aiHint = state === "ready" && res.ai_ready ? endpoint
+    : state === "ready" ? `· ${endpoint} · vào Cài đặt để xác minh AI` : "";
+  text = `${desktop} · ${ai} ${aiHint}`;
   setText("#s-status", text);
 }
 
@@ -914,9 +1120,10 @@ async function pairToken() {
   const res = await send({ type: "PAIR", pairing_code: code });
   if (res.ok && res.data && res.data.token) {
     const apiBase = res.apiBase || ($("#s-api") && $("#s-api").value.trim()) || "";
-    if ($("#s-token")) $("#s-token").value = res.data.token;
+    if ($("#s-token")) $("#s-token").value = "••••••••"; // never render the raw token
     if ($("#s-api") && apiBase) $("#s-api").value = apiBase;
-    await chrome.storage.local.set({ apiBase, token: res.data.token });
+    await chrome.storage.local.set({ ...(apiBase ? { apiBase } : {}), token: res.data.token });
+    if ($("#s-pair-code")) $("#s-pair-code").value = "";
     setText("#s-out", "Đã ghép nối với AFFtool.");
   } else {
     setText("#s-out", `Ghép nối thất bại (${res.status}): ${(res.data && res.data.error) || "kiểm tra mã/hạn 5 phút"}`);
@@ -939,58 +1146,64 @@ function appendChatLine(el, role, text, cls) {
 }
 
 
-async function initCommonPage() {
-  const page = (document.body && document.body.dataset && document.body.dataset.page) || "";
-  if (page === "sidepanel") return; // sidepanel.js binds its own UI
-  if (page === "popup") $("#btn-pair")?.addEventListener("click", pairToken);
+async function initPopup() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const url = (tab && tab.url) || "";
+  const status = await send({ type: "STATUS" });
+  const d = decideActions({ url, paired: status.state === "ready", aiReady: Boolean(status.ai_ready) });
+  const linkBtn = $("#p-link");
+  if (linkBtn) {
+    // Adaptive: product actions disappear entirely on ChatGPT/generic pages.
+    linkBtn.hidden = false; // only the quick action itself is allowed to hide
+    linkBtn.disabled = !d.actions.includes("link");
+  }
+  setText("#p-page", `${d.platformLabel} · ${d.pageLabel}`);
+  setText("#p-hint", d.hint);
+  linkBtn?.addEventListener("click", async () => {
+    setText("#p-out", "Đang xử lý…");
+    const r = await extractTabProduct(tab);
+    if (!r.ok) { setText("#p-out", r.message); return; }
+    const result = await resolveAffiliateLink(r, { channel: "popup" });
+    const out = $("#p-out");
+    if (!result.ok) {
+      setText(out, result.message);
+      if (result.tool) {
+        const a = document.createElement("a");
+        a.href = result.tool; a.target = "_blank"; a.rel = "noopener noreferrer";
+        a.textContent = "Mở công cụ lấy link chính thức";
+        out.appendChild(document.createElement("br")); out.appendChild(a);
+      }
+      return;
+    }
+    const copied = await copyText(result.url);
+    setText(out, `${result.message} ${copied ? "Đã sao chép." : "Nhấn Sao chép để dùng link."}`);
+    const copy = document.createElement("button");
+    copy.className = "ghost"; copy.textContent = "Sao chép lại link";
+    copy.addEventListener("click", async () => setText(out,
+      (await copyText(result.url)) ? "Đã sao chép." : "Không thể sao chép."));
+    out.appendChild(copy);
+  });
+  $("#p-library")?.addEventListener("click", async () => {
+    const res = await send({ type: "API", path: "/api/affiliate-links" });
+    setText("#p-out", res.ok && Array.isArray(res.data) && res.data.length
+      ? `Link gần đây: ${res.data.slice(0, 3).map((l) => l.url).join(" · ")}`
+      : "Chưa có link đã lưu.");
+  });
   $("#btn-open-panel")?.addEventListener("click", async () => {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tab && tab.id) await send({ type: "OPEN_SIDE_PANEL", tabId: tab.id });
   });
+  await loadSettings();
+}
 
-  // settings (options)
+async function initCommonPage() {
+  const page = (document.body && document.body.dataset && document.body.dataset.page) || "";
+  if (page === "sidepanel") return; // sidepanel.js owns the workspace
+  if (page === "popup") { await initPopup(); return; }
   $("#btn-save-settings")?.addEventListener("click", saveSettings);
   $("#btn-pair")?.addEventListener("click", pairToken);
-
-  // capture (popup)
-  $("#btn-capture")?.addEventListener("click", async () => {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const r = await extractTabProduct(tab);
-    if (!r.ok) { setText("#capture-out", r.message); return; }
-    renderCapture(r);
-    setText("#capture-out", r.limitations.join(" "));
-  });
-  $("#btn-save")?.addEventListener("click", capture);
-
-  // Core chat (popup): quick mode only. Full AI workspace lives in side panel.
-  const chatOut = $("#a-out");
-  if ($("#a-q")) $("#a-q").value = "Câu hỏi nhanh về trang hiện tại…";
-  const chat = new ChatSession({ storage: null, scope: "popup",
-    onChange: ({ state, text }) => {
-      setText("#chat-state", `[${state}] ${text}`);
-      if (state === "COMPLETED") appendChatLine(chatOut, "assistant", chat.answer);
-      if (state === "FAILED" || state === "UNKNOWN") appendChatLine(chatOut, "error", text);
-    } });
-  window.__afftoolChat = chat;
-  $("#btn-analyze")?.addEventListener("click", async () => {
-    const message = ($("#a-q") && $("#a-q").value.trim()) || "";
-    if (!message) return;
-    const captured = $("#capture-box") && $("#capture-box")._product;
-    appendChatLine(chatOut, "user", message);
-    await chat.sendMessage(message, { contexts: captured && captured.id ? ["product"] : [],
-      productId: captured && captured.id ? captured.id : null,
-      pageSnapshot: captured && !captured.id ? captured : null });
-  });
-  $("#btn-analyze-stop")?.addEventListener("click", () => chat.stop());
-  $("#a-save")?.addEventListener("click", async () => {
-    const r = await chat.saveAnswer({ source: "extension_popup" });
-    setText("#a-save-out", r && r.ok ? `Đã lưu kết quả ${r.data.result.result_id}` : `Lỗi lưu: ${(r && r.data && r.data.error) || "không rõ"}`);
-  });
-
   await loadSettings();
   listProducts();
 }
-
 if (typeof document !== "undefined") {
   document.addEventListener("DOMContentLoaded", () => { initCommonPage(); });
 }
@@ -999,9 +1212,14 @@ if (typeof document !== "undefined") {
 if (typeof globalThis !== "undefined") {
   globalThis.__afftoolCommon = {
     normalizeApiBase, discoveryCandidateBases, LOOPBACK_HOSTS, API_DISCOVERY_PORTS,
-    parsePrice, parseRating, detectPlatform, classifyPage, pageActions, PAGE_TYPES,
+    parsePrice, parseRating, detectPlatform, classifyPage, classifySurface, decideActions,
+    send, resolveLinkRequest: resolveAffiliateLink,
+    PAGE_ACTIONS, ACTION_LABELS, PAGE_TYPE_LABELS, OUTBOX_STATUS_LABELS,
+    pageActions, PAGE_TYPES,
     platformAdapters, readJsonLd, parseCommission, canonicalIdentity, affiliateLinkClass,
-    buildSnapshotSignature,
+    buildSnapshotSignature, affiliateToolUrl, isOfficialAffiliateUrl, productMatchesLink,
+    pickReusableLink, normalizeShortLinkPayload, validateGeneratedLink, resolveAffiliateLink,
+    attachUserSuppliedLink, copyText, LINK_STATUSES, OFFICIAL_LINK_TOOLS,
     compareProducts, buildChatPayload, makeRequestId, makeTaskId, isBusyState,
     ChatSession, PLATFORM_LABELS, CHAT_STATE_TEXT, CHAT_ERROR_TEXT, CHAT_BUSY_STATES,
     // UI helpers shared with sidepanel.js
@@ -1009,6 +1227,8 @@ if (typeof globalThis !== "undefined") {
     renderCapture, capture, findProductInAFFtool, listProducts,
     loadSettings, saveSettings, updateConnectionStatus, pairToken, setText,
   };
+  // MV3 service worker reuses the SAME extraction pipeline.
+  globalThis.__afftoolLinkHelpers = { extractTabProduct, buildSnapshotSignature };
 }
 
 

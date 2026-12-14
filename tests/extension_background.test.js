@@ -127,6 +127,12 @@ async function send(msg) { return new Promise((res) => { listener(msg, {}, res);
   check(B.allowHttpUrl("https://shopee.vn/product?aff=1"), "product URL with tracking params allowed");
   check(!B.allowHttpUrl("javascript:alert(1)"), "javascript URL rejected");
   check(B.validateBody("/api/extension/capture", { name: "x" }).includes("idempotency"), "capture requires idempotency key");
+  check(B.validateBody("/api/affiliate-links/generate", { product: { platform: "shopee", product_url: "https://shopee.vn/x-i.1.2" } }) === null,
+    "valid Shopee product accepted by link engine");
+  check(B.validateBody("/api/affiliate-links/generate", { product: { platform: "shopee", product_url: "https://evil.test/x-i.1.2" } }) !== null,
+    "foreign fake Shopee URL rejected by link engine");
+  check(B.validateBody("/api/affiliate-links/generate", { product: { platform: "tiktok", product_url: "https://shopee.vn/x-i.1.2" } }) !== null,
+    "unsupported platform rejected by link engine");
   fetchCalls = []; r = await send({ type: "OUTBOX_LIST" });
   check(r.ok && Array.isArray(r.rows), "outbox list available");
   const outboxItem = { idempotency_key: "outbox-test-0001", product: { name: "x" } };
@@ -137,6 +143,21 @@ async function send(msg) { return new Promise((res) => { listener(msg, {}, res);
   await B.outboxMark(outboxItem.idempotency_key, { status: "needs_review" });
   r = await send({ type: "OUTBOX_LIST" });
   check(r.rows.some((x) => x.status === "needs_review"), "uncertain outbox item needs review, not fake success");
+
+  // Popup-close-safe affiliate link job: status persists in service-worker storage.
+  const linkId = "link-vm-test-0001";
+  r = await send({ type: "LINK_START", id: linkId, product: {
+    name: "Nồi chiên 5L", platform: "shopee", product_url: "https://shopee.vn/p-i.1.2" } });
+  check(r.ok && r.id === linkId, "affiliate link job starts in background");
+  let job = null;
+  for (let i = 0; i < 20; i++) {
+    const s = await send({ type: "LINK_STATUS", id: linkId });
+    job = s.job;
+    if (job && ["completed", "needs_review", "error"].includes(job.status)) break;
+    await new Promise(res => setTimeout(res, 10));
+  }
+  check(job && ["completed", "needs_review"].includes(job.status), "link job reaches persisted terminal status");
+  check(!job || !job.url || /^https?:\/\//i.test(job.url), "no fabricated affiliate URL");
 
   if (failures) { console.error(`${failures} failure(s)`); process.exit(1); }
   console.log("all extension background tests passed");

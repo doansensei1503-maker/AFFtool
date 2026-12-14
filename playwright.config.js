@@ -22,7 +22,7 @@ module.exports = defineConfig({
     screenshot: "only-on-failure",
   },
   projects: [
-    { name: "core", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /core\.spec\.js/ },
+    { name: "core", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /(core|ai_composer_tools)\.spec\.js/ },
     { name: "extension", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /extension\.spec\.js/ },
     { name: "router", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /router\.spec\.js/ },
     { name: "watchlist", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /watchlist\.spec\.js/ },
@@ -31,6 +31,9 @@ module.exports = defineConfig({
     { name: "refoundation", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /product_refoundation\.spec\.js/ },
     { name: "navigation", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ui_navigation_hotfix\.spec\.js/ },
     { name: "efficiency", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_efficiency_acceptance\.spec\.js/ },
+    { name: "d023", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /d023_adaptive_layout\.spec\.js/ },
+    { name: "ux-ai-001", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ux_ai_001_.*\.spec\.js/ },
+    { name: "nav-fix", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ux_navigation_remediation\.spec\.js/ },
   ],
   webServer: {
     command: `${PY} tests/e2e/serve_e2e.py`,
