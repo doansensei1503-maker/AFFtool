@@ -33,7 +33,7 @@ module.exports = defineConfig({
     { name: "efficiency", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ai_efficiency_acceptance\.spec\.js/ },
     { name: "d023", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /d023_adaptive_layout\.spec\.js/ },
     { name: "ux-ai-001", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ux_ai_001_.*\.spec\.js/ },
-    { name: "nav-fix", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ux_navigation_remediation\.spec\.js/ },
+    { name: "nav-fix", use: { ...devices["Desktop Chrome"], channel: "msedge" }, testMatch: /ux_(navigation_remediation|connection_manager|research_workflow|studio_workspace)\.spec\.js/ },
   ],
   webServer: {
     command: `${PY} tests/e2e/serve_e2e.py`,

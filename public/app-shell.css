@@ -269,6 +269,11 @@ pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: v
   color: var(--muted-ink); border: 1px solid var(--line); }
 .conn-cap .tag.ok { background: var(--soft); color: var(--accent); border-color: var(--accent); }
 .conn-cap .tag.blocked { color: var(--bad); border-color: var(--bad); }
+.conn-card { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel);
+  padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.conn-drawer form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.conn-drawer form input, .conn-drawer form select { width: 100%; padding: 8px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--bg); color: var(--ink); }
 
 /* ---------- companion: adaptive docked workspace ---------- */
 /* Single authoritative layout: the shell reserves a real third column.

@@ -7,12 +7,15 @@ import json
 import sys
 import time
 import copy
+import hashlib
+import mimetypes
 from datetime import datetime, timezone
 from dataclasses import replace
 
-from flask import Flask, g, has_app_context, jsonify, request, send_from_directory
+from flask import Flask, g, has_app_context, jsonify, request, send_file, send_from_directory
 
 from app import db
+from app import affiliate_api
 from app.ai import secrets as ai_secrets
 from app.ai.manager import UsageStore, build_manager_from_env
 from app.importer import export_csv, import_csv
@@ -25,7 +28,8 @@ AI_SETTING_KEYS = ("base_url", "model", "protocol", "max_tokens", "daily_cost_bu
                    "daily_request_limit", "daily_input_tokens", "daily_output_tokens",
                    "strict_usd_budget", "ai_mode",
                    "timeout", "default_provider", "auth_mode",
-                   "fast_model", "research_model")
+                   "fast_model", "research_model", "studio_model",
+                   "fast_model_identity", "research_model_identity", "studio_model_identity")
 AI_SETTING_DEFAULTS = {
     "base_url": "https://1gw.gwai.cloud",
     "model": "gemini-4-carbon",
@@ -42,6 +46,12 @@ AI_SETTING_DEFAULTS = {
     "auth_mode": "auth_token",
     "fast_model": "gemini-3.8-flash",
     "research_model": "gemini-4-carbon",
+    "studio_model": "",
+    # Compound identity = connection_id + "|" + model_id. A bare model string
+    # is legacy configuration, not proof that a model exists or is verified.
+    "fast_model_identity": "",
+    "research_model_identity": "",
+    "studio_model_identity": "",
 }
 AI_MODES = {
     "ECO": {"input": 4000, "output": 800},
@@ -80,7 +90,20 @@ MIN_SAMPLE_ORDERS = int(os.environ.get("AFFTOOL_MIN_SAMPLE_ORDERS", "10"))
 def create_app(config: dict | None = None) -> Flask:
     config = config or {}
     app = Flask(__name__, static_folder=None)
-    app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # cap request bodies (CSV imports etc.)
+    # Media-aware upload ceiling. The route enforces a stricter per-kind cap;
+    # both are configurable so installs can lower limits for constrained disks.
+    def _mb_env(name, default):
+        try: return max(1, min(2000, int(os.environ.get(name, default))))
+        except (TypeError, ValueError): return default
+    app.config["MAX_UPLOAD_MB"] = _mb_env("AFFTOOL_MAX_UPLOAD_MB", 200)
+    app.config["UPLOAD_LIMITS_MB"] = {
+        "image": _mb_env("AFFTOOL_MAX_IMAGE_MB", 25),
+        "video": _mb_env("AFFTOOL_MAX_VIDEO_MB", 200),
+        "audio": _mb_env("AFFTOOL_MAX_AUDIO_MB", 50),
+        "document": _mb_env("AFFTOOL_MAX_DOCUMENT_MB", 25),
+        "other": _mb_env("AFFTOOL_MAX_OTHER_UPLOAD_MB", 15),
+    }
+    app.config["MAX_CONTENT_LENGTH"] = app.config["MAX_UPLOAD_MB"] * 1024 * 1024
     # Source runs keep the legacy data/ path; a FROZEN build stores user data
     # in %LOCALAPPDATA%/AFFtool so reinstalling/updating never overwrites it.
     if config.get("DB_PATH") or os.environ.get("DB_PATH"):
@@ -171,6 +194,15 @@ def create_app(config: dict | None = None) -> Flask:
 
     def ai_settings() -> dict:
         return {k: get_setting(f"ai_{k}", AI_SETTING_DEFAULTS[k]) for k in AI_SETTING_KEYS}
+
+    def connections():
+        """Single orchestrator for all three AI surfaces (no second backend)."""
+        cached = app.config.get("AI_CONNECTIONS")
+        if cached is None:
+            from app.ai.orchestrator import ConnectionOrchestrator
+            cached = ConnectionOrchestrator(db_path, ai_settings(), secret_path())
+            app.config["AI_CONNECTIONS"] = cached
+        return cached
 
     def rebuild_ai() -> None:
         s = ai_settings()
@@ -288,23 +320,31 @@ def create_app(config: dict | None = None) -> Flask:
             if not _origin_ok(origin):
                 return jsonify(error="forbidden origin"), 403
             if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-                # CSRF: JSON-only bodies; a cross-site form cannot send JSON
-                # without CORS preflight, which we never grant.
+                # CSRF: JSON-only bodies except explicit file-import routes,
+                # which are multipart and bound to local origins above.
                 if request.get_data() and not request.is_json and \
-                        not request.path.endswith("/import"):
+                        not request.path.endswith(("/import", "/files")):
                     return jsonify(error="unsupported media type"), 415
-                if origin and origin.startswith("chrome-extension://"):
-                    token = request.headers.get("X-Extension-Token", "")
-                    expected = app.config["EXTENSION_TOKEN"]
-                    if request.path not in ("/api/extension/pair", "/api/extension/pair-code") and \
-                            not (expected and secrets.compare_digest(token, expected)):
-                        return jsonify(error="unauthorized"), 401
+            if origin and origin.startswith("chrome-extension://") and \
+                    request.path not in ("/api/extension/pair", "/api/extension/pair-code"):
+                # Pairing can happen once through the UI and then survive a Core
+                # restart. Resolve the persisted secret on every guarded request
+                # (reads included) instead of trusting only the boot-time config.
+                expected = _pairing_token()
+                token = request.headers.get("X-Extension-Token", "")
+                if not (expected and secrets.compare_digest(token, expected)):
+                    return jsonify(error="unauthorized"), 401
         return None
 
     # ---------- static ----------
     @app.get("/")
     def index():
         return send_from_directory(PUBLIC_DIR, "index.html")
+
+    @app.get("/media/<int:fid>")
+    def media_preview_alias(fid):
+        # Stable short URL for <img>/<video> previews inside the UI.
+        return preview_file(fid)
 
     @app.get("/<path:filename>")
     def static_files(filename):
@@ -340,7 +380,8 @@ def create_app(config: dict | None = None) -> Flask:
                            "active": app.config.get("AI_ACTIVE_PROVIDER"),
                            "mock_only": all(p.get("provider") == "mock" for p in h.get("providers", []))
                            if h.get("providers") else True},
-                       extension={"pairing_token_configured": bool(app.config.get("EXTENSION_TOKEN"))},
+                       extension={"pairing_token_configured": bool(app.config.get("EXTENSION_TOKEN")
+                                                                  or get_setting(PAIR_KEY, ""))},
                        runtime={"platform": os.name, "pid": os.getpid()})
 
     # ---------- products ----------
@@ -1241,6 +1282,31 @@ def create_app(config: dict | None = None) -> Flask:
         return jsonify(ok=all(r.ok for r in results),
                        results=[{"tool": r.tool, "ok": r.ok, "data": r.data, "error": r.error} for r in results])
 
+    @app.get("/api/ai/capabilities")
+    def ai_capabilities_registry():
+        """Machine-readable AFFtool capability contracts (P1). No model IDs."""
+        from app.ai.capabilities import list_capabilities, navigation_target
+        return jsonify(ok=True, capabilities=list_capabilities(),
+                       navigation_targets=navigation_target("product", 0) is not None,
+                       hardcoded_models=False)
+
+    @app.post("/api/ai/context")
+    def ai_context_compile():
+        """Bounded internal retrieval package — zero generation, zero billing."""
+        d = request.get_json(silent=True) or {}
+        from app.ai.retrieval import compile_context
+        try:
+            cid = int(d.get("conversation_id") or 0) or None
+            pid = int(d.get("product_id") or 0) or None
+            budget = int(d.get("budget") or 2000)
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="invalid context request"), 400
+        scopes = [str(x) for x in (d.get("scopes") or [])][:6]
+        out = compile_context(conn(), message=str(d.get("message") or "")[:4000],
+                              scopes=scopes, conversation_id=cid, product_id=pid,
+                              budget=max(200, min(budget, 12000)))
+        return jsonify(ok=True, **out)
+
     @app.post("/api/ai/context-preview")
     def ai_context_preview():
         """Show exactly what would enter the prompt — no generation, no billing."""
@@ -1271,8 +1337,22 @@ def create_app(config: dict | None = None) -> Flask:
 
     @app.get("/api/ai/conversations/<int:cid>/messages")
     def ai_conversation_messages(cid):
-        rows = db.query(conn(), """SELECT role, content, model, input_tokens, output_tokens, created_at
+        rows = db.query(conn(), """SELECT role, content, model, input_tokens, output_tokens, metadata_json, created_at
             FROM ai_messages WHERE conversation_id=? ORDER BY id""", (cid,))
+        for row in rows:
+            raw = row.pop("metadata_json", None)
+            if raw:
+                try:
+                    row["execution"] = json.loads(raw)
+                except (ValueError, TypeError):
+                    row["execution"] = None
+            else:
+                row["execution"] = None
+                if row.get("role") == "assistant" and row.get("model"):
+                    # Legacy rows predating execution metadata: expose only
+                    # what was recorded at the time, never current defaults.
+                    row["execution"] = {"model_id": row["model"], "model": row["model"],
+                                        "connection_id": "", "provider": "", "status": "RECORDED"}
         return jsonify(rows)
 
     @app.get("/api/research/intent")
@@ -1289,8 +1369,9 @@ def create_app(config: dict | None = None) -> Flask:
         """Context-scoped assistant chat. Only user-selected data is attached."""
         data = request.get_json(silent=True) or {}
         message = str(data.get("message") or "").strip()
-        if not message or len(message) > 4000:
-            return jsonify(ok=False, error="Tin nhắn không hợp lệ"), 400
+        if len(message) > 4000:
+            out = {"ok": False, "error": "Tin nhắn không hợp lệ", "state": "FAILED"}
+            return jsonify(out), 400
         # Validate EVERY request field BEFORE claiming the single AI slot; a
         # malformed value must never wedge the lifecycle in PREPARING (D2).
         try:
@@ -1337,6 +1418,12 @@ def create_app(config: dict | None = None) -> Flask:
             out = run.public()
             out.update(ok=False, error="Một tác vụ AI đang xử lý. Chờ tác vụ hiện tại kết thúc.",
                        error_class="BUSY", duplicate_suppressed=True)
+            return jsonify(out), 409
+        if run and run.state in ("CANCELLING", "CANCELLED", "RECONCILING", "UNKNOWN"):
+            out = run.public()
+            out.update(ok=False, error="Tác vụ đã được hủy hoặc đang đối soát.",
+                       error_class="CANCELLED", duplicate_suppressed=True,
+                       request_id=req_id)
             return jsonify(out), 409
         if claim_error == "request_id_conflict":
             return jsonify(ok=False, error=life.request_id_mismatch_message(),
@@ -1460,49 +1547,19 @@ def create_app(config: dict | None = None) -> Flask:
                          f"reviews={len(rr)}; coverage=local_only")
 
         life.transition(conn(), task_id, "PREPARING")
-        from app.ai.task_router import recent_history, trim_context, estimate_tokens
+        import re
+        from app.ai.task_router import recent_history, trim_context, estimate_tokens, task_kind, try_local
         hist = recent_history(conn(), cid, message)
         if hist:
             parts.append("Hội thoại gần đây:\n" + hist)
-        s = ai_settings()
-        # Deterministic local pre-router: arithmetic and internal lookups
-        # never need a generation call, so never escalate them to an agent.
-        import re
-        from app.ai.task_router import task_kind
+        idem_key = ai_task_key("task|" + req_id)
+        # Deterministic local work is resolved BEFORE model verification: a
+        # zero-token arithmetic/data query must never depend on a model catalog.
         local_hint = bool(re.search(
             r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d|roi|hoàn vốn|"
             r"tìm sản phẩm|tra cứu sản phẩm|sắp xếp sản phẩm|lọc sản phẩm|thống kê sản phẩm|"
             r"trùng sản phẩm|đếm sản phẩm", message.lower()))
-        from app.ai import dual_agent as dual
-        route_decision = dual.route(message, request_mode,
-                                    local_hint=bool(local_hint))
-        agent_id = route_decision.agent_id or dual.AGENT_FAST
-        agent = app.config["AI_AGENTS"][agent_id]
-        # The route is local/deterministic (zero LLM calls); the selected policy
-        # must shape both the context budget and the outbound model binding.
-        mode = AI_MODES.get(s.get("ai_mode", "ECO"), AI_MODES["ECO"])
-        # Task-specific ceilings: never spend the full mode budget by default.
-        low = message.lower()
-        TASK_CAPS = {"chat": (1000, 500), "product": (2000, 800), "review": (3000, 800),
-                     "content": (2000, 1200), "compare": (3000, 1000)}
-        cap_in, cap_out = TASK_CAPS["product"] if "phân tích sản phẩm" in low else \
-                          TASK_CAPS["review"] if any(k in low for k in ("review", "đánh giá")) else \
-                          TASK_CAPS["content"] if any(k in low for k in ("viết", "kịch bản", "nội dung")) else \
-                          TASK_CAPS["compare"] if "so sánh" in low else TASK_CAPS["chat"]
-        parts.append(f"Ngân sách ngữ cảnh: {min(mode['input'], cap_in)} tokens (chế độ {s.get('ai_mode','ECO')}).")
-        ctx_text, truncated = trim_context(parts, min(mode["input"], cap_in))
-        if truncated:
-            ctx_text += "\n[CẢNH BÁO: ngữ cảnh đã được cắt gọn để giữ ngân sách. Không kết luận chắc chắn khi thiếu dữ liệu.]"
-        max_out = min(requested_out or int(s["max_tokens"]), mode["output"],
-                      cap_out, agent.max_output_tokens)
-        cap_in = min(cap_in, agent.max_input_tokens)
-        system = agent.instructions
-        if data.get("confirm_deep") is not True and s.get("ai_mode") == "DEEP" and mode["output"] > 1500:
-            max_out = min(max_out, 1500)  # DEEP needs explicit confirmation for larger output
-
-        idem_key = ai_task_key("task|" + req_id)
         if message.startswith("/calc ") or task_kind(message) == "LOCAL_ONLY" or local_hint:
-            from app.ai.task_router import try_local
             local = try_local(message, conn(), cid, product_id if "product" in contexts else None)
             if local is not None:
                 payload = {"ok": True, "text": local, "provider": "local",
@@ -1527,6 +1584,100 @@ def create_app(config: dict | None = None) -> Flask:
                 life.finish(conn(), task_id, result=payload)
                 return jsonify(payload)
 
+        s = ai_settings()
+        # Deterministic local pre-router: arithmetic and internal lookups
+        # never need a generation call, so never escalate them to an agent.
+        import re
+        from app.ai.task_router import task_kind
+        local_hint = bool(re.search(
+            r"(?:hoa hồng|commission)\s*\d+(?:\.\d+)?\s*%|lợi nhuận\s+\d|roi|hoàn vốn|"
+            r"tìm sản phẩm|tra cứu sản phẩm|sắp xếp sản phẩm|lọc sản phẩm|thống kê sản phẩm|"
+            r"trùng sản phẩm|đếm sản phẩm", message.lower()))
+        from app.ai import dual_agent as dual
+        from app.ai.model_selection import normalize_entries, resolve_role, select_models
+        from app.ai.connection_store import composite_model_key as _cmk
+        preferred_agent = str(data.get("agent_id") or "") or None
+        route_decision = dual.route(message, request_mode,
+                                    local_hint=bool(local_hint),
+                                    preferred_agent=preferred_agent)
+        agent_id = route_decision.agent_id or dual.AGENT_FAST
+        surface = str(data.get("surface") or "").strip().lower()
+        role = "studio" if surface == "studio" else (
+            "research" if agent_id == dual.AGENT_RESEARCH else "fast")
+        instr_agent_id = dual.AGENT_FAST if role == "studio" else agent_id
+        # Model identity is (connection_id, model_id). Only catalogue entries
+        # (discovered or manually registered) may back a generation; a bare
+        # configured string is never proof and never silently rerouted.
+        orch = connections()
+        try:
+            registry_rows = registry_entries()
+        except Exception:  # noqa: BLE001 - fall back to raw registry rows
+            registry_rows = [m for c in orch.active_connections()
+                             for m in orch.store.list_models(c.connection_id, recent_only=True)]
+        entries = normalize_entries(registry_rows)
+        by_key = {e["key"]: e for e in entries}
+        routing_mode = "role_binding"
+        bound_model = None
+        manual_key = str(data.get("model_key") or "").strip()
+        if not manual_key and data.get("connection_id") and data.get("model_id"):
+            manual_key = _cmk(str(data.get("connection_id")), str(data.get("model_id")))
+        elif not manual_key and data.get("model_id") and data.get("connection_id") is None \
+                and data.get("manual_model") is True:
+            manual_key = str(data.get("model_id"))
+        if manual_key:
+            if "|" in manual_key:
+                bound_model = by_key.get(manual_key)
+            else:  # bare manual ID: only unambiguous across connections
+                hits = [e for e in entries if e["model_id"] == manual_key]
+                bound_model = hits[0] if len(hits) == 1 else None
+            if not bound_model:
+                out = {"ok": False, "error": "Model đã chọn không có trong danh mục đã khám phá.",
+                       "error_class": "MODEL_NOT_REGISTERED", "state": "FAILED",
+                       "task_id": task_id, "request_id": req_id, "hardcoded": False}
+                life.finish(conn(), task_id, result=out, error_class="MODEL_NOT_REGISTERED",
+                            error=out["error"], state="FAILED")
+                return jsonify(out), 400
+            routing_mode = "manual"
+        else:
+            bound_model = resolve_role(entries, s, role)
+            if not bound_model:
+                # Automatic routing (Desktop/Studio picker "Tự động" and the
+                # Extension): deterministic heuristic over the live catalogue.
+                auto = select_models(entries, settings=None)
+                bound_model = auto.research if role == "research" else auto.fast
+                routing_mode = "auto"
+        if not bound_model or not bound_model.get("model_id"):
+            out = {"ok": False, "error": "Chưa có model khả dụng. Kết nối API và tải danh sách model thực tế.",
+                   "error_class": "NO_MODEL", "state": "FAILED", "task_id": task_id,
+                   "request_id": req_id, "hardcoded": False}
+            life.finish(conn(), task_id, result=out, error_class="NO_MODEL",
+                        error=out["error"], state="FAILED")
+            return jsonify(out), 503
+        agent = app.config["AI_AGENTS"][instr_agent_id]
+        if bound_model and bound_model.get("model_id"):
+            agent = replace(agent, model=bound_model["model_id"])
+        # The route is local/deterministic (zero LLM calls); the selected policy
+        # must shape both the context budget and the outbound model binding.
+        mode = AI_MODES.get(s.get("ai_mode", "ECO"), AI_MODES["ECO"])
+        # Task-specific ceilings: never spend the full mode budget by default.
+        low = message.lower()
+        TASK_CAPS = {"chat": (1000, 500), "product": (2000, 800), "review": (3000, 800),
+                     "content": (2000, 1200), "compare": (3000, 1000)}
+        cap_in, cap_out = TASK_CAPS["product"] if "phân tích sản phẩm" in low else \
+                          TASK_CAPS["review"] if any(k in low for k in ("review", "đánh giá")) else \
+                          TASK_CAPS["content"] if any(k in low for k in ("viết", "kịch bản", "nội dung")) else \
+                          TASK_CAPS["compare"] if "so sánh" in low else TASK_CAPS["chat"]
+        parts.append(f"Ngân sách ngữ cảnh: {min(mode['input'], cap_in)} tokens (chế độ {s.get('ai_mode','ECO')}).")
+        ctx_text, truncated = trim_context(parts, min(mode["input"], cap_in))
+        if truncated:
+            ctx_text += "\n[CẢNH BÁO: ngữ cảnh đã được cắt gọn để giữ ngân sách. Không kết luận chắc chắn khi thiếu dữ liệu.]"
+        max_out = min(requested_out or int(s["max_tokens"]), mode["output"],
+                      cap_out, agent.max_output_tokens)
+        cap_in = min(cap_in, agent.max_input_tokens)
+        system = agent.instructions
+        if data.get("confirm_deep") is not True and s.get("ai_mode") == "DEEP" and mode["output"] > 1500:
+            max_out = min(max_out, 1500)  # DEEP needs explicit confirmation for larger output
+
         user_text = message
         if ctx_text:
             user_text = "Dữ liệu được người dùng cho phép:\n" + ctx_text + "\n\nCâu hỏi: " + message
@@ -1547,42 +1698,134 @@ def create_app(config: dict | None = None) -> Flask:
         life.transition(conn(), task_id, "CONNECTING")
         reservation_id = "res-" + ai_task_key(f"{task_id}|{req_id}")
         life.bind_reservation(conn(), task_id, reservation_id)
-        # Bind the agent's model on the manager's configured provider, but do
-        # so only for the duration of a REAL outbound call. Cache hits must
-        # keep the manager's canonical cache identity; unknown outcomes must
-        # not leave a provider mutated. Shared gateway state is preserved.
+        # Execute through the EXACT connection bound to the resolved model.
+        # Legacy conn-legacy shares the manager's genzshop provider (possibly
+        # mutated only for this call); any other connection uses a per-request
+        # provider view built by the orchestrator — shared providers are never
+        # mutated and the manager never falls back to a different provider.
         bound = app.config["AI_AGENTS"][agent_id]
-        gateway_provider = manager.get("genzshop") or (
-            manager.providers[0] if getattr(manager, "providers", None) else None)
-        original_model = getattr(gateway_provider, "model", "") if gateway_provider is not None else None
+        selected_connection = str(bound_model.get("connection_id") or "")
+        selected_model = str(bound_model.get("model_id") or "")
+        selected_provider_type = str(bound_model.get("provider_type") or "")
+        selected_provider_name = str(bound_model.get("provider_name") or "")
+        reasoning_level = str(data.get("reasoning_level") or "auto").strip().lower()
+        if reasoning_level not in ("auto", "low", "medium", "high", "extra_high"):
+            reasoning_level = "auto"
+        gateway_provider = None
+        original_model = None
+        view_name = None
+        try:
+            particular_provider, particular_record = orch.provider(
+                selected_connection, model=selected_model)
+        except Exception:  # noqa: BLE001 - resolve_provider failure is fail-closed below
+            particular_provider, particular_record = None, None
+        if selected_connection == "conn-legacy":
+            gateway_provider = manager.get("genzshop") or (
+                manager.providers[0] if getattr(manager, "providers", None) else None)
+            # Keep the exact provider the tests/manager registered; only bind
+            # its model for this call and restore afterwards.
+            original_model = getattr(gateway_provider, "model", "") if gateway_provider is not None else None
+            if gateway_provider is not None:
+                gateway_provider.model = selected_model
+            if particular_record is not None:
+                selected_provider_type = selected_provider_type or particular_record.provider_type
+        elif particular_provider is not None:
+            gateway_provider = particular_provider
+            # UniversalProvider.name is always "genzshop"; give the view a
+            # unique name so the manager selects ONLY this connection and the
+            # cache key (provider name + model + identity) stays distinct.
+            view_name = f"conn:{selected_connection}"
+            gateway_provider.name = view_name
+            manager.register_view(gateway_provider)
+        else:
+            out = {"ok": False, "error": "Connection đã bind không khả dụng; không tự chuyển provider.",
+                   "error_class": "CONNECTION_UNAVAILABLE", "state": "FAILED",
+                   "task_id": task_id, "request_id": req_id,
+                   "connection_id": selected_connection, "model_id": selected_model,
+                   "provider_type": selected_provider_type}
+            life.finish(conn(), task_id, result=out, error_class="CONNECTION_UNAVAILABLE",
+                        error=out["error"], state="FAILED")
+            return jsonify(out), 503
+        exec_provider_name = getattr(gateway_provider, "name", "") if gateway_provider is not None else ""
         if gateway_provider is not None:
-            gateway_provider.model = bound.model
-        should_call = manager.will_generate(prompt, max_out, "genzshop")
-        if should_call:
-            life.mark_generation(conn(), task_id)
+            try:
+                advance_gateway = manager.will_generate(prompt, max_out, exec_provider_name)
+            except Exception:  # noqa: BLE001
+                advance_gateway = False
+            if advance_gateway:
+                life.mark_generation(conn(), task_id)
         life.transition(conn(), task_id, "GENERATING")
         try:
+            # Provider name/type for usage ledger comes from the BOUND
+            # connection (never inferred from another provider).
+            if not selected_provider_name:
+                from app.ai.connections import PROVIDER_TYPES as _PT
+                _spec = _PT.get(selected_provider_type)
+                selected_provider_name = _spec.label if _spec else (selected_provider_type or "genzshop")
             result = manager.complete(
-                prompt, prefer=gateway_provider.name if gateway_provider is not None else "genzshop", max_tokens=max_out,
+                prompt, prefer=exec_provider_name, max_tokens=max_out,
                 allow_fallback=False, use_cache=True,
                 max_input_tokens=min(mode["input"], cap_in),
                 meta=dict(task_id=task_id, request_id=req_id,
                           reservation_id=reservation_id,
                           conversation_id=str(cid or ""), module="ai_chat",
-                          agent_id=agent_id, agent_model=bound.model))
+                          agent_id=agent_id, role=role,
+                          agent_model=selected_model,
+                          connection_id=selected_connection,
+                          provider_type=selected_provider_type,
+                          protocol=selected_provider_type or "anthropic",
+                          provider_name=selected_provider_name,
+                          reasoning_level=reasoning_level))
         except Exception as exc:  # noqa: BLE001 - never leave the task stuck
             out = {"ok": False, "error": str(exc)[:200], "error_class": "NETWORK_ERROR",
                    "state": "UNKNOWN", "task_id": task_id, "request_id": req_id,
+                   "connection_id": selected_connection, "model_id": selected_model,
+                   "provider": selected_provider_name, "provider_type": selected_provider_type,
                    "risk_note": "Gateway outcome unknown; token có thể đã phát sinh."}
             life.reconcile_unknown(conn(), task_id, error_class="NETWORK_ERROR", error=out["error"])
             return jsonify(out), 400
         finally:
-            if gateway_provider is not None:
+            if view_name:
+                manager.unregister_view(view_name)
+            elif selected_connection == "conn-legacy" and gateway_provider is not None:
                 gateway_provider.model = original_model
+        reported_model = str(getattr(result, "model", "") or selected_model)
+        exec_provider_display = selected_provider_name or result.provider or exec_provider_name
+        execution = {
+            "connection_id": selected_connection,
+            "provider": exec_provider_display,
+            "provider_name": exec_provider_display,
+            "provider_type": selected_provider_type,
+            "model": reported_model,
+            "model_id": reported_model,
+            "agent_id": agent_id,
+            "agent_name": agent.display_name if role != "studio" else "Multimodal Studio",
+            "role": role,
+            "routing_mode": routing_mode,
+            "reasoning_level": reasoning_level,
+            "reasoning_tokens": int(getattr(result, "reasoning_tokens", 0) or 0),
+            "input_tokens": int(result.input_tokens or 0),
+            "output_tokens": int(result.output_tokens or 0),
+            "cached_tokens": int(getattr(result, "cached_tokens", 0) or 0),
+            "cost": getattr(result, "cost", None),
+            "status": "COMPLETED" if result.ok and not result.mock else "FAILED",
+            "latency_ms": int(result.latency_ms or 0),
+            "cached": bool(result.cached),
+            "request_id": result.request_id or req_id,
+            "model_key": f"{selected_connection}|{selected_model}",
+        }
         payload = {"ok": result.ok and not result.mock, "text": result.text,
-                   "model": result.model or agent.model, "provider": result.provider,
+                   "model": reported_model, "model_id": reported_model,
+                   "provider": exec_provider_display, "provider_name": exec_provider_display,
+                   "provider_type": selected_provider_type,
+                   "connection_id": selected_connection,
+                   "model_key": execution["model_key"],
+                   "execution": execution,
+                   "reasoning_level": reasoning_level,
+                   "reasoning_tokens": execution["reasoning_tokens"],
                    "cached": result.cached, "mock": result.mock,
-                   "agent_id": agent_id, "agent_name": agent.display_name,
+                   "agent_id": agent_id, "agent_name": execution["agent_name"],
+                   "role": role,
                    "route": route_decision.public(),
                    "max_tokens": max_out, "mode": s.get("ai_mode", "ECO"),
                    "request_mode": request_mode, "data_version": research_version,
@@ -1623,7 +1866,8 @@ def create_app(config: dict | None = None) -> Flask:
             life.mark_transport_cancelled(conn(), task_id)
             out = {"ok": False, "error": "Đã hủy trước khi phản hồi đến; gateway có thể đã hoàn tất.",
                    "error_class": "CANCELLED", "state": "UNKNOWN", "task_id": task_id,
-                   "request_id": req_id, "risk_note": "Phản hồi đến muộn sau cancel; không lưu final message."}
+                   "request_id": req_id, "execution": execution,
+                   "risk_note": "Phản hồi đến muộn sau cancel; không lưu final message."}
             life.finish(conn(), task_id, result=out, error_class="CANCELLED",
                         error=out["error"], state="UNKNOWN")
             return jsonify(out), 409
@@ -1632,8 +1876,9 @@ def create_app(config: dict | None = None) -> Flask:
                 c = conn()
                 db.execute(c, "INSERT INTO ai_messages (conversation_id, role, content, model, input_tokens, output_tokens, created_at) VALUES (?,?,?,?,?,?,?)",
                            (cid, "user", message, "", 0, 0, _now()))
-                db.execute(c, "INSERT INTO ai_messages (conversation_id, role, content, model, input_tokens, output_tokens, created_at) VALUES (?,?,?,?,?,?,?)",
-                           (cid, "assistant", result.text, result.model, result.input_tokens, result.output_tokens, _now()))
+                db.execute(c, "INSERT INTO ai_messages (conversation_id, role, content, model, input_tokens, output_tokens, metadata_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                           (cid, "assistant", result.text, reported_model, result.input_tokens, result.output_tokens,
+                            json.dumps(execution, ensure_ascii=False), _now()))
                 db.execute(c, "UPDATE ai_conversations SET updated_at=? WHERE id=?", (_now(), cid))
             except Exception as exc:  # noqa: BLE001
                 app.logger.warning("chat history write failed: %s", type(exc).__name__)
@@ -2492,35 +2737,266 @@ def create_app(config: dict | None = None) -> Flask:
                        state=ok_state.status, latency_ms=result.latency_ms,
                        message="Gemini AI đã được kích hoạt thành công")
 
+    from app.ai.model_selection import normalize_entries, select_models
+    from app.ai.connection_store import ROLE_AGENTS, composite_model_key, parse_model_key
+
+    def registry_entries(*, enabled_only: bool = True) -> list[dict]:
+        orch = connections()
+        records = orch.store.list(enabled_only=enabled_only)
+        providers = {c.connection_id: c for c in records}
+        from app.ai.connections import PROVIDER_TYPES
+        rows: list[dict] = []
+        for rec in records:
+            for m in orch.store.list_models(rec.connection_id):
+                row = dict(m)
+                row["connection_name"] = rec.name
+                row["provider_type"] = rec.provider_type
+                row["provider_name"] = (PROVIDER_TYPES.get(rec.provider_type) or type(
+                    "P", (), {"label": rec.provider_type})()).label
+                row["key"] = composite_model_key(rec.connection_id, m["model_id"])
+                row["verified"] = bool(rec.verified_at or row.get("verified"))
+                rows.append(row)
+        return rows
+
+    def binding_body() -> dict:
+        s = ai_settings()
+        out = {}
+        for role in ROLE_AGENTS:
+            key = s.get(f"{role}_model_identity") or ""
+            cid, mid = parse_model_key(key)
+            out[role] = {"connection_id": cid, "model_id": mid, "key": key,
+                         "legacy_model_id": s.get(f"{role}_model") or ""}
+        return out
+
+    def model_catalog_body() -> dict:
+        rows = registry_entries()
+        return {"ok": True, "models": normalize_entries(rows), "bindings": binding_body(),
+                "hardcoded": False, "source": "dynamic_registry"}
+
+    @app.get("/api/ai/model-catalog")
+    def ai_model_catalog():
+        """Grouped model catalog from active connections; no hardcoded models."""
+        return jsonify(model_catalog_body())
+
+    @app.post("/api/ai/model-bindings")
+    def ai_model_bindings_update():
+        """Assign exact models to agent roles and Studio.
+
+        Only compound `connection_id|model_id` values present in the live
+        registry are accepted. Unknown/undiscovered IDs are rejected, never
+        silently invented or routed.
+        """
+        data = request.get_json(silent=True) or {}
+        rows = registry_entries()
+        by_key = {r["key"]: r for r in rows}
+        updates: dict[str, str] = {}
+        for role in ROLE_AGENTS:
+            if role not in data:
+                continue
+            value = str(data.get(role) or "").strip()
+            if not value:
+                updates[f"{role}_model_identity"] = ""
+                updates[f"{role}_model"] = ""
+                continue
+            cid, mid = parse_model_key(value)
+            key = composite_model_key(cid, mid)
+            entry = by_key.get(key)
+            if not cid or not mid or not entry:
+                return jsonify(ok=False, error=f"{role}: model_not_registered",
+                               error_class="INVALID_REQUEST"), 400
+            updates[f"{role}_model_identity"] = key
+            updates[f"{role}_model"] = mid
+        if not updates:
+            return jsonify(ok=False, error="no_role_binding_supplied",
+                           error_class="INVALID_REQUEST"), 400
+        for key, value in updates.items():
+            set_setting(f"ai_{key}", value)
+        invalidate_agent_verification()
+        app.config.pop("AI_CONNECTIONS", None)
+        selection = select_models(rows, ai_settings())
+        return jsonify(ok=True, bindings=binding_body(),
+                       selection=selection.public(), models=normalize_entries(rows))
+
+    @app.get("/api/ai/model-selection")
+    def ai_model_selection():
+        """Role assignment from the live registry. No hardcoded picker entries."""
+        s = ai_settings()
+        rows = registry_entries()
+        selection = select_models(rows, settings=s)
+        return jsonify(ok=True, selection=selection.public(), bindings=binding_body(),
+                       models=normalize_entries(rows), hardcoded=False)
+
+    @app.get("/api/ai/connections")
+    def ai_connections_list():
+        """Connection metadata only. Credentials are never returned."""
+        orch = connections()
+        out = [orch.public(c) for c in orch.active_connections()]
+        return jsonify(ok=True, connections=out,
+                       default_connection_id=get_setting("ai_default_connection", "conn-legacy"))
+
+    @app.post("/api/ai/connections")
+    def ai_connections_create():
+        data = request.get_json(silent=True) or {}
+        try:
+            record = connections().create(
+                name=data.get("name", ""), provider_type=data.get("provider_type", ""),
+                base_url=data.get("base_url", ""), auth_mode=data.get("auth_mode", ""),
+                default_model=data.get("default_model", "") or "",
+                connection_id=data.get("connection_id", "") or "")
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc), error_class="config"), 400
+        app.config.pop("AI_CONNECTIONS", None)
+        return jsonify(ok=True, connection=connections().public(record)), 201
+
+    @app.post("/api/ai/connections/<cid>/key")
+    def ai_connections_key(cid):
+        data = request.get_json(silent=True) or {}
+        key = data.get("api_key", "")
+        if not key:
+            return jsonify(ok=False, error="api_key required"), 400
+        try:
+            result = connections().save_key(cid, key)
+        except (KeyError, ValueError) as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, **result)
+
+    @app.delete("/api/ai/connections/<cid>/key")
+    def ai_connections_key_delete(cid):
+        from app.ai import connections as cr
+        orch = connections()
+        record = orch.record(cid)
+        if not record:
+            return jsonify(ok=False, error="connection_not_found"), 404
+        if cid == "conn-legacy":
+            ai_secrets.delete_api_key(secret_path())
+        else:
+            cr.delete_connection_key(db_path, cid)
+        return jsonify(ok=True, key_configured=False)
+
+    @app.post("/api/ai/connections/<cid>/models/refresh")
+    def ai_connections_refresh(cid):
+        result = connections().discover(cid)
+        if not result.get("ok"):
+            return jsonify(ok=False, error=result.get("error", "discovery_failed"),
+                           models=result.get("models", [])), 200
+        return jsonify(ok=True, models=result["models"], source="provider_discovery",
+                       hardcoded=False)
+
+    @app.get("/api/ai/connections/<cid>/models")
+    def ai_connections_models(cid):
+        return jsonify(ok=True, models=connections().store.list_models(cid),
+                       source="dynamic_registry", hardcoded=False)
+
+    @app.post("/api/ai/connections/<cid>/approve-endpoint")
+    def ai_connections_approve(cid):
+        data = request.get_json(silent=True) or {}
+        if data.get("confirm") is not True:
+            return jsonify(ok=False, error="confirm_required"), 400
+        from urllib.parse import urlsplit
+        record = connections().record(cid)
+        if not record:
+            return jsonify(ok=False, error="connection_not_found"), 404
+        host = (urlsplit(record.base_url).hostname or "").lower().rstrip(".")
+        from app.ai.connections import approve_custom_host
+        if not approve_custom_host(host):
+            return jsonify(ok=False, error="invalid_endpoint_host"), 400
+        try:
+            connections().approve(cid, confirm=True)
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, approved_host=host, note="Credential chỉ gửi tới origin đã phê duyệt")
+
+    @app.post("/api/ai/connections/<cid>/verify")
+    def ai_connections_verify(cid):
+        data = request.get_json(silent=True) or {}
+        state, result = connections().verify(cid, data.get("model", "") or "")
+        body = {"ok": result.ok and not getattr(result, "mock", False),
+                "state": state.status, "label": connection_label(state.status),
+                "model": result.model, "error": result.error,
+                "error_class": result.error_class, "latency_ms": result.latency_ms,
+                "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                "reasoning_tokens": getattr(result, "reasoning_tokens", 0),
+                "cached_tokens": getattr(result, "cached_tokens", 0)}
+        return jsonify(body), (200 if body["ok"] else 400)
+
+    @app.get("/api/ai/connections/<cid>")
+    def ai_connections_get(cid):
+        record = connections().record(cid)
+        if not record:
+            return jsonify(ok=False, error="connection_not_found"), 404
+        return jsonify(ok=True, connection=connections().public(record))
+
+    @app.post("/api/ai/connections/<cid>/default")
+    def ai_connections_default(cid):
+        if not connections().record(cid):
+            return jsonify(ok=False, error="connection_not_found"), 404
+        set_setting("ai_default_connection", cid)
+        app.config.pop("AI_CONNECTIONS", None)
+        return jsonify(ok=True, default_connection_id=cid)
+
+    @app.post("/api/ai/connections/<cid>/disable")
+    def ai_connections_disable(cid):
+        if not connections().record(cid):
+            return jsonify(ok=False, error="connection_not_found"), 404
+        connections().store.update(cid, enabled=False)
+        app.config.pop("AI_CONNECTIONS", None)
+        return jsonify(ok=True)
+
+    @app.delete("/api/ai/connections/<cid>")
+    def ai_connections_delete(cid):
+        if not connections().delete(cid):
+            return jsonify(ok=False, error="connection_not_found_or_protected"), 400
+        app.config.pop("AI_CONNECTIONS", None)
+        return jsonify(ok=True)
+
+    @app.get("/api/ai/connections/providers/capabilities")
+    def ai_provider_capabilities():
+        from app.ai.connections import PROVIDER_TYPES
+        return jsonify(ok=True, providers=[{
+            "provider_type": p.provider_type, "label": p.label,
+            "models_path": p.models_path, "chat_path": p.chat_path,
+            "auth_modes": list(p.auth_modes), "reasoning_style": p.reasoning_style,
+            "discovery": p.discovery,
+        } for p in PROVIDER_TYPES.values()])
+
     @app.get("/api/ai/models")
     def ai_models():
-        """Query the gateway's /v1/models when supported. Read-only, no key echoed."""
-        key = ai_secrets.load_api_key(secret_path())
-        if not key:
-            return jsonify(ok=False, error="Chưa có API key", models=[]), 400
-        from app.ai.manager import _opener
-        import urllib.error
-        import urllib.request
-        settings = ai_settings()
-        # Same allowlist + HTTPS rule as activation: never send the key elsewhere.
-        from urllib.parse import urlparse
-        parsed = urlparse(settings["base_url"])
-        if parsed.hostname not in AI_ALLOWED_HOSTS or parsed.scheme != "https":
-            return jsonify(ok=False, error="Gateway chưa được phê duyệt", models=[]), 400
-        url = settings["base_url"].rstrip("/") + "/v1/models"
-        req = urllib.request.Request(url, headers={
-            "Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01",
-            "User-Agent": "afftool/0.3"})
+        """Dynamic catalog from stored connections. No hardcoded model list."""
+        cid = request.args.get("connection_id") or get_setting("ai_default_connection", "conn-legacy")
+        orch = connections()
+        record = orch.record(cid)
+        if not record:
+            return jsonify(ok=False, error="connection_not_found", models=[]), 400
+        stored = orch.store.list_models(cid)
+        if stored:
+            return jsonify(ok=True, models=[m["model_id"] for m in stored],
+                           source="dynamic_registry", connection_id=cid,
+                           hardcoded=False)
+        discovered = orch.discover(cid)
+        if discovered.get("ok"):
+            return jsonify(ok=True, models=[m["model_id"] for m in discovered["models"]],
+                           source="provider_discovery", connection_id=cid,
+                           hardcoded=False)
+        return jsonify(ok=False, error=discovered.get("error", "discovery_unavailable"),
+                       models=[], connection_id=cid, hardcoded=False), 200
+
+    @app.post("/api/ai/models/manual")
+    def ai_models_manual():
+        """Manual Model ID fallback; requires verification before use."""
+        data = request.get_json(silent=True) or {}
+        cid = data.get("connection_id") or get_setting("ai_default_connection", "conn-legacy")
+        from app.ai.dual_agent import validate_model_id
         try:
-            with _opener.open(req, timeout=15) as resp:
-                data = json.loads(resp.read(64_000).decode(errors="replace"))
-            items = data.get("data") if isinstance(data, dict) else None
-            models = [m.get("id") for m in items or [] if isinstance(m, dict) and m.get("id")]
-            return jsonify(ok=True, models=models)
-        except urllib.error.HTTPError as exc:
-            return jsonify(ok=False, error=f"HTTP {exc.code}", models=[]), 200
-        except Exception as exc:  # noqa: BLE001
-            return jsonify(ok=False, error=str(exc)[:150], models=[]), 200
+            model_id = validate_model_id(data.get("model_id", ""))
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        if not connections().record(cid):
+            return jsonify(ok=False, error="connection_not_found"), 400
+        connections().store.upsert_models(cid, [{"model_id": model_id,
+                                                  "display_name": model_id}],
+                                          source="manual")
+        return jsonify(ok=True, model_id=model_id, connection_id=cid,
+                       state="UNVERIFIED", hardcoded=False)
 
     @app.post("/api/ai/disconnect")
     def ai_disconnect():
@@ -2697,15 +3173,28 @@ def create_app(config: dict | None = None) -> Flask:
         # Command Center stage counts - real status columns, never invented
         st = db.query(c, "SELECT data_status AS s, COUNT(*) AS n FROM products GROUP BY data_status")
         content_st = db.query(c, "SELECT status, COUNT(*) AS n FROM content_items GROUP BY status")
-        perf = db.query(c, """SELECT COUNT(DISTINCT p.content_item_id) AS tracked,
-                                      COALESCE(SUM(p.views),0) AS views, COALESCE(SUM(p.clicks),0) AS clicks
-                               FROM content_performance p
-                               JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                     GROUP BY content_item_id) latest ON p.id = latest.mid""")[0]
-        views_by_item = db.query(c, """SELECT p.content_item_id, p.views FROM content_performance p
-                                       JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
-                                             GROUP BY content_item_id) latest ON p.id = latest.mid""")
-        good = [r for r in views_by_item if (r["views"] or 0) >= GOOD_VIDEO_MIN_VIEWS]
+        # Directive 023 AUD-010: a period label must use snapshots INSIDE the
+        # window. Cumulative latest snapshots are labelled separately and never
+        # presented as weekly/monthly interval metrics.
+        perf_window = db.query(c, """SELECT COUNT(DISTINCT p.content_item_id) AS tracked,
+                                            COALESCE(SUM(p.views),0) AS views, COALESCE(SUM(p.clicks),0) AS clicks
+                                     FROM content_performance p
+                                     JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                           WHERE recorded_at >= ? AND recorded_at < ?
+                                           GROUP BY content_item_id) latest ON p.id = latest.mid""",
+                               (since, until))[0]
+        window_views = db.query(c, """SELECT p.content_item_id, p.views FROM content_performance p
+                                      JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                            WHERE recorded_at >= ? AND recorded_at < ?
+                                            GROUP BY content_item_id) latest ON p.id = latest.mid""",
+                                (since, until))
+        good = [r for r in window_views if (r["views"] or 0) >= GOOD_VIDEO_MIN_VIEWS]
+        perf_cumulative = db.query(c, """SELECT COUNT(DISTINCT p.content_item_id) AS tracked,
+                                                COALESCE(SUM(p.views),0) AS views, COALESCE(SUM(p.clicks),0) AS clicks
+                                         FROM content_performance p
+                                         JOIN (SELECT content_item_id, MAX(id) AS mid FROM content_performance
+                                               GROUP BY content_item_id) latest ON p.id = latest.mid""")[0]
+        interval_available = bool(perf_window["tracked"])
         read = dashboard_read_model(c, since, until)
         return jsonify(period=period, since=since, until=until, products=read["products_total"],
                        watched_products=read["watched_total"],
@@ -2722,9 +3211,14 @@ def create_app(config: dict | None = None) -> Flask:
                                                     "WHERE status='active'")[0]["n"],
                        published_videos=db.query(c, "SELECT COUNT(*) AS n FROM content_items "
                                                      "WHERE status='published'")[0]["n"],
-                       performance={"tracked_videos": perf["tracked"], "views": perf["views"],
-                                    "clicks": perf["clicks"], "good_videos": len(good),
-                                    "good_threshold_views": 1000, "window": {"since": since, "until": until}},
+                       performance={"tracked_videos": perf_window["tracked"], "views": perf_window["views"],
+                                    "clicks": perf_window["clicks"], "good_videos": len(good),
+                                    "good_threshold_views": 1000,
+                                    "interval_available": interval_available,
+                                    "cumulative": {"tracked_videos": perf_cumulative["tracked"],
+                                                   "views": perf_cumulative["views"],
+                                                   "clicks": perf_cumulative["clicks"]},
+                                    "window": {"since": since, "until": until}},
                        kpi_preview={"open_tasks": read["open_tasks_preview"],
                                     "analyses": read["analyses_preview"]},
                        finance={"accumulated_commission": fin["commission"]["net_confirmed"],
@@ -3226,6 +3720,49 @@ def create_app(config: dict | None = None) -> Flask:
         result["review_ids_used"] = [r["id"] for r in reviews]
         return jsonify(result), (200 if result.get("ok") else 400)
 
+    # ---------- Official affiliate link engine (no AI request) ----------
+    @app.get("/api/affiliate/capabilities")
+    def affiliate_capabilities():
+        return jsonify({"capabilities": affiliate_api.capability_status()})
+
+    @app.post("/api/affiliate-links/generate")
+    def generate_affiliate_link():
+        token = request.headers.get("X-Extension-Token", "")
+        expected = _pairing_token()
+        if not expected or not secrets.compare_digest(token, expected):
+            return jsonify(error="unauthorized"), 401
+        data = request.get_json(silent=True) or {}
+        product = data.get("product") or {}
+        platform = str(product.get("platform") or "shopee").lower()
+        if platform != "shopee":
+            return jsonify(error="unsupported_platform", tool=affiliate_api.official_tool(platform),
+                           detail="Chỉ Shopee Việt Nam có integration contract được xác minh."), 400
+        origin = str(product.get("product_url") or product.get("canonical_url") or "").strip()
+        idem = str(request.headers.get("Idempotency-Key") or data.get("idempotency_key") or "").strip()
+        if idem:
+            prior = db.query(conn(), "SELECT response FROM ai_request_ledger WHERE key=?",
+                             ("extension_link|" + idem,))
+            if prior:
+                cached = json.loads(prior[0]["response"])
+                if cached and cached.get("ok"):
+                    return jsonify({**cached, "duplicate_suppressed": True}), 200
+        sub_ids = [str(data.get("sub_id") or "").strip(), str(data.get("channel") or "").strip()]
+        result = affiliate_api.generate_shopee_short_link(origin, sub_ids)
+        if not result.get("ok"):
+            status = 503 if result.get("error") in ("not_configured", "shopee_graphql_error") else 400
+            return jsonify(result), status
+        lid = db.execute(conn(), """INSERT INTO affiliate_links
+            (product_id, platform, url, label, created_at)
+            VALUES (?,?,?,?,?)""",
+            (product.get("id"), "shopee", result["shortLink"],
+             str(data.get("channel") or "official:api"), _now()))
+        db.execute(conn(), "UPDATE affiliate_links SET source_url=?, canonical_identity=?, account_scope=?, source=? WHERE id=?",
+                   (origin, str(product.get("canonical_identity") or ""), "current", "official_api", lid))
+        response = {**result, "id": lid, "product_id": product.get("id")}
+        if idem:
+            db.execute(conn(), """INSERT OR IGNORE INTO ai_request_ledger (key,response,created_at)
+                VALUES (?,?,?)""", ("extension_link|" + idem, json.dumps(response), _now()))
+        return jsonify(response), 201
     # ---------- Affiliate links & campaigns (user-supplied only) ----------
     @app.post("/api/affiliate-links")
     def add_affiliate_link():
@@ -3322,13 +3859,22 @@ def create_app(config: dict | None = None) -> Flask:
     @app.post("/api/content-items")
     def create_content_item():
         data = request.get_json(silent=True) or {}
+        status = data.get("status", "idea")
+        if status not in CONTENT_STATUSES:
+            return jsonify(error="invalid status"), 400
+        if status == "published":
+            external = data.get("video_id")
+            if not external or not str(external).strip():
+                return jsonify(error="Cần Video ID/URL bài đã đăng hoặc bằng chứng xác minh trước khi đánh dấu Đã đăng.",
+                               error_class="PUBLICATION_EVIDENCE_REQUIRED"), 400
+            data["publication_evidence"] = data.get("publication_evidence") or "manual_report"
         cid = db.execute(conn(), """INSERT INTO content_items (campaign_id, product_id, draft_id, platform,
-            title, hook, script, cta, video_id, status, publish_date, created_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            title, hook, script, cta, video_id, publication_evidence, status, publish_date, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (data.get("campaign_id"), data.get("product_id"), data.get("draft_id"),
              data.get("platform"), data.get("title"), data.get("hook"), data.get("script"),
-             data.get("cta"), data.get("video_id"), data.get("status", "idea"),
-             data.get("publish_date"), _now(), _now()))
+             data.get("cta"), data.get("video_id"), data.get("publication_evidence"),
+             status, data.get("publish_date"), _now(), _now()))
         return jsonify(id=cid), 201
 
     @app.patch("/api/content-items/<int:cid>")
@@ -3342,13 +3888,28 @@ def create_app(config: dict | None = None) -> Flask:
                 return jsonify(error="invalid status"), 400
             fields["status"] = data["status"]
         for k in ("title", "hook", "script", "cta", "video_id", "publish_date", "platform"):
-            if data.get(k) not in (None, ""):
+            if k in data and (data[k] is None or data[k] == ""):
+                fields[k] = None                       # allow intentional clearing
+            elif data.get(k) not in (None, ""):
                 fields[k] = data[k]
+        if fields.get("status") == "published":
+            row = db.query(conn(), "SELECT video_id, publication_evidence FROM content_items WHERE id=?", (cid,))[0]
+            evidence = data.get("publication_evidence") or row.get("publication_evidence")
+            external = fields.get("video_id", row.get("video_id"))
+            if not external or not str(external).strip():
+                return jsonify(error="Cần Video ID/URL bài đã đăng hoặc bằng chứng xác minh trước khi đánh dấu Đã đăng.",
+                               error_class="PUBLICATION_EVIDENCE_REQUIRED"), 400
+            fields["publication_evidence"] = evidence or "manual_report"
         if not fields:
             return jsonify(error="no fields"), 400
         fields["updated_at"] = _now()
         sets = ", ".join(f"{k}=?" for k in fields)
         db.execute(conn(), f"UPDATE content_items SET {sets} WHERE id=?", [*fields.values(), cid])
+        rows = db.query(conn(), "SELECT * FROM content_items WHERE id=?", (cid,))
+        return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
+
+    @app.get("/api/content-items/<int:cid>")
+    def get_content_item(cid):
         rows = db.query(conn(), "SELECT * FROM content_items WHERE id=?", (cid,))
         return jsonify(rows[0]) if rows else (jsonify(error="not found"), 404)
 
@@ -3739,6 +4300,242 @@ def create_app(config: dict | None = None) -> Flask:
         db.execute(conn(), "DELETE FROM content_assets WHERE id=?", (aid,))
         return jsonify(ok=True)
 
+    # ---------- real user-file intake (content-addressed, local only) ----------
+    # Files live next to the user database, never inside the application bundle.
+    # URL-only content_assets rows keep working and are never treated as files.
+    FILE_ROOT = os.path.join(os.path.dirname(db_path), "files")
+    FILE_MIME = {
+        "txt": "text/plain", "md": "text/markdown", "csv": "text/csv",
+        "json": "application/json", "pdf": "application/pdf",
+        "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+        "gif": "image/gif", "webp": "image/webp",
+        "mp4": "video/mp4", "webm": "video/webm", "mov": "video/quicktime",
+        "mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4",
+    }
+
+    def _file_root() -> str:
+        root = os.path.abspath(FILE_ROOT)
+        os.makedirs(root, exist_ok=True)
+        return root
+
+    def _file_path(stored_name: str) -> str:
+        root = _file_root()
+        path = os.path.abspath(os.path.join(root, stored_name))
+        if os.path.commonpath([path, root]) != root:
+            raise ValueError("invalid stored file path")
+        return path
+
+    def _declared_mime(filename: str):
+        ext = (os.path.splitext(filename)[1] or "").lstrip(".").lower()
+        return FILE_MIME.get(ext), ext
+
+    def _sniff_mime(head: bytes, ext: str):
+        """Return actual MIME from signature. Never trust extension alone."""
+        if head.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if head.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if head.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if head.startswith(b"RIFF") and len(head) >= 12:
+            if head[8:12] == b"WEBP":
+                return "image/webp"
+            if head[8:12] == b"WAVE":
+                return "audio/wav"
+            return None
+        if len(head) >= 12 and head[4:8] == b"ftyp":
+            brand = head[8:12]
+            if brand.startswith((b"isom", b"iso2", b"avc1", b"mp41", b"mp42", b"M4V ")):
+                return "video/mp4"
+            if brand.startswith((b"M4A ", b"mp4a")):
+                return "audio/mp4"
+            return None
+        if head.startswith(b"%PDF-"):
+            return "application/pdf"
+        if head.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3")):
+            return "audio/mpeg"
+        if ext in ("txt", "md", "csv", "json"):
+            try:
+                head.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            return FILE_MIME[ext]
+        return None
+
+    def _file_kind(mime: str) -> str:
+        if mime.startswith("image/"):
+            return "image"
+        if mime.startswith("video/"):
+            return "video"
+        if mime.startswith("audio/"):
+            return "audio"
+        if mime in ("application/pdf", "text/plain", "text/markdown",
+                    "text/csv", "application/json"):
+            return "document"
+        return "other"
+
+    def _image_size(path: str):
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                return int(im.size[0]), int(im.size[1])
+        except Exception:  # noqa: BLE001 - unreadable image remains an imported file
+            return None, None
+
+    @app.post("/api/files")
+    def upload_file():
+        """Import a real user file. Multipart only, local origins only.
+
+        Content-addressed storage: identical bytes map to the same payload, so
+        repeated/concurrent imports cannot duplicate the stored file. A unique
+        (content_item_id, sha256, original_name) constraint dedupes DB rows.
+        """
+        f = request.files.get("file")
+        if f is None or not f.filename:
+            return jsonify(error="Chọn file cần import"), 400
+        filename = os.path.basename(str(f.filename)).strip()
+        if not filename or len(filename) > 200:
+            return jsonify(error="Tên file không hợp lệ"), 400
+        declared, ext = _declared_mime(filename)
+        head = f.stream.read(64)
+        f.stream.seek(0)
+        actual = _sniff_mime(head, ext)
+        if actual is None or (declared and actual != declared):
+            return jsonify(error="Định dạng file không được hỗ trợ hoặc không khớp nội dung"), 415
+        mime = actual
+        kind = _file_kind(mime)
+        if kind == "other":
+            return jsonify(error="Loại file không được hỗ trợ"), 415
+
+        limits = dict(app.config.get("UPLOAD_LIMITS_MB") or {})
+        cap_mb = int(limits.get(kind, limits.get("other", 15)))
+        cap_bytes = cap_mb * 1024 * 1024
+        placeholder = hashlib.sha256(str(time.time_ns()).encode()).hexdigest()
+        stored = f"{placeholder[:2]}/{placeholder}.{ext}"
+        tmp = _file_path(stored) + f".tmp.{os.getpid()}"
+        digest = ""
+        try:
+            os.makedirs(os.path.dirname(tmp), exist_ok=True)
+            h = hashlib.sha256()
+            with open(tmp, "wb") as fh:
+                while True:
+                    chunk = f.stream.read(1024 * 1024)
+                    if not chunk: break
+                    fh.write(chunk)
+                    h.update(chunk)
+            size = os.path.getsize(tmp)
+            if not size or size > cap_bytes:
+                os.remove(tmp)
+                return jsonify(error=f"File trống hoặc vượt giới hạn {cap_mb} MB cho {kind}"), 413
+            digest = h.hexdigest()
+            stored = f"{digest[:2]}/{digest}.{ext}"
+            final = _file_path(stored)
+            os.makedirs(os.path.dirname(final), exist_ok=True)
+            if not os.path.exists(final):
+                os.replace(tmp, final)
+            elif os.path.exists(tmp):
+                os.remove(tmp)
+            path = final
+            width, height = _image_size(path) if kind == "image" else (None, None)
+        except Exception:
+            if tmp and os.path.exists(tmp): os.remove(tmp)
+            raise
+
+        label = str(request.form.get("label") or filename).strip()[:200]
+        raw_cid = request.form.get("content_item_id")
+        raw_pid = request.form.get("product_id")
+        raw_replace = request.form.get("replace_id")
+        c = conn()
+        try:
+            cid = int(raw_cid) if raw_cid else None
+            product_id = int(raw_pid) if raw_pid else None
+            replace_id = int(raw_replace) if raw_replace else None
+        except (TypeError, ValueError):
+            return jsonify(error="ID không hợp lệ"), 400
+        if cid and not db.query(c, "SELECT id FROM content_items WHERE id=?", (cid,)):
+            return jsonify(error="content item not found"), 404
+        if replace_id:
+            target = db.query(c, "SELECT * FROM media_files WHERE id=?", (replace_id,))
+            if not target:
+                return jsonify(error="file cần gắn lại không tồn tại"), 404
+            row = target[0]
+            db.execute(c, """UPDATE media_files SET original_name=?, stored_name=?, mime=?,
+                size_bytes=?, width=?, height=?, sha256=?, note='user_relink'
+                WHERE id=?""",
+                (filename, stored, mime, size, width, height, digest, replace_id))
+            return jsonify(id=replace_id, status="RELINKED", sha256=digest, kind=kind,
+                           mime=mime, size=size, width=width, height=height,
+                           download_url=f"/api/files/{replace_id}/download",
+                           preview_url=f"/api/files/{replace_id}/preview"), 201
+
+        existing = db.query(c, """SELECT id FROM media_files
+            WHERE sha256=? AND original_name=? AND content_item_id IS ?""",
+            (digest, filename, cid))
+        if existing:
+            fid = existing[0]["id"]
+            status = "EXISTING"
+        else:
+            fid = db.execute(c, """INSERT INTO media_files
+                (content_item_id, product_id, kind, label, original_name, stored_name,
+                 mime, size_bytes, width, height, sha256, note, source, created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cid, product_id, kind, label, filename, stored, mime, size,
+                 width, height, digest, "user_import", "user_import", _now()))
+            status = "IMPORTED"
+        return jsonify(id=fid, status=status, sha256=digest, kind=kind,
+                       mime=mime, size=size, width=width, height=height,
+                       download_url=f"/api/files/{fid}/download",
+                       preview_url=f"/api/files/{fid}/preview"), 201
+
+    @app.get("/api/files")
+    def list_files():
+        rows = db.query(conn(), """SELECT id, content_item_id, product_id, kind, label,
+            original_name, stored_name, mime, size_bytes, width, height, sha256,
+            source, created_at
+            FROM media_files ORDER BY id DESC LIMIT 200""")
+        root = _file_root()
+        for row in rows:
+            row["missing"] = not os.path.exists(os.path.join(root, row["stored_name"])) if row.get("stored_name") else True
+        return jsonify(files=rows)
+
+    def _media_row(fid: int):
+        rows = db.query(conn(), "SELECT * FROM media_files WHERE id=?", (fid,))
+        return rows[0] if rows else None
+
+    @app.get("/api/files/<int:fid>/preview")
+    def preview_file(fid):
+        row = _media_row(fid)
+        if not row:
+            return jsonify(error="not found"), 404
+        path = _file_path(row["stored_name"])
+        if not os.path.exists(path):
+            return jsonify(error="MISSING_FILE", sha256=row["sha256"]), 410
+        return send_file(path, mimetype=row["mime"] or "application/octet-stream",
+                         as_attachment=False, conditional=True)
+
+    @app.get("/api/files/<int:fid>/download")
+    def download_file(fid):
+        row = _media_row(fid)
+        if not row:
+            return jsonify(error="not found"), 404
+        path = _file_path(row["stored_name"])
+        if not os.path.exists(path):
+            return jsonify(error="MISSING_FILE", sha256=row["sha256"]), 410
+        return send_file(path, mimetype=row["mime"] or "application/octet-stream",
+                         as_attachment=True, download_name=row["original_name"] or "file")
+
+    @app.delete("/api/files/<int:fid>")
+    def delete_file(fid):
+        row = _media_row(fid)
+        if not row:
+            return jsonify(error="not found"), 404
+        db.execute(conn(), "DELETE FROM media_files WHERE id=?", (fid,))
+        path = _file_path(row["stored_name"])
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return jsonify(ok=True, sha256=row["sha256"])
 
     # ---------- cost events (the ONLY cost source) ----------
     def _cost_payload(data: dict) -> tuple[dict | None, tuple | None]:

@@ -1050,8 +1050,36 @@ const views = {
     const preProd = window._studioProductId || "";
     const preTitle = window._studioTitle || "";
     window._studioProductId = null; window._studioTitle = null;
-    return `<div class="row">
-      <div class="card"><h3>CONTENT DRAFT</h3>
+    const activeTab = window._studioTab || "creative";
+    const tabBtn = (key, label) => `<button class="btn ${activeTab === key ? "" : "ghost"}" data-studio-tab-btn="${key}" onclick="switchStudioTab('${key}')">${label}</button>`;
+    return `<div class="stack">
+      <div class="section-head"><h1>Studio</h1><span class="muted">Sáng tạo từ yêu cầu, sản phẩm hoặc file — không cần tạo bản nháp trước.</span></div>
+      <div class="actions" role="tablist" aria-label="Không gian Studio">
+        ${tabBtn("creative","Sáng tạo")}${tabBtn("projects","Dự án")}${tabBtn("library","Thư viện")}${tabBtn("planning","Kế hoạch")}
+      </div>
+      <section class="surface studio-pane" data-studio-tab="creative">
+        <div class="section-head"><h2>Sáng tạo tự do</h2><span class="muted">Mô tả việc cần làm hoặc đính kèm sản phẩm/file.</span></div>
+        <textarea id="st-creative-prompt" rows="4" style="width:100%" placeholder="VD: viết kịch bản video 30s cho nồi chiên dưới 500k, giọng tự nhiên…" aria-label="Yêu cầu sáng tạo"></textarea>
+        <div class="actions" style="margin-top:8px">
+          <select id="st-creative-product" aria-label="Sản phẩm liên quan"><option value="">– không chọn sản phẩm –</option>${prodOpts}</select>
+          <label class="muted">Model Studio<select id="st-creative-model" aria-label="Model Studio">${modelGroupsHtml(catalog.models || [], window._studioModelKey || catalog.bindings?.studio?.key || "", "Tự động (Auto Router)")}</select></label>
+          <button class="btn ghost" onclick="document.getElementById('file-input').click()">+ Đính kèm file</button>
+          <button class="btn primary" id="st-create-run" onclick="studioCreate()">Bắt đầu sáng tạo</button>
+        </div>
+        <div id="st-creative-chips" class="actions" aria-live="polite" style="margin-top:8px"></div>
+        <div id="st-creative-status" class="muted" role="status" aria-live="polite"></div>
+        <textarea id="st-creative-output" rows="8" style="width:100%;margin-top:8px" placeholder="Kết quả sẽ xuất hiện đây và có thể chỉnh sửa." aria-label="Kết quả chỉnh sửa được"></textarea>
+        <div class="actions">
+          <button class="btn ghost" onclick="studioSaveDraft()">Lưu vào Dự án</button>
+          <button class="btn ghost" onclick="studioExport('md')">Xuất Markdown</button>
+          <button class="btn ghost" onclick="studioExport('txt')">Xuất TXT</button>
+          <button class="btn ghost" onclick="studioExport('csv')">Xuất CSV</button>
+          <button class="btn ghost" onclick="studioExport('pdf')">Xuất PDF (in)</button>
+          <button class="btn ghost" onclick="studioExport('word')">Xuất Word (.html)</button>
+        </div>
+      </section>
+      <div class="row">
+      <div class="card" data-studio-tab="projects"><h3>CONTENT DRAFT</h3>
         <div class="toolbar">
           <select id="st-prod"><option value="">– sản phẩm –</option>${products.map(p =>
             `<option value="${p.id}" ${String(p.id) === String(preProd) ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
@@ -1068,17 +1096,19 @@ const views = {
           || `<tr><td colspan="5" class="muted">Chưa có bản nháp.</td></tr>`}</tbody></table>
         <div id="st-versions"></div>
       </div>
-      <div class="card"><h3>VIDEO &amp; SẢN XUẤT</h3>
+      <div class="card" data-studio-tab="planning"><h3>VIDEO &amp; SẢN XUẤT</h3>
         <div class="toolbar">
           <select id="st-item" onchange="loadChecklist()"><option value="">– chọn video –</option>
             ${items.map(i => `<option value="${i.id}">#${i.id} ${esc(i.title || "")}</option>`).join("")}</select>
           <button class="btn ghost" onclick="loadChecklist()">Tải checklist</button>
         </div>
         <div id="st-checklist"><p class="muted">Chọn video để xem checklist sản xuất.</p></div>
-        <h4>THƯ VIỆN FILE (đã import)</h4>
+      </div>
+      <div class="card" data-studio-tab="library"><h3>THƯ VIỆN FILE &amp; ASSETS</h3>
+        <h4>FILE (đã import)</h4>
         <div class="file-drop" id="file-drop" role="button" tabindex="0" aria-label="Chọn hoặc kéo thả file vào thư viện">
           <b>Chọn file hoặc kéo thả vào đây</b><br>
-          <small>Ảnh, video, audio, PDF, CSV/JSON/text · tối đa 15 MB/file · lưu trong hồ sơ người dùng</small>
+          <small>Ảnh 25 MB · video 200 MB · audio 50 MB · tài liệu 25 MB (có thể cấu hình) · lưu trong hồ sơ người dùng</small>
           <input id="file-input" type="file" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json" hidden>
         </div>
         <div class="status-line" id="file-status"></div>
@@ -1090,6 +1120,7 @@ const views = {
           <button class="btn ghost" onclick="addAsset()">+ Asset</button>
         </div>
         <div id="st-assets"></div>
+      </div>
       </div>
     </div>`;
   },
@@ -1459,7 +1490,7 @@ async function go(name, skipHistory){
       renderCompanionContext();
       restoreChatState();
     }
-    if (name === "studio") { bindFileDrop(); await loadFileLibrary(); }
+    if (name === "studio") { bindFileDrop(); await loadFileLibrary(); switchStudioTab(window._studioTab || "creative"); }
     if (name === "studio" && window._openDraftId) {
       const did = window._openDraftId; window._openDraftId = null;
       openVersions(did);
@@ -1494,6 +1525,8 @@ async function openLatestDraft(){
 // automation and browser tests call these directly. They are plain view
 // controllers; no AI request is generated by exposure itself.
 for (const fn of [returnFromAi, openLatestSavedResearch, openLatestDraft, setAiMode, applyTool, toggleChatTools,
+                  toggleAddConnection, connectionAdd, connectionSetDefault, connectionSaveConnectionKey,
+                  connectionRefreshModels, connectionVerifyConnection, connectionDelete,
                   toggleChatDetail, previewChatContext, openConnectionManager,
                   toggleAdvanced, refreshAiStatus, searchChats]) {
   window[fn.name] = fn;
@@ -2522,48 +2555,110 @@ async function openConnectionManager(){
 }
 async function renderConnectionManager(s){
   const layer = $("#ai-connection-layer"); if (!layer) return;
-  const conn = setAiConnectionStore(s);
-  const state = conn.state, label = conn.label;
-  const st = s.settings || {};
-  const budget = s.budget || {};
   const kv = (k,v) => `<div class="conn-kv"><small>${esc(k)}</small><b>${esc(String(v ?? "—"))}</b></div>`;
+  setAiConnectionStore(s);
+  const conn = setAiConnectionStore(s);
+  const [list, caps] = await Promise.all([
+    api("/api/ai/connections").catch(() => ({connections: [], default_connection_id: ""})),
+    api("/api/ai/connections/providers/capabilities").catch(() => ({providers: []})),
+  ]);
+  const rows = Array.isArray(list.connections) ? list.connections : [];
+  const providers = Array.isArray(caps.providers) ? caps.providers : [];
+  const defaultId = list.default_connection_id || "";
+  const card = c => `<div class="conn-card" data-conn="${esc(c.connection_id)}">
+    <div class="section-head"><h3>${esc(c.name || c.connection_id)}</h3><span class="tag ${c.state === 'READY' ? 'ok' : ''}">${esc(c.label || c.state || '—')}</span></div>
+    <div class="conn-grid">
+      ${kv("ID", c.connection_id)} ${kv("Provider", c.provider_type || "—")}
+      ${kv("Base URL", c.base_url || "—")} ${kv("Auth", c.auth_mode || "—")}
+      ${kv("Key", c.key_hint || "Chưa lưu")} ${kv("Models", c.model_count ?? 0)}
+      ${kv("Default model", c.default_model || "—")} ${kv("Xác minh", c.verified_at || c.last_check || "Chưa có")}
+    </div>
+    <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">
+      ${c.connection_id !== defaultId ? `<button class="btn secondary" onclick="connectionSetDefault('${esc(c.connection_id)}')">Đặt mặc định</button>` : `<span class="muted">Đang dùng mặc định</span>`}
+      <button class="btn ghost" onclick="connectionSaveConnectionKey('${esc(c.connection_id)}')">${c.key_configured ? 'Thay key' : 'Nhập key'}</button>
+      <button class="btn ghost" onclick="connectionRefreshModels('${esc(c.connection_id)}')">Tải models</button>
+      <button class="btn ghost" onclick="connectionVerifyConnection('${esc(c.connection_id)}')">Kiểm tra</button>
+      ${c.connection_id !== 'conn-legacy' ? `<button class="btn ghost" onclick="connectionDelete('${esc(c.connection_id)}')">Xóa</button>` : ''}
+    </div>
+    <div class="muted" id="conn-msg-${esc(c.connection_id)}">${esc(c.last_error || '')}</div>
+  </div>`;
   layer.innerHTML = `<div class="drawer-scrim" onclick="closeConnectionManager()"></div>
-    <aside class="conn-drawer" role="dialog" aria-modal="true" aria-label="Quản lý kết nối AI">
+    <aside class="conn-drawer" role="dialog" aria-modal="false" aria-label="Quản lý kết nối AI">
       <header><h2>Kết nối AI</h2><button class="btn ghost icon-only" onclick="closeConnectionManager()" aria-label="Đóng">✕</button></header>
       <div>
-        <div class="conn-grid">
-          ${kv("Nhà cung cấp", st.default_provider || "genzshop")}
-          ${kv("Model", st.model || "—")}
-          ${kv("Trạng thái", label)}
-          ${kv("API Key", s.key_hint || "Chưa lưu")}
-          ${kv("Xác minh gần nhất", s.last_verified_at || s.last_check || "Chưa có")}
-          ${kv("Ngân sách nội bộ", budget.daily_cost_budget ?? st.daily_cost_budget ?? "—")}
-          ${kv("Token đã dùng", budget.input_tokens || budget.output_tokens ? `${budget.input_tokens||0} in / ${budget.output_tokens||0} out` : "—")}
-          ${kv("Ảnh đã tạo", budget.image_count ?? 0)}
-          ${kv("Credit / quota", "Không có API công khai — không hiển thị số giả")}
-        </div>
-        <h3>Khả năng đã xác minh</h3>
-        ${CONN_CAPABILITIES.map(([name,status,tag]) => `<div class="conn-cap"><span>${esc(name)}<br><small>${esc(status)}</small></span><span class="tag ${tag}">${tag==="ok"?"VERIFIED":tag==="blocked"?"BLOCKED":"NOT VERIFIED"}</span></div>`).join("")}
-        <h3>Cập nhật kết nối</h3>
-        <label class="muted">API Key mới (để trống nếu giữ key hiện tại)</label>
-        <input id="conn-new-key" type="password" autocomplete="off" placeholder="sk-…" style="width:100%">
-        <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button class="btn secondary" onclick="connectionSaveKey(false)">Lưu key</button>
-          <button class="btn" onclick="connectionVerify()">Kiểm tra kết nối</button>
-          <button class="btn ghost" onclick="connectionDisconnect()">Ngắt kết nối</button>
-        </div>
-        <div id="conn-msg" class="muted"></div>
-        <a href="https://genzshop.vn/vi/huong-dan/gemini" target="_blank" rel="noopener">Hướng dẫn nạp credit chính thức</a>
-        <details id="conn-diagnostics" class="muted"><summary class="muted">Mức sử dụng → Chẩn đoán</summary>
-          <div id="conn-diag-body">Đang tải chẩn đoán…</div>
-        </details>
-        <details><summary class="muted">Thiết lập nâng cao</summary>
-          <div class="muted">Base URL, protocol và auth mode chỉ chỉnh trong Cài đặt. Không dùng mã kích hoạt Cursor làm API Key AFFtool.</div>
+        <div class="section-head"><h3>Các kết nối đã lưu (${rows.length})</h3>
+          <button class="btn" id="conn-add-toggle" onclick="toggleAddConnection()">+ Thêm kết nối</button></div>
+        <form id="conn-add-form" class="card hidden" onsubmit="connectionAdd(event)">
+          <label class="muted">Tên kết nối<input id="conn-add-name" required maxlength="80" placeholder="Gemini chính"></label>
+          <label class="muted">Provider<select id="conn-add-provider" required>${providers.map(p => `<option value="${esc(p.provider_type)}">${esc(p.label || p.provider_type)}</option>`).join('')}</select></label>
+          <label class="muted">Base URL<input id="conn-add-url" required placeholder="https://api.provider.com/v1"></label>
+          <label class="muted">Auth mode<select id="conn-add-auth"><option value="">Mặc định provider</option><option value="bearer">bearer</option><option value="x-goog-api-key">x-goog-api-key</option></select></label>
+          <label class="muted">Model mặc định (tùy chọn)<input id="conn-add-model" placeholder="từ discovery"></label>
+          <label class="muted">API Key (lưu an toàn, không hiện lại)<input id="conn-add-key" type="password" autocomplete="off"></label>
+          <div class="row" style="gap:8px"><button class="btn" type="submit">Lưu kết nối</button><button class="btn ghost" type="button" onclick="toggleAddConnection(false)">Hủy</button></div>
+          <div class="muted" id="conn-add-msg"></div>
+        </form>
+        <div id="conn-list">${rows.length ? rows.map(card).join('') : '<p class="muted">Chưa có kết nối nào. Bấm “+ Thêm kết nối”.</p>'}</div>
+        <details id="conn-advanced" class="muted"><summary class="muted">Thiết lập nâng cao & chẩn đoán</summary>
+          <div class="conn-grid">
+            ${kv("Trạng thái tổng", conn.label)} ${kv("Key legacy", s.key_hint || "Chưa lưu")}
+            ${kv("Ngân sách nội bộ", (s.budget || {}).daily_cost_budget ?? (s.settings || {}).daily_cost_budget ?? "—")}
+            ${kv("Token", (s.budget || {}).input_tokens || (s.budget || {}).output_tokens ? `${(s.budget || {}).input_tokens||0} in / ${(s.budget || {}).output_tokens||0} out` : "—")}
+          </div>
+          ${CONN_CAPABILITIES.map(([name,status,tag]) => `<div class="conn-cap"><span>${esc(name)}<br><small>${esc(status)}</small></span><span class="tag ${tag}">${tag === 'ok' ? 'VERIFIED' : tag === 'blocked' ? 'BLOCKED' : 'NOT VERIFIED'}</span></div>`).join('')}
+          <details id="conn-diagnostics" class="muted"><summary class="muted">Mức sử dụng → Chẩn đoán</summary>
+            <div id="conn-diag-body">Đang tải chẩn đoán…</div></details>
           <button class="btn ghost" onclick="closeConnectionManager();go('settings')">Mở Cài đặt</button>
         </details>
       </div>
     </aside>`;
   loadConnectionDiagnostics();
+}
+function toggleAddConnection(force){
+  const f = $("#conn-add-form"); if (!f) return;
+  const open = force === undefined ? f.classList.contains("hidden") : !!force;
+  f.classList.toggle("hidden", !open);
+  if (open) $("#conn-add-name")?.focus();
+}
+async function connectionAdd(ev){
+  ev.preventDefault();
+  const msg = $("#conn-add-msg"); if (msg) msg.textContent = "Đang lưu…";
+  const body = { name: $("#conn-add-name").value.trim(), provider_type: $("#conn-add-provider").value,
+    base_url: $("#conn-add-url").value.trim(), auth_mode: $("#conn-add-auth").value,
+    default_model: $("#conn-add-model").value.trim() };
+  const r = await api("/api/ai/connections", {method:"POST", body:JSON.stringify(body)});
+  if (!r.ok) { if (msg) msg.textContent = r.error || "Không lưu được kết nối."; return; }
+  const key = $("#conn-add-key").value.trim();
+  if (key) {
+    const k = await api(`/api/ai/connections/${encodeURIComponent(r.connection.connection_id)}/key`,
+      {method:"POST", body:JSON.stringify({api_key:key})});
+    if (!k.ok && msg) msg.textContent = `Đã lưu kết nối nhưng chưa lưu key: ${k.error || 'unknown'}`;
+  }
+  const s = await api("/api/ai/status").catch(() => null);
+  if (s) await renderConnectionManager(s);
+}
+function connectionSetDefault(id){
+  api(`/api/ai/connections/${encodeURIComponent(id)}/default`, {method:"POST", body:"{}"})
+    .then(() => refreshAiStatus());
+}
+function connectionSaveConnectionKey(id){
+  const key = prompt("API Key mới (lưu an toàn, không hiển thị lại):");
+  if (!key) return;
+  api(`/api/ai/connections/${encodeURIComponent(id)}/key`, {method:"POST", body:JSON.stringify({api_key:key})})
+    .then(r => { const m = $(`#conn-msg-${CSS.escape(id)}`); if (m) m.textContent = r.ok ? "Đã lưu key." : (r.error || "Lỗi"); });
+}
+function connectionRefreshModels(id){
+  api(`/api/ai/connections/${encodeURIComponent(id)}/models/refresh`, {method:"POST", body:"{}"})
+    .then(r => { const m = $(`#conn-msg-${CSS.escape(id)}`); if (m) m.textContent = r.ok ? `Đã tải ${(r.models||[]).length} models.` : (r.error || "Lỗi"); refreshAiStatus(); });
+}
+function connectionVerifyConnection(id){
+  api(`/api/ai/connections/${encodeURIComponent(id)}/verify`, {method:"POST", body:"{}"})
+    .then(r => { const m = $(`#conn-msg-${CSS.escape(id)}`); if (m) m.textContent = r.ok ? "Đã xác minh." : (r.error || "Chưa xác minh được"); refreshAiStatus(); });
+}
+function connectionDelete(id){
+  if (!confirm("Xóa kết nối này? Key đã lưu sẽ bị xóa.")) return;
+  api(`/api/ai/connections/${encodeURIComponent(id)}`, {method:"DELETE"})
+    .then(() => refreshAiStatus());
 }
 async function loadConnectionDiagnostics(){
   const box = $("#conn-diag-body"); if (!box) return;
@@ -3332,6 +3427,86 @@ async function savedResultToDraft(resultId){
   window._openDraftId = r.draft_id;
   await openVersions(r.draft_id);
 }
+function switchStudioTab(key){
+  const allowed = ["creative","projects","library","planning"];
+  window._studioTab = allowed.includes(key) ? key : "creative";
+  document.querySelectorAll("[data-studio-tab-btn]").forEach(b =>
+    b.classList.toggle("ghost", b.getAttribute("data-studio-tab-btn") !== window._studioTab));
+  document.querySelectorAll("[data-studio-tab]").forEach(p =>
+    p.classList.toggle("hidden", p.getAttribute("data-studio-tab") !== window._studioTab));
+}
+async function studioCreate(){
+  const prompt = $("#st-creative-prompt")?.value.trim() || "";
+  const status = $("#st-creative-status"), output = $("#st-creative-output");
+  if (!prompt) { if (status) status.textContent = "Nhập yêu cầu sáng tạo."; return; }
+  const productId = $("#st-creative-product")?.value || "";
+  const modelKey = $("#st-creative-model")?.value || "";
+  const files = Array.from($("#file-input")?.files || []).map(f => f.name).slice(0, 20);
+  if (status) status.textContent = "Đang gửi yêu cầu…";
+  if (output) output.value = "";
+  const requestId = `studio-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  let r;
+  try {
+    r = await api("/api/ai/chat", {method:"POST", signal:ctrl.signal, timeoutMs:15000,
+      headers:{"X-Request-ID":requestId},
+      body:JSON.stringify({message:prompt, conversation_id:"", contexts:productId ? ["product"] : [],
+        product_id:productId || null, request_id:requestId, task_id:`${requestId}-task`,
+        mode:"chat", model_key:modelKey || undefined, surface:"studio",
+        attachments:files})});
+  } catch (e) {
+    r = {ok:false, error:e?.name === "AbortError" ? "AI không phản hồi trong 15 giây." : (e?.message || "Lỗi kết nối")};
+  } finally { clearTimeout(timer); }
+  if (!r.ok || r.mock || r.state === "FAILED") {
+    if (status) status.textContent = r.error || "AI chưa xác nhận kết quả — không hiển thị kết quả giả.";
+    return;
+  }
+  const text = String(r.text || r.response || "");
+  if (output) output.value = text;
+  window._lastAiResult = {text, result_id:r.result_id || "", model:r.model || "",
+    task_id:r.task_id || requestId, conversation_id:r.conversation_id || "",
+    product_id:productId || null, mode:"chat", request_mode:"chat", source:"studio",
+    provider_name:r.provider_name || r.execution?.provider_name || "", execution:r.execution || null,
+    attachments:files};
+  if (status) {
+    const id = r.execution?.provider_name ? ` · ${esc(r.execution.provider_name)}/${esc(r.model || "")}` : "";
+    status.innerHTML = `Đã tạo kết quả${id}. ${executionMetaHtml(r.execution)}`;
+  }
+  const chips = $("#st-creative-chips");
+  if (chips) chips.innerHTML = [
+    `<span class="pill">Yêu cầu: ${esc(prompt.slice(0,50))}</span>`,
+    productId ? `<span class="pill">Sản phẩm #${esc(productId)}</span>` : "",
+    ...files.map(f => `<span class="pill">File: ${esc(f)}</span>`),
+  ].join("");
+}
+async function studioSaveDraft(){
+  const text = $("#st-creative-output")?.value.trim() || "";
+  if (!text) { alert("Chưa có kết quả để lưu."); return; }
+  window._lastAiResult = {...(window._lastAiResult || {}), text, source:"studio"};
+  await saveResult("draft");
+}
+function studioExport(kind){
+  const text = $("#st-creative-output")?.value || "";
+  if (!text.trim()) { alert("Chưa có nội dung để xuất."); return; }
+  const stamp = new Date().toISOString().slice(0,10);
+  if (kind === "pdf") {
+    const w = window.open("", "_blank");
+    if (!w) { alert("Popup bị chặn — cho phép popup để in PDF."); return; }
+    w.document.write(`<!doctype html><meta charset="utf-8"><title>AFFtool Studio</title><pre style="white-space:pre-wrap;font:14px Segoe UI">${esc(text)}</pre>`);
+    w.document.close(); w.print(); return;
+  }
+  const ext = kind === "word" ? "html" : kind;
+  const mime = kind === "csv" ? "text/csv" : kind === "word" ? "text/html" : "text/markdown";
+  const body = kind === "word" ? `<!doctype html><meta charset="utf-8"><body>${mdSafe(text)}</body>` : text;
+  const url = URL.createObjectURL(new Blob([body], {type:`${mime};charset=utf-8`}));
+  const a = document.createElement("a"); a.href = url; a.download = `afftool-studio-${stamp}.${ext}`;
+  document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+}
+window.switchStudioTab = switchStudioTab;
+window.studioCreate = studioCreate;
+window.studioSaveDraft = studioSaveDraft;
+window.studioExport = studioExport;
 async function saveResult(kind){
   const b = $("#ai-result-body");
   const text = (window._lastAiResult && window._lastAiResult.text) || b?.innerText || "";
@@ -3628,7 +3803,8 @@ async function runWorkflow(confirmed = false){
     box.innerHTML = `<div class="surface" role="alert"><b>Không có dữ liệu đúng phạm vi</b>
       <p>${esc((r.missing || []).join(", ") || "Chưa có sản phẩm/review phù hợp trong dữ liệu local.")}</p>
       <p class="muted">Đã lưu báo cáo BLOCKED: ${esc(r.research_id || "")}. Không suy diễn, không generation call.</p>
-      <button class="btn ghost" onclick="openSavedResult('${esc(r.result_id || "")}')">Mở báo cáo BLOCKED</button></div>`;
+      <button class="btn ghost" onclick="openSavedResult('${esc(r.result_id || "")}')">Mở báo cáo BLOCKED</button>
+      <button class="btn ghost" onclick="savedResultToDraft('${esc(r.result_id || "")}')">Chuyển sang Studio</button></div>`;
     window._aiResearchHandoff = {research_id: r.research_id, goal, scope: r.scope || {},
       snapshot: {products: []}, data_version: r.data_version, template: r.template || ""};
     return;
@@ -3648,6 +3824,8 @@ async function runWorkflow(confirmed = false){
     <p>Mục tiêu "${esc(goal)}" đã đi qua ${(r.steps || []).length} bước local, không generation call.</p>
     ${r.data_status === "BLOCKED" ? `<p role="alert">Thiếu dữ liệu đúng phạm vi: ${esc((r.missing || []).join(", "))}. Không phân tích ngành hàng khác.</p>` : ""}
     <div class="actions"><button class="btn primary" onclick="openSavedResult('${esc(r.result_id)}')">Mở báo cáo đầy đủ</button>
+      <button class="btn ghost" onclick="savedResultToDraft('${esc(r.result_id)}')">Chuyển sang Studio</button>
+      ${(handoff.snapshot.products || [])[0]?.id ? `<button class="btn ghost" onclick="go('products');openProductDetail(${(handoff.snapshot.products || [])[0].id})">Mở sản phẩm #${esc((handoff.snapshot.products || [])[0].id)}</button>` : ''}
       <button class="btn ghost" id="handoff-ai" onclick="handoffResearchToAI()">Phân tích sâu bằng AI</button></div>
     <p class="muted">Research ID: ${esc(r.research_id)} · evidence: ${esc(summary || "không có sản phẩm trong scope")}</p>
     <p class="muted">Hành động tiếp theo: ${esc((r.business_actions || []).join(" · "))}</p></div>`;
